@@ -9,7 +9,7 @@
 //!   - [`parse_spotify_playlist_url`], [`spotify_playlist_description`],
 //!     [`PlaylistImportForbiddenError`], and [`SpotifyPlaylistImportService`]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -31,7 +31,7 @@ use super::playlist_timeout::{
 use super::progress::{DownloadTelemetry, TrackIssue, monitor_download, safe_title};
 use super::{input::Operand, resume};
 use crate::acquisition::spotdl::{
-    SpotDLDownloaderAdapter, TrackImportRequest, canonical_spotify_url, downloader_error_message,
+    SpotDLDownloaderAdapter, SpotDLOutputFormat, TrackImportRequest, canonical_spotify_url, downloader_error_message,
     scan_downloaded_audio_files,
 };
 use crate::auth::UserRecord;
@@ -112,6 +112,8 @@ pub struct ImportEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_scan: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<crate::audio::tagger::AudioEncoding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) catalog: Option<super::catalog_audio::CatalogTrackDetails>,
 }
 
@@ -156,6 +158,10 @@ pub struct ImportJob {
 }
 
 impl ImportJob {
+    pub(crate) fn can_retry_with_deezer(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "partial")
+            && self.manifest.iter().flatten().any(ImportEntry::needs_deezer_retry)
+    }
     /// Returns display-safe details without subprocess output or filesystem paths.
     pub fn track_issues(&self) -> Vec<TrackIssue> {
         self.manifest
@@ -173,6 +179,16 @@ impl ImportJob {
 }
 
 impl ImportEntry {
+    pub(super) fn needs_deezer_retry(&self) -> bool {
+        self.file_path.is_none()
+            && self.library_path.is_none()
+            && self.provider_track_id.is_none()
+            && matches!(self.status, ImportEntryStatus::FailedDownload | ImportEntryStatus::Pending | ImportEntryStatus::Downloaded)
+            && self.source.duration > 0.0
+            && !self.source.title.trim().is_empty()
+            && !self.source.artist.trim().is_empty()
+            && self.source.url.starts_with("https://open.spotify.com/track/")
+    }
     pub(super) fn issue(&self) -> Option<TrackIssue> {
         let (code, message) = match self.status {
             ImportEntryStatus::FailedDownload => {
@@ -227,6 +243,12 @@ pub struct StoredImportJob {
     pub(super) playlist_intent: Option<PlaylistCreationIntent>,
     #[serde(default)]
     pub(super) timeout: PlaylistImportTimeout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) output_format: Option<SpotDLOutputFormat>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) retry_with_deezer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retry_playlist_revision: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) download_sample: Option<PlaylistDownloadSample>,
 }
@@ -438,12 +460,29 @@ impl SqliteImportJobRepository {
         .execute(&mut *tx)
         .await
         .map_err(import_db_error)?;
-        sqlx::query("DELETE FROM playlist_items WHERE playlist_id=?")
-            .bind(local_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(import_db_error)?;
+        let mut prior_items = VecDeque::<(String, String)>::new();
+        if let Some(revision) = record.retry_playlist_revision {
+            let updated = sqlx::query(
+                "UPDATE playlists SET edit_revision=edit_revision+1 WHERE id=? AND edit_revision=? AND deleted_at IS NULL",
+            ).bind(local_id).bind(revision).execute(&mut *tx).await.map_err(import_db_error)?;
+            if updated.rows_affected() != 1 {
+                return Err(TaskError::Conflict("Playlist changed during Deezer retry".into()));
+            }
+            let items: Vec<(String, String)> = sqlx::query_as(
+                "SELECT provider_track_id,id FROM playlist_items WHERE playlist_id=? ORDER BY position",
+            ).bind(local_id).fetch_all(&mut *tx).await.map_err(import_db_error)?;
+            prior_items.extend(items);
+        } else {
+            sqlx::query("DELETE FROM playlist_items WHERE playlist_id=?")
+                .bind(local_id).execute(&mut *tx).await.map_err(import_db_error)?;
+        }
         for (position, (provider_id, library_id)) in tracks.iter().enumerate() {
+            if prior_items.front().is_some_and(|(prior_id, _)| prior_id == provider_id) {
+                let (_, item) = prior_items.pop_front().expect("matching playlist occurrence");
+                sqlx::query("UPDATE playlist_items SET position=? WHERE id=?")
+                    .bind(position as i64).bind(item).execute(&mut *tx).await.map_err(import_db_error)?;
+                continue;
+            }
             sqlx::query(
                 "INSERT INTO playlist_items (id, playlist_id, position, connection_id, provider_track_id,
                     library_track_id, created_at, added_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -452,7 +491,12 @@ impl SqliteImportJobRepository {
             .bind(connection_id).bind(provider_id).bind(library_id).bind(&now).bind(&job.user_id)
             .execute(&mut *tx).await.map_err(import_db_error)?;
         }
-        Self::save_on(record, &mut *tx)
+        if !prior_items.is_empty() {
+            return Err(TaskError::Conflict("Deezer retry could not preserve all existing playlist tracks".into()));
+        }
+        let mut finished = record.clone();
+        finished.retry_playlist_revision = None;
+        Self::save_on(&finished, &mut *tx)
             .await
             .map_err(TaskError::ExecutionFailed)?;
         tx.commit().await.map_err(import_db_error)
@@ -506,6 +550,9 @@ impl SqliteImportJobRepository {
             unreadable_manifest: Some(manifest_json),
             playlist_intent: None,
             timeout: PlaylistImportTimeout::Auto,
+            output_format: None,
+            retry_with_deezer: false,
+            retry_playlist_revision: None,
             download_sample: None,
         };
         if let Err(error) = self.save(&fallback).await {
@@ -664,6 +711,65 @@ impl SpotifyPlaylistImportService {
         self
     }
 
+    pub(crate) async fn retry_deezer(
+        &self, id: &str, user: &UserRecord, tasks: &TaskManager, config: &AppConfig,
+    ) -> Result<ImportJob, String> {
+        if !config.acquisition_deezer_ytdlp || user.disabled
+            || (!user.is_admin() && !user.external_playback_enabled)
+        {
+            return Err("FORBIDDEN".into());
+        }
+        let pool = self.db.as_ref().ok_or("STORAGE:Database is unavailable")?;
+        let storage = |error: sqlx::Error| format!("STORAGE:{error}");
+        let mut tx = crate::db::begin_sqlite_write(
+            pool.inner(), "UPDATE import_jobs SET status=status WHERE 0",
+        ).await.map_err(storage)?;
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT manifest_json FROM import_jobs WHERE id=? AND user_id=?",
+        ).bind(id).bind(&user.id).fetch_optional(&mut *tx).await.map_err(storage)?;
+        let mut record: StoredImportJob = serde_json::from_str(
+            &saved.ok_or("NOT_FOUND")?,
+        ).map_err(|error| format!("STORAGE:{error}"))?;
+        if record.retry_with_deezer && matches!(record.job.status.as_str(), "queued" | "running") {
+            return Ok(record.job);
+        }
+        if !record.job.can_retry_with_deezer() {
+            return Err("This import has no missing audio eligible for a Deezer retry.".into());
+        }
+        if let Some(playlist_id) = &record.job.playlist_id {
+            let revision: Option<i64> = sqlx::query_scalar(
+                "SELECT edit_revision FROM playlists WHERE id=? AND owner_user_id=? AND deleted_at IS NULL",
+            ).bind(playlist_id).bind(&user.id).fetch_optional(&mut *tx).await.map_err(storage)?;
+            let current: Vec<String> = sqlx::query_scalar(
+                "SELECT provider_track_id FROM playlist_items WHERE playlist_id=? ORDER BY position",
+            ).bind(playlist_id).fetch_all(&mut *tx).await.map_err(storage)?;
+            let intent = record.playlist_intent.as_ref().ok_or("The original import checkpoint is unavailable.")?;
+            if revision.is_none() || (revision != record.retry_playlist_revision
+                && !current.iter().eq(intent.tracks.iter().map(|(id, _)| id))) {
+                return Err("Playlist tracks changed since import. Retry requires the original imported track order.".into());
+            }
+            record.retry_playlist_revision = revision;
+        }
+        let payload = json!({ "kind": "playlist", "jobId": id });
+        let old_tasks: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM background_tasks WHERE type='SPOTDL_IMPORT' AND payload_json=?",
+        ).bind(payload.to_string()).fetch_all(&mut *tx).await.map_err(storage)?;
+        if old_tasks.iter().any(|id| tasks.is_executing(id)) {
+            return Err("CAPACITY:1".into());
+        }
+        super::admission::admit(&mut tx, &user.id, config.acquisition_limits).await?;
+        record.retry_with_deezer = true;
+        record.job.status = "queued".into();
+        record.job.stage = "queued".into();
+        record.job.error = None;
+        SqliteImportJobRepository::save_on(&record, &mut *tx).await?;
+        let task = tasks.enqueue_on(&mut tx, TaskType::SpotdlImport, payload, &user.id, None)
+            .await.map_err(|error| format!("STORAGE:{error}"))?;
+        tx.commit().await.map_err(storage)?;
+        tasks.notify_committed(&task);
+        Ok(record.job)
+    }
+
     /// Starts a new Spotify playlist import job and enqueues it on `tasks` if available.
     pub async fn start(
         &self,
@@ -680,6 +786,17 @@ impl SpotifyPlaylistImportService {
         &self,
         playlist_url: &str,
         timeout: PlaylistImportTimeout,
+        user: &UserRecord,
+        tasks: Option<&TaskManager>,
+    ) -> Result<ImportJob, String> {
+        self.start_with_options(playlist_url, timeout, None, user, tasks).await
+    }
+
+    pub(crate) async fn start_with_options(
+        &self,
+        playlist_url: &str,
+        timeout: PlaylistImportTimeout,
+        output_format: Option<SpotDLOutputFormat>,
         user: &UserRecord,
         tasks: Option<&TaskManager>,
     ) -> Result<ImportJob, String> {
@@ -753,6 +870,9 @@ impl SpotifyPlaylistImportService {
                 existing.job.stage = "queued".into();
                 existing.job.error = None;
                 existing.timeout = timeout;
+                existing.output_format = output_format.or(existing.output_format);
+                existing.retry_with_deezer = false;
+                existing.retry_playlist_revision = None;
                 SqliteImportJobRepository::save_on(&existing, &mut **tx).await?;
                 let task = manager
                     .enqueue_on(
@@ -815,6 +935,9 @@ impl SpotifyPlaylistImportService {
             unreadable_manifest: None,
             playlist_intent: None,
             timeout,
+            output_format,
+            retry_with_deezer: false,
+            retry_playlist_revision: None,
             download_sample: None,
         };
         if let Some(mut tx) = tx {
@@ -1113,6 +1236,7 @@ impl SpotifyPlaylistImportService {
         }
         if let Some(intent) = &record.playlist_intent
             && record.job.playlist_id.is_none()
+            && !record.retry_with_deezer
         {
             let backend = self
                 .library
@@ -1160,6 +1284,8 @@ impl SpotifyPlaylistImportService {
         repo.save(record)
             .await
             .map_err(TaskError::ExecutionFailed)?;
+        let override_adapter = record.output_format.map(|format| downloader.for_output_format(format));
+        let downloader = override_adapter.as_ref().unwrap_or(downloader);
         let started = Instant::now();
         let history = if record.timeout == PlaylistImportTimeout::Auto {
             repo.historical_download_rate(&record.job.user_id)
@@ -1226,18 +1352,34 @@ impl SpotifyPlaylistImportService {
             .filter(|entry| entry.file_path.is_some() || entry.library_path.is_some())
             .count();
         let job_id = record.job.id.clone();
-        let download_error = resume::fetch_missing(
+        let root = library.as_ref().map(|(_, root)| root.as_path());
+        let report = |update| repo.report_download(&job_id, context.task_id(), update, None);
+        let download_error = if record.retry_with_deezer {
+            if !config.is_some_and(|config| config.acquisition_deezer_ytdlp) {
+                return Err(TaskError::Validation("Deezer playlist retry is disabled".into()));
+            }
+            let worker = super::catalog_audio::CatalogAudio::new(downloader, &repo.db, context, &stage, deadline)?;
+            let work = worker.recover_playlist(root, &mut manifest, report);
+            let permitted = async {
+                match downloader.catalog_tools().2 {
+                    Some(privacy) => privacy.run_external(crate::services::privacy::PrivacyCategory::Imports, work)
+                        .await.map_err(|error| TaskError::ExecutionFailed(error.to_string()))?,
+                    None => work.await,
+                }
+            };
+            context.cancel_token().run_until_cancelled(permitted).await.ok_or(TaskError::Cancelled)??
+        } else { resume::fetch_missing(
             context,
             downloader,
             &repo.db,
             &stage,
-            library.as_ref().map(|(_, root)| root.as_path()),
+            root,
             &mut manifest,
             record.timeout,
             deadline,
-            |update| repo.report_download(&job_id, context.task_id(), update, None),
+            report,
         )
-        .await?;
+        .await? };
         let downloaded = manifest
             .entries
             .iter()
@@ -1410,6 +1552,19 @@ impl SpotifyPlaylistImportService {
             .expect("persisted playlist intent")
             .clone();
         let track_ids: Vec<String> = intent.tracks.iter().map(|(id, _)| id.clone()).collect();
+        if let Some(revision) = record.retry_playlist_revision {
+            let local_id = record.job.playlist_id.as_deref().ok_or(TaskError::NotFound)?;
+            let current: Option<i64> = sqlx::query_scalar(
+                "SELECT edit_revision FROM playlists WHERE id=? AND deleted_at IS NULL",
+            ).bind(local_id).fetch_optional(repo.db.inner()).await.map_err(import_db_error)?;
+            let previous: Vec<String> = sqlx::query_scalar(
+                "SELECT provider_track_id FROM playlist_items WHERE playlist_id=? ORDER BY position",
+            ).bind(local_id).fetch_all(repo.db.inner()).await.map_err(import_db_error)?;
+            let mut next = track_ids.iter();
+            if current != Some(revision) || !previous.iter().all(|id| next.by_ref().any(|candidate| candidate == id)) {
+                return Err(TaskError::Conflict("Deezer retry could not preserve the existing playlist order".into()));
+            }
+        }
         let existing = match intent.upstream_id.as_deref() {
             Some(id) => provider
                 .get_playlist(id)
@@ -1753,6 +1908,7 @@ where
             provider_track_id: None,
             duplicate_of: None,
             requires_scan: None,
+            audio: None,
             catalog: None,
         };
         if source.is_none() {
@@ -2020,6 +2176,58 @@ mod playlist_intent_tests {
             "SELECT position, provider_track_id FROM playlist_items WHERE playlist_id='mdpl_spimp_crash' ORDER BY position",
         ).fetch_all(db.inner()).await.unwrap();
         assert_eq!(tracks, vec![(0, "track".into()), (1, "track".into())]);
+        manager.close();
+    }
+
+    #[tokio::test]
+    async fn deezer_retry_inserts_recovered_tracks_between_existing_occurrences() {
+        let db = DbPool::connect_memory().await.unwrap();
+        run_migrations(&db, None).await.unwrap();
+        sqlx::raw_sql("INSERT INTO roles VALUES ('user','Listener');
+            INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+            VALUES ('alice','alice','hash','Alice','user','2026-01-01','2026-01-01');
+            INSERT INTO playlists (id, owner_user_id, name, created_at, updated_at, edit_revision)
+            VALUES ('mdpl_spimp_retry','alice','Fixture','2026-01-01','2026-01-01',2);
+            INSERT INTO playlist_items (id, playlist_id, position, connection_id, provider_track_id, created_at)
+            VALUES ('first','mdpl_spimp_retry',0,'fixture','track','2026-01-01'),
+                ('second','mdpl_spimp_retry',1,'fixture','track','2026-01-01');")
+            .execute(db.inner()).await.unwrap();
+        let manager = TaskManager::new_with_dispatch(Some(db.clone()), false);
+        manager.initialize_tables().await;
+        let store = SpotifyPlaylistImportService::new(Some(db.clone()));
+        manager.register(TaskType::SpotdlImport, Arc::new(ResumeImport(store)));
+        let task = manager.enqueue(TaskType::SpotdlImport,
+            json!({"kind":"playlist", "jobId":"spimp_retry"}), "alice", None).await.unwrap();
+        sqlx::query("UPDATE background_tasks SET state='PROCESSING' WHERE id=?")
+            .bind(&task.id).execute(db.inner()).await.unwrap();
+        let recovered = LibraryService::new(db.clone(), None).ensure_id(
+            LibraryItemType::Track,
+            &SourceRef { connection_id: "fixture".into(), provider_item_id: "recovered".into() },
+            None,
+        ).await.unwrap();
+        let revision: i64 = sqlx::query_scalar("SELECT edit_revision FROM playlists WHERE id='mdpl_spimp_retry'")
+            .fetch_one(db.inner()).await.unwrap();
+        let record: StoredImportJob = serde_json::from_value(json!({
+            "job":{"id":"spimp_retry","userId":"alice","status":"completed","stage":"completed",
+                "playlistName":"Fixture","playlistId":"mdpl_spimp_retry"},
+            "playlistUrl":"https://open.spotify.com/playlist/abc123",
+            "user":{"id":"alice","disabled":false},
+            "retryWithDeezer":true, "retryPlaylistRevision":revision
+        })).unwrap();
+        assert_eq!(record.retry_playlist_revision, Some(revision));
+        let tracks = [("track".into(), recovered.clone()), ("recovered".into(), recovered.clone()),
+            ("track".into(), recovered)];
+        let repo = SqliteImportJobRepository::new(db.clone());
+        repo.finish_playlist(&record, "mdpl_spimp_retry", "fixture", "remote", &tracks, &task.id)
+            .await.unwrap();
+        let items: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id,provider_track_id FROM playlist_items WHERE playlist_id='mdpl_spimp_retry' ORDER BY position",
+        ).fetch_all(db.inner()).await.unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], ("first".into(), "track".into()));
+        assert_eq!(items[1].1, "recovered");
+        assert_eq!(items[2], ("second".into(), "track".into()));
+        assert!(repo.get_by_id("spimp_retry").await.unwrap().retry_playlist_revision.is_none());
         manager.close();
     }
 }

@@ -66,10 +66,10 @@ export async function createPlaylist(name, description = "") {
   return requestCreatePlaylist(name, description);
 }
 
-export async function startSpotifyPlaylistImport(playlistUrl, timeout) {
+export async function startSpotifyPlaylistImport(playlistUrl, timeout, outputFormat) {
   const data = await request("/api/v1/playlists/import-spotify", {
     method: "POST",
-    body: JSON.stringify({ playlistUrl, timeout }),
+    body: JSON.stringify({ playlistUrl, timeout, outputFormat }),
   });
   return data.job;
 }
@@ -82,6 +82,11 @@ export async function getSpotifyPlaylistImport(jobId, signal) {
 
 export async function cancelSpotifyPlaylistImport(jobId) {
   const data = await request(`/api/v1/playlists/import-spotify/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+  return data.job;
+}
+
+export async function retrySpotifyPlaylistWithDeezer(jobId) {
+  const data = await request(`/api/v1/playlists/import-spotify/${encodeURIComponent(jobId)}/retry-deezer`, { method: "POST" });
   return data.job;
 }
 

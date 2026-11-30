@@ -223,6 +223,7 @@ pub(super) fn occurrence_manifest(
                 provider_track_id: None,
                 duplicate_of,
                 requires_scan: None,
+                audio: None,
                 catalog: None,
             }
         })
@@ -494,10 +495,7 @@ pub(super) async fn verify_file(
         return false;
     }
     tags.duration.is_some_and(|duration| {
-        duration.is_finite()
-            && duration > 0.0
-            && (source.duration <= 0.0
-                || (duration - source.duration).abs() <= 3.0_f64.max(source.duration * 0.02))
+        crate::audio::tagger::duration_matches(source.duration, duration)
     })
 }
 
@@ -941,6 +939,7 @@ pub(super) async fn publish(
     tagger: &AudioTaggerService,
 ) -> Result<(), TaskError> {
     let mut files = HashMap::<String, (String, bool)>::new();
+    let mut encodings = HashMap::new();
     let mut changed = 0;
     for index in 0..manifest.entries.len() {
         context.throw_if_cancelled()?;
@@ -948,47 +947,54 @@ pub(super) async fn publish(
             context.checkpoint().await?;
         }
         let entry = &mut manifest.entries[index];
-        if entry.library_path.is_some() {
-            continue;
-        }
-        let Some(staged) = entry.file_path.as_deref() else {
-            continue;
-        };
-        let result = match files.get(staged) {
-            Some((path, requires_scan)) => Ok((path.clone(), true, *requires_scan)),
-            None => publish_staged_track(
-                root,
-                stage,
-                Path::new(staged),
-                &entry.source,
-                tagger,
-                journal,
-            )
-            .await
-            .and_then(|published| {
-                navidrome_path(&published.path)
-                    .map(|path| (path, published.reused, !published.reused))
-                    .ok_or_else(|| std::io::Error::other("Invalid publication path"))
-            }),
-        };
-        match result {
-            Ok((path, reused, requires_scan)) => {
-                entry.library_reused = reused;
-                files.insert(staged.to_owned(), (path.clone(), requires_scan));
-                entry.library_path = Some(path);
-                entry.requires_scan = Some(requires_scan);
-                entry.status = ImportEntryStatus::Downloaded;
-                entry.error = None;
+        if entry.library_path.is_none() && let Some(staged) = entry.file_path.as_deref() {
+            let result = match files.get(staged) {
+                Some((path, requires_scan)) => Ok((path.clone(), true, *requires_scan)),
+                None => publish_staged_track(
+                    root,
+                    stage,
+                    Path::new(staged),
+                    &entry.source,
+                    tagger,
+                    journal,
+                )
+                .await
+                .and_then(|published| {
+                    navidrome_path(&published.path)
+                        .map(|path| (path, published.reused, !published.reused))
+                        .ok_or_else(|| std::io::Error::other("Invalid publication path"))
+                }),
+            };
+            match result {
+                Ok((path, reused, requires_scan)) => {
+                    entry.library_reused = reused;
+                    files.insert(staged.to_owned(), (path.clone(), requires_scan));
+                    entry.library_path = Some(path);
+                    entry.requires_scan = Some(requires_scan);
+                    entry.status = ImportEntryStatus::Downloaded;
+                    entry.error = None;
+                }
+                Err(error) => {
+                    tracing::warn!(job_id = journal.job_id, position = entry.position, %error, "Could not publish staged audio");
+                    entry.status = ImportEntryStatus::FailedTagging;
+                    entry.error = Some("Could not save audio to the shared music directory".into());
+                }
             }
-            Err(error) => {
-                tracing::warn!(job_id = journal.job_id, position = entry.position, %error, "Could not publish staged audio");
-                entry.status = ImportEntryStatus::FailedTagging;
-                entry.error = Some("Could not save audio to the shared music directory".into());
-            }
+            changed += 1;
         }
-        changed += 1;
-        if changed % 32 == 0 {
+        if let Some(path) = entry.library_path.as_deref() {
+            if let std::collections::hash_map::Entry::Vacant(cache) = encodings.entry(path.to_owned()) {
+                let encoding = match regular_library_file(root, Path::new(path)).await {
+                    Some(file) => tagger.inspect_encoding(&file).await,
+                    None => None,
+                };
+                cache.insert(encoding);
+            }
+            entry.audio = encodings[path].clone();
+        }
+        if changed == 32 {
             save(stage, manifest).await?;
+            changed = 0;
         }
     }
     save(stage, manifest).await

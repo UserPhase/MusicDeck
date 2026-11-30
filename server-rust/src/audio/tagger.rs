@@ -117,8 +117,35 @@ pub(crate) struct RecordingTags {
     pub metadata: AudioTagMetadata,
     pub source_url: Option<String>,
     pub duration: Option<f64>,
+    pub codec: Option<String>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioEncoding {
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+}
+
+pub(crate) fn duration_matches(expected: f64, actual: f64) -> bool {
+    actual.is_finite()
+        && actual > 0.0
+        && expected.is_finite()
+        && (expected <= 0.0 || (actual - expected).abs() <= (expected * 0.02).clamp(2.0, 5.0))
+}
+
+#[cfg(test)]
+#[test]
+fn recording_duration_tolerance_is_bounded_and_rejects_invalid_streams() {
+    assert!(duration_matches(30.0, 32.0));
+    assert!(!duration_matches(30.0, 32.1));
+    assert!(duration_matches(200.0, 204.0));
+    assert!(duration_matches(900.0, 905.0));
+    assert!(!duration_matches(900.0, 905.1));
+    assert!(!duration_matches(30.0, 0.0));
+    assert!(!duration_matches(30.0, f64::INFINITY));
 }
 
 fn tag_matches(actual: Option<&str>, expected: Option<&str>) -> bool {
@@ -177,60 +204,7 @@ pub fn needs_metadata_repair(tags: &AudioTagMetadata, expected: &CanonicalAudioM
 }
 
 /// Embedded Python Mutagen inspection script (`NATIVE_TAG_INSPECT`).
-pub const NATIVE_TAG_INSPECT: &str = r#"
-import sys, json, base64, hashlib
-from mutagen import File
-from mutagen.id3 import ID3
-from mutagen.flac import Picture
-filename = sys.argv[1]
-audio = File(filename)
-if audio is None: raise RuntimeError('Unsupported or invalid audio file')
-tags = audio.tags or {}
-def value(*keys):
-    for key in keys:
-        try: item = tags.get(key)
-        except (KeyError, ValueError): continue
-        if item is None: continue
-        item = getattr(item, 'url', getattr(item, 'text', item))
-        if not isinstance(item, (list, tuple)): item = [item]
-        values = [v.decode('utf-8', 'replace') if isinstance(v, bytes) else str(v) for v in item]
-        result = '; '.join(v.strip() for v in values if v.strip())
-        if result: return result
-    return None
-def number(mp4_key, *keys):
-    item = tags.get(mp4_key)
-    if item and isinstance(item[0], tuple): return item[0][0]
-    result = (value(*keys) or '').split('/', 1)[0].strip()
-    return int(result) if result.isascii() and result.isdecimal() else None
-if isinstance(tags, ID3):
-    image_data = [frame.data for frame in tags.getall('APIC')]
-elif getattr(audio, 'pictures', None):
-    image_data = [picture.data for picture in audio.pictures]
-elif tags.get('covr'):
-    image_data = [bytes(image) for image in tags.get('covr')]
-elif tags.get('metadata_block_picture'):
-    image_data = []
-    for encoded in tags.get('metadata_block_picture'):
-        try: image_data.append(Picture(base64.b64decode(encoded)).data)
-        except (ValueError, TypeError): pass
-else:
-    image_data = []
-artwork = [hashlib.sha256(data).hexdigest() for data in image_data if data]
-print(json.dumps({
-    'artist': value('TPE1', '\xa9ART', 'artist'),
-    'albumArtist': value('TPE2', 'aART', 'albumartist', 'album_artist'),
-    'title': value('TIT2', '\xa9nam', 'title'),
-    'album': value('TALB', '\xa9alb', 'album'),
-    'year': value('TDRC', 'TYER', '\xa9day', 'date', 'year'),
-    'isrc': value('TSRC', '----:com.apple.iTunes:ISRC', '----:spotdl:ISRC', 'isrc'),
-    'sourceUrl': value('WOAS', '----:spotdl:WOAS', 'woas'),
-    'duration': getattr(audio.info, 'length', None),
-    'trackNumber': number('trkn', 'TRCK', 'tracknumber'),
-    'discNumber': number('disk', 'TPOS', 'discnumber'),
-    'hasArtwork': bool(artwork),
-    'artworkHashes': artwork
-}))
-"#;
+pub const NATIVE_TAG_INSPECT: &str = include_str!("recording_tags.py");
 
 /// Service inspecting and repairing embedded audio tags across MP3, FLAC, M4A/MP4, OGG, Opus, and WAV containers.
 #[derive(Clone)]
@@ -260,17 +234,14 @@ impl AudioTaggerService {
     /// Creates a new [`AudioTaggerService`].
     #[must_use]
     pub fn new() -> Self {
-        let ffmpeg_bin = std::env::var("FFMPEG_PATH").unwrap_or_else(|_| String::from("ffmpeg"));
-        let ffprobe_bin = std::env::var("FFPROBE_PATH").unwrap_or_else(|_| String::from("ffprobe"));
-        let python_bin = std::env::var("PYTHON_PATH").unwrap_or_else(|_| {
-            if cfg!(windows) {
-                String::from("python")
-            } else {
-                String::from("python3")
-            }
-        });
+        let ffmpeg_bin = super::toolchain::ffmpeg_command();
+        Self::with_tools(Arc::new(DefaultProcessRunner::new()), ffmpeg_bin, super::toolchain::python_command(None))
+    }
+
+    pub(crate) fn with_tools(runner: Arc<dyn ProcessRunner>, ffmpeg_bin: String, python_bin: String) -> Self {
+        let ffprobe_bin = super::toolchain::ffprobe_command(&ffmpeg_bin);
         Self {
-            runner: Arc::new(DefaultProcessRunner::new()),
+            runner,
             ffprobe_bin,
             ffmpeg_bin,
             python_bin,
@@ -392,6 +363,7 @@ impl AudioTaggerService {
         let args = vec![
             String::from("-c"),
             String::from(NATIVE_TAG_INSPECT),
+            self.ffprobe_bin.clone(),
             file_path.to_string_lossy().into_owned(),
         ];
         let res = self
@@ -422,6 +394,12 @@ impl AudioTaggerService {
 
         serde_json::from_str(&res.stdout)
             .map_err(|_| String::from("Native audio metadata inspector returned invalid data"))
+    }
+
+    pub(crate) async fn inspect_encoding(&self, path: &Path) -> Option<AudioEncoding> {
+        let format = path.extension()?.to_str()?.to_ascii_lowercase();
+        let codec = self.inspect_recording(path).await.ok().and_then(|tags| tags.codec);
+        Some(AudioEncoding { format, codec })
     }
 
     /// Verifies `file_path`'s tags against `expected` and atomically rewrites the file via FFmpeg `-c copy`

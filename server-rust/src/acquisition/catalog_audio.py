@@ -2,13 +2,20 @@
 
 import base64
 import json
+import re
 import sys
 import unicodedata
 from pathlib import Path
 
 
 def key(text):
-    return "".join(c for c in unicodedata.normalize("NFKC", text).lower() if c.isalnum())
+    normalized = "".join(c for c in unicodedata.normalize("NFKD", text).lower()
+                         if not unicodedata.combining(c))
+    return "".join(c for c in normalized if c.isalnum()) or normalized.strip()
+
+
+def release_key(text):
+    return key(re.sub(r"(?i)\s*(?:[\[(]\s*(?:deluxe(?: edition)?|expanded(?: edition)?|standard edition)\s*[)\]]|\s+EP)\s*$", "", text))
 
 
 def artists(item):
@@ -25,16 +32,71 @@ def seconds(song):
     return None
 
 
+def official_title(title, artist):
+    parts = re.split(r"\s+[-\u2013\u2014]\s+", title, maxsplit=1)
+    if len(parts) == 2 and key(parts[0]) == key(artist):
+        title = parts[1]
+    return key(re.sub(r"(?i)\s*(?:\((?:official )?audio\)|\[(?:official )?audio\])\s*$", "", title))
+
+
+def official_audio(artist, album, title):
+    from yt_dlp import YoutubeDL
+    from yt_dlp.utils import DownloadError
+
+    def named_upload(row):
+        return (row and row.get("channel_is_verified") is True
+                and key(row.get("channel") or "") == key(artist)
+                and official_title(row.get("title") or "", artist) == key(title))
+
+    opts = {"quiet": True, "skip_download": True, "cachedir": False, "noplaylist": True,
+            "socket_timeout": 12, "retries": 0, "extractor_retries": 0}
+    with YoutubeDL({**opts, "extract_flat": True, "playlistend": 12}) as ydl:
+        results = ydl.extract_info(f"ytsearch12:{artist} {title} audio", download=False)
+        ids = dict.fromkeys(row["id"] for row in (results or {}).get("entries", [])
+                            if named_upload(row) and re.fullmatch(r"[\w-]{11}", row.get("id", ""), re.ASCII))
+    if len(ids) > 3:
+        return {"ambiguous": True}
+    tracks = []
+    with YoutubeDL(opts) as ydl:
+        for video_id in ids:
+            try:
+                row = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+            except DownloadError as error:
+                if "sign in to confirm your age" in str(error).lower():
+                    continue
+                raise
+            if not named_upload(row) or row.get("id") != video_id or row.get("age_limit") != 0:
+                continue
+            release = row.get("album")
+            if release:
+                if key(row.get("artist") or "") != key(artist) or key(row.get("track") or "") != key(title):
+                    continue
+            else:
+                # A named artist upload must explicitly tie the title to the catalog release.
+                credit = re.search(r"(?im)^[ '\"\u2018\u201c]*(.+?)['\"\u2019\u201d]?\s+is taken from the album\s+['\"\u2018\u201c](.+?)['\"\u2019\u201d](?=\s*(?:[.,!?]|$))",
+                                   row.get("description") or "")
+                if credit is None or key(credit[1]) != key(title):
+                    continue
+                release = credit[2]
+            if key(release) == key(album):
+                date = row.get("release_date") or ""
+                tracks.append({"video_id": video_id, "title": title, "artists": [artist],
+                               "album": release, "year": date[:4] or None, "duration": row.get("duration")})
+    return {"tracks": tracks}
+
+
 def candidates(mode, artist, album, title):
+    if mode == "official_audio":
+        return official_audio(artist, album, title)
     from ytmusicapi import YTMusic
 
     yt = YTMusic()
-    if mode == "album":
+    if mode in ("album", "album_audio", "album_video"):
         releases = yt.search(f"{artist} {album}", filter="albums", limit=8)
         matching = {
             r["browseId"] for r in releases
-            if r.get("browseId", "").startswith("MPRE")
-            and key(r.get("title", "")) == key(album)
+            if (r.get("browseId") or "").startswith("MPRE")
+            and release_key(r.get("title") or "") == release_key(album)
             and any(key(name) == key(artist) for name in artists(r))
         }
         if len(matching) > 3:
@@ -42,16 +104,24 @@ def candidates(mode, artist, album, title):
         rows = []
         for browse_id in sorted(matching):
             release = yt.get_album(browse_id)
-            if len(release.get("tracks") or []) > 100:
+            songs = release.get("tracks") or []
+            if mode == "album_audio":
+                playlist_id = release.get("audioPlaylistId") or ""
+                if not re.fullmatch(r"OLAK5uy_[A-Za-z0-9_-]+", playlist_id):
+                    continue
+                songs = yt.get_playlist(playlist_id, limit=101).get("tracks") or []
+            if len(songs) > 100:
                 continue
             rows.extend(
                 (song, release.get("title"), release.get("year"))
-                for song in release.get("tracks") or []
+                for song in songs
             )
     else:
         query = " ".join(value for value in (artist, title, album) if value)
-        matches = yt.search(query, filter="songs", limit=8)
-        rows = [(item, (item.get("album") or {}).get("name"), None) for item in matches[:8]]
+        # Search without provider spelling suggestions and keep enough results
+        # for the Rust matcher to check release and recording metadata.
+        matches = yt.search(query, filter="songs", limit=20, ignore_spelling=True)
+        rows = [(item, (item.get("album") or {}).get("name"), None) for item in matches[:20]]
     return {"tracks": [
         {
             "video_id": song.get("videoId"),
@@ -62,7 +132,12 @@ def candidates(mode, artist, album, title):
             "duration": seconds(song),
             "explicit": song.get("isExplicit"),
         }
-        for song, name, year in rows if song.get("isAvailable", True)
+        for song, name, year in rows
+        # YouTube Music can substitute a music video in an album slot and still
+        # report the song duration for that slot. Let the song search find the audio.
+        if song.get("isAvailable", True)
+        and (song.get("videoType") == "MUSIC_VIDEO_TYPE_OMV" if mode == "album_video"
+             else song.get("videoType") not in ("MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC"))
     ]}
 
 
@@ -134,7 +209,7 @@ def tag(filename, metadata, cover):
     from mutagen.wave import WAVE
 
     # Check the actual container before writing tags to the downloaded file.
-    expected = {".mp3": MP3, ".wav": WAVE, ".m4a": MP4, ".flac": FLAC,
+    expected = {".mp3": MP3, ".wav": WAVE, ".m4a": MP4, ".mp4": MP4, ".flac": FLAC,
                 ".ogg": OggVorbis, ".opus": OggOpus}
     audio = File(filename)
     if not isinstance(audio, expected[Path(filename).suffix]):

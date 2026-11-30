@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::{fs, time::Instant};
 use unicode_normalization::UnicodeNormalization;
@@ -14,8 +16,9 @@ use super::progress::{DownloadTelemetry, ProviderRetries};
 use super::repository::{
     ImportEntry, ImportEntryStatus, ManifestDownload, SpotifyImportTrackMetadata,
 };
+use crate::audio::tagger::duration_matches;
 use super::spotdl::{
-    SpotDLDownloaderAdapter, SpotDLOutputFormat, classify_spotdl_error, downloader_error_message,
+    NATIVE_AUDIO_SELECTOR, SpotDLDownloaderAdapter, SpotDLOutputFormat, classify_spotdl_error, downloader_error_message,
     downloader_failure_code,
 };
 use crate::db::DbPool;
@@ -27,6 +30,11 @@ const MAX_TRACKS: usize = 100;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const BRIDGE: &str = include_str!("catalog_audio.py");
 type ProviderResult<T> = Result<T, &'static str>;
+type ReleaseAlternates = HashMap<(&'static str, String, String), Candidates>;
+
+fn can_try_alternate<T>(outcome: &ProviderResult<T>) -> bool {
+    matches!(outcome, Err("catalog-no-match" | "source-unavailable" | "recording-mismatch" | "auth-required"))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct CatalogTrackDetails {
@@ -65,6 +73,7 @@ struct DeezerTracks {
 struct DeezerTrack {
     id: u64,
     title: String,
+    title_short: Option<String>,
     artist: DeezerArtist,
     album: Option<Box<DeezerAlbum>>,
     duration: u32,
@@ -72,6 +81,47 @@ struct DeezerTrack {
     track_position: Option<u32>,
     disk_number: Option<u32>,
     explicit_lyrics: Option<bool>,
+}
+
+fn recording_key(text: &str) -> String {
+    static CREDITS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*(?:\((?:feat\.?|ft\.?|featuring|with)\s+[^)]+\)|\[(?:feat\.?|ft\.?|featuring|with)\s+[^\]]+\])\s*").unwrap()
+    });
+    let trimmed = CREDITS.replace_all(text, " ");
+    static ORIGINAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*(?:\(original version\)|\[original version\]|\s+[-\x{2013}\x{2014}]\s+original version)\s*$").unwrap()
+    });
+    let trimmed = ORIGINAL.replace(&trimmed, "");
+    let folded: String = trimmed.nfkd().filter(|c| !unicode_normalization::char::is_combining_mark(*c)).collect();
+    key(&folded)
+}
+
+fn search_title(text: &str) -> &str {
+    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*(?:[(\[]|\s[-\x{2013}\x{2014}])\s*(?:feat\.?\s|ft\.?\s|with\s|.*(?:remaster|remix|edition|version))").unwrap()
+    });
+    SUFFIX.find(text).map_or(text, |matched| text[..matched.start()].trim_end())
+}
+
+fn release_key(text: &str) -> String {
+    static EDITION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*(?:[(\[]\s*(?:deluxe(?:\s+edition)?|expanded(?:\s+edition)?|standard\s+edition)\s*[)\]]|\s+EP)\s*$").unwrap()
+    });
+    recording_key(&EDITION.replace(text, ""))
+}
+
+fn spotify_track_matches(source: &SpotifyImportTrackMetadata, track: &DeezerTrack, same_isrc: bool) -> bool {
+    let title = recording_key(&source.title);
+    let artist = recording_key(&source.artist);
+    let title_matches = recording_key(&track.title) == title || (same_isrc
+        && (track.title_short.as_deref().map(recording_key).as_ref() == Some(&title)
+            || recording_key(search_title(&source.title)) == recording_key(search_title(&track.title))));
+    let album_matches = source.album.as_deref()
+        .zip(track.album.as_deref())
+        .is_some_and(|(expected, release)| release_key(expected) == release_key(&release.title));
+    track.id > 0 && title_matches && recording_key(&track.artist.name) == artist
+        && duration_matches(source.duration, f64::from(track.duration))
+        && (same_isrc || album_matches)
 }
 
 #[derive(Default, Deserialize)]
@@ -93,10 +143,45 @@ struct Candidate {
 }
 
 fn key(text: &str) -> String {
-    text.nfkc()
-        .flat_map(char::to_lowercase)
+    let normalized: String = text.nfkc().flat_map(char::to_lowercase).collect();
+    let alphanumeric: String = normalized
+        .chars()
         .filter(|ch| ch.is_alphanumeric())
-        .collect()
+        .collect();
+    if alphanumeric.is_empty() {
+        normalized.trim().to_owned()
+    } else {
+        alphanumeric
+    }
+}
+
+fn remaster_suffix(text: &str) -> Option<(&str, &str)> {
+    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        let version = r"([0-9]{4})\s+remaster(?:ed)?";
+        Regex::new(&format!(
+            r"(?i)(?:\s*\(\s*{version}\s*\)|\s*\[\s*{version}\s*\]|\s+[-\x{{2013}}\x{{2014}}]\s+{version})\s*$"
+        ))
+        .unwrap()
+    });
+    let matched = SUFFIX.captures(text)?;
+    let suffix = matched.get(0)?;
+    let year = matched.iter().skip(1).flatten().next()?;
+    Some((text[..suffix.start()].trim_end(), year.as_str()))
+}
+
+fn remaster_title(title: &str, album: &str) -> Option<String> {
+    static UNDATED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*(?:\(remaster(?:ed)?\)|\[remaster(?:ed)?\]|\s+[-\x{2013}\x{2014}]\s+remaster(?:ed)?)\s*$").unwrap()
+    });
+    if crate::catalog::version_signature(Some(album)).contains("remaster")
+        && let Some(suffix) = UNDATED.find(title)
+    {
+        let base = recording_key(&title[..suffix.start()]);
+        return (!base.is_empty()).then_some(base);
+    }
+    let (base, year) = remaster_suffix(title)?;
+    let (_, album_year) = remaster_suffix(album)?;
+    (year == album_year && !base.is_empty()).then(|| recording_key(base))
 }
 
 fn valid_video_id(id: &str) -> bool {
@@ -122,25 +207,29 @@ fn choose_video(entry: &ImportEntry, candidates: &Candidates) -> ProviderResult<
         return Err("catalog-ambiguous");
     }
     let source = &entry.source;
-    let title = key(&source.title);
-    let artist = key(&source.artist);
-    let album = key(source.album.as_deref().unwrap_or_default());
-    let tolerance = (source.duration * 0.02).clamp(2.0, 5.0);
+    let title = recording_key(&source.title);
+    let artist = recording_key(&source.artist);
+    let album_name = source.album.as_deref().unwrap_or_default();
+    let album = release_key(album_name);
+    // Some releases display the remaster year on the album only.
+    let title_on_album = remaster_title(&source.title, album_name);
     let mut ids = candidates
         .tracks
         .iter()
         .filter(|row| {
-            row.title
-                .as_deref()
-                .is_some_and(|value| key(value) == title)
-                && row.artists.iter().any(|value| key(value) == artist)
+            let title_matches = row.title.as_deref().is_some_and(|value| {
+                let candidate = recording_key(value);
+                candidate == title || title_on_album.as_ref() == Some(&candidate)
+            });
+            title_matches
+                && row.artists.iter().any(|value| recording_key(value) == artist)
                 && row
                     .album
                     .as_deref()
-                    .is_some_and(|value| key(value) == album)
+                    .is_some_and(|value| release_key(value) == album)
                 && row
                     .duration
-                    .is_some_and(|value| (value - source.duration).abs() <= tolerance)
+                    .is_some_and(|value| duration_matches(source.duration, value))
                 && edition_matches(entry, row)
         })
         .filter_map(|row| row.video_id.as_deref().filter(|id| valid_video_id(id)));
@@ -192,13 +281,7 @@ impl<'a> CatalogAudio<'a> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| failure("provider-network"))?;
-        let python = std::env::var("PYTHON_PATH").unwrap_or_else(|_| {
-            if cfg!(windows) {
-                "python".into()
-            } else {
-                "python3".into()
-            }
-        });
+        let python = downloader.python_path();
         Ok(Self {
             http,
             downloader,
@@ -267,6 +350,60 @@ impl<'a> CatalogAudio<'a> {
             });
         }
         serde_json::from_value(value).map_err(|_| "catalog-unavailable")
+    }
+
+    async fn spotify_match(&self, source: &SpotifyImportTrackMetadata) -> ProviderResult<ImportEntry> {
+        let to_entry = |mut track: DeezerTrack| {
+            let album = track.album.take().ok_or("catalog-unavailable")?;
+            let item = entry(&album, track, source.position);
+            has_recording_metadata(&item.source).then_some(item).ok_or("catalog-unavailable")
+        };
+        if let Some(isrc) = source.isrc.as_deref().filter(|value| {
+            value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) {
+            match self.deezer::<DeezerTrack>(&format!("track/isrc:{isrc}")).await {
+                Ok(track) if track.isrc.as_deref().is_some_and(|code| code.eq_ignore_ascii_case(isrc))
+                    && spotify_track_matches(source, &track, true) => return to_entry(track),
+                Err("catalog-unavailable") | Ok(_) => {}
+                Err(code) => return Err(code),
+            }
+        }
+        // Keep providers' search syntax out of free-form metadata.
+        let quoted = |text: &str| text.replace(['"', '\\'], " ");
+        let title = search_title(&source.title);
+        let structured = format!(
+            "artist:\"{}\" track:\"{}\"",
+            quoted(&source.artist), quoted(title),
+        );
+        let mut seen = HashSet::new();
+        let mut verified = None;
+        for query in [structured, format!("{} {title}", source.artist)] {
+            let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+            let search: DeezerTracks = self.deezer(&format!("search?q={encoded}&limit=30")).await?;
+            for track in search.data.into_iter().filter(|track| {
+                spotify_track_matches(source, track, false) && seen.insert(track.id)
+            }).take(6) {
+                let full: DeezerTrack = self.deezer(&format!("track/{}", track.id)).await?;
+                if full.id != track.id || !spotify_track_matches(source, &full, false)
+                    || source.isrc.as_deref().zip(full.isrc.as_deref())
+                        .is_some_and(|(expected, actual)| !expected.eq_ignore_ascii_case(actual))
+                {
+                    continue;
+                }
+                if let Some(first) = &verified {
+                    let first: &DeezerTrack = first;
+                    if !first.isrc.as_deref().zip(full.isrc.as_deref())
+                        .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                    {
+                        return Err("catalog-ambiguous");
+                    }
+                } else {
+                    verified = Some(full);
+                }
+            }
+            if verified.is_some() { break; }
+        }
+        to_entry(verified.ok_or("catalog-no-match")?)
     }
 
     async fn process(
@@ -444,11 +581,7 @@ impl<'a> CatalogAudio<'a> {
         let work = tempfile::tempdir_in(self.stage).map_err(filesystem)?;
         let (_, ffmpeg, _) = self.downloader.catalog_tools();
         let format = self.output_format;
-        let extension = format.container_arg();
-        let quality = match format {
-            SpotDLOutputFormat::Mp3 => format.bitrate_arg(),
-            _ => "0",
-        };
+        let native = format == SpotDLOutputFormat::Auto;
         let mut args: Vec<String> = [
             "-m",
             "yt_dlp",
@@ -465,17 +598,24 @@ impl<'a> CatalogAudio<'a> {
             "--max-filesize",
             "100M",
             "-f",
-            "bestaudio/best",
+            if native { NATIVE_AUDIO_SELECTOR } else { "bestaudio/best" },
             "-x",
             "--audio-format",
             format.ytdlp_format_arg(),
-            "--audio-quality",
-            quality,
             "-o",
             "audio.%(ext)s",
         ]
         .map(str::to_owned)
         .into();
+        if native {
+            args.extend([
+                "--postprocessor-args".into(),
+                "ExtractAudio+ffmpeg_o:-c:a copy".into(),
+            ]);
+        } else {
+            let quality = if format == SpotDLOutputFormat::Mp3 { format.bitrate_arg() } else { "0" };
+            args.extend(["--audio-quality".into(), quality.into()]);
+        }
         let tool_name = |name: &str| {
             if cfg!(windows) {
                 format!("{name}.exe")
@@ -501,6 +641,14 @@ impl<'a> CatalogAudio<'a> {
         if !deno_on_path && let Some(deno) = local_spotdl_tool(&deno_name) {
             args.extend(["--js-runtimes".into(), format!("deno:{}", deno.display())]);
         }
+        if let Some(cookies) = self.downloader.youtube_cookie_file() {
+            // yt-dlp can update its jar. Keep writes isolated to this transfer.
+            let local_cookies = work.path().join("youtube-cookies.txt");
+            if fs::copy(cookies, &local_cookies).await.is_err() {
+                return Ok(Err("downloader-cache"));
+            }
+            args.extend(["--cookies".into(), local_cookies.to_string_lossy().into_owned()]);
+        }
         args.extend([
             "--".into(),
             format!("https://music.youtube.com/watch?v={id}"),
@@ -511,8 +659,26 @@ impl<'a> CatalogAudio<'a> {
         {
             return Ok(Err(code));
         }
-        let filename = format!("audio.{extension}");
-        let audio = work.path().join(&filename);
+        let audio = if let Some(extension) = format.container_arg() {
+            work.path().join(format!("audio.{extension}"))
+        } else {
+            let mut found = None;
+            let mut files = fs::read_dir(work.path()).await.map_err(filesystem)?;
+            while let Some(file) = files.next_entry().await.map_err(filesystem)? {
+                let path = file.path();
+                if path.file_stem().is_some_and(|name| name == "audio")
+                    && crate::audio::is_supported_audio_file(&path)
+                    && file.file_type().await.map_err(filesystem)?.is_file()
+                    && found.replace(path).is_some()
+                {
+                    return Ok(Err("download-format-missing"));
+                }
+            }
+            let Some(path) = found else {
+                return Ok(Err("download-format-missing"));
+            };
+            path
+        };
         if !fs::symlink_metadata(&audio)
             .await
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
@@ -531,7 +697,7 @@ impl<'a> CatalogAudio<'a> {
             "-c".into(),
             BRIDGE.into(),
             "tag".into(),
-            filename,
+            audio.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             payload,
             cover.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
         ];
@@ -545,11 +711,12 @@ impl<'a> CatalogAudio<'a> {
         if tags.source_url.as_deref() != Some(source.url.as_str())
             || (cover.is_some() && !tags.metadata.has_artwork)
             || !tags.duration.is_some_and(|duration| {
-                (duration - source.duration).abs() <= (source.duration * 0.02).clamp(2.0, 5.0)
+                crate::audio::tagger::duration_matches(source.duration, duration)
             })
         {
             return Ok(Err("recording-mismatch"));
         }
+        let extension = audio.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
         let target = self
             .stage
             .join(format!("deezer-{}.{extension}", uuid::Uuid::new_v4().simple()));
@@ -588,9 +755,17 @@ impl<'a> CatalogAudio<'a> {
             .collect();
         // Search without the album text as a second query. A song result must
         // still identify the requested album and pass all recording checks.
-        for album_query in [album, ""] {
+        let mut queries = vec![(album, source.title.as_str())];
+        if !album.is_empty() {
+            queries.push(("", source.title.as_str()));
+        }
+        let short_title = search_title(&source.title);
+        if !short_title.is_empty() && short_title != source.title {
+            queries.push((album, short_title));
+        }
+        for (album_query, title_query) in queries {
             let result = self
-                .search("song", &source.artist, album_query, &source.title)
+                .search("song", &source.artist, album_query, title_query)
                 .await?
                 .and_then(|mut candidates| {
                     candidates.tracks.retain(|candidate| {
@@ -626,6 +801,204 @@ impl<'a> CatalogAudio<'a> {
         self.retries
             .wait(self.context, self.end, code, report)
             .await
+    }
+
+    pub(super) async fn recover_playlist<F>(
+        mut self,
+        root: Option<&Path>,
+        manifest: &mut ManifestDownload,
+        report: impl Fn(DownloadTelemetry) -> F,
+    ) -> Result<Option<TaskError>, TaskError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let cancel = self.context.cancel_token();
+        let tagger = self.downloader.tagger();
+        super::resume::prepare_existing(self.context, &tagger, self.db, self.stage, root, manifest).await?;
+        tokio::time::timeout_at(self.end, super::admission::wait_for_provider(self.db, &cancel, || {
+            report(DownloadTelemetry { stage: "provider_cooldown", ..Default::default() })
+        })).await.map_err(|_| failure("download-timeout"))?
+            .map_err(|_| TaskError::Cancelled)?;
+        let mut recordings = HashMap::new();
+        let mut albums = HashMap::new();
+        let mut release_alternates = HashMap::new();
+        let expected = manifest.expected_count;
+        let mut ready = manifest.entries.iter().filter(|item| item.file_path.is_some() || item.library_path.is_some()).count();
+        let mut last_error = None;
+        for index in 0..manifest.entries.len() {
+            self.context.checkpoint().await?;
+            if Instant::now() >= self.end {
+                return Ok(Some(failure("download-timeout")));
+            }
+            let item = &manifest.entries[index];
+            if !item.needs_deezer_retry() { continue; }
+            let url = item.source.url.clone();
+            let progress = |stage, downloaded| report(DownloadTelemetry { stage, expected: Some(expected), downloaded, ..Default::default() });
+            let result = if let Some(result) = recordings.get(&url) {
+                Result::<PathBuf, &'static str>::clone(result)
+            } else {
+                let result = loop {
+                    progress("download", ready).await;
+                    let current = match self.spotify_match(&item.source).await {
+                        Ok(matched) => self.recover_recording(&item.source, &matched, &mut albums, &mut release_alternates, None).await?,
+                        Err(code) => Err(code),
+                    };
+                    if let Err(code) = current
+                        && self.retry(code, |stage| progress(stage, ready)).await?
+                    {
+                        continue;
+                    }
+                    break current;
+                };
+                recordings.insert(url, result.clone());
+                result
+            };
+            let item = &mut manifest.entries[index];
+            let stop = match result {
+                Ok(path) => {
+                    ready += 1;
+                    item.file_path = Some(path.to_string_lossy().into_owned());
+                    item.status = ImportEntryStatus::Downloaded;
+                    item.error = None;
+                    item.error_code = None;
+                    false
+                }
+                Err(code) => {
+                    item.status = ImportEntryStatus::FailedDownload;
+                    item.error = Some(downloader_error_message(code).into());
+                    item.error_code = Some(code.into());
+                    last_error = Some(failure(code));
+                    matches!(code, "rate-limited" | "download-timeout" | "provider-forbidden" | "bot-challenge"
+                        | "catalog-runtime" | "missing-converter" | "missing-js-runtime" | "downloader-cache")
+                }
+            };
+            super::resume::save(self.stage, manifest).await?;
+            if stop { break; }
+        }
+        Ok(last_error)
+    }
+
+    async fn recover_recording(
+        &self,
+        source: &SpotifyImportTrackMetadata,
+        matched: &ImportEntry,
+        albums: &mut HashMap<(String, String), Candidates>,
+        release_alternates: &mut ReleaseAlternates,
+        cover: Option<&Path>,
+    ) -> Result<ProviderResult<PathBuf>, TaskError> {
+        let outcome = self.recover_release(source, matched, albums, release_alternates, cover).await?;
+        if !can_try_alternate(&outcome) {
+            return Ok(outcome);
+        }
+        if let Some(album) = matched.source.album.as_deref() {
+            match self.search("official_audio", &matched.source.artist, album, &matched.source.title).await?
+                .and_then(|rows| choose_video(matched, &rows))
+            {
+                Ok(id) => {
+                    let mut published = matched.clone();
+                    published.source = source.clone();
+                    let alternative = self.transfer(&published, &id, cover).await?;
+                    if !can_try_alternate(&alternative) {
+                        return Ok(alternative);
+                    }
+                }
+                Err("catalog-no-match" | "catalog-unavailable" | "auth-required" | "source-unavailable") => {}
+                Err(code) => return Ok(Err(code)),
+            }
+        }
+        let Some(isrc) = matched.source.isrc.as_deref().filter(|value| !value.is_empty()) else {
+            return Ok(outcome);
+        };
+        let title = search_title(&matched.source.title);
+        let query = format!("{} {title}", matched.source.artist);
+        let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let result: DeezerTracks = match self.deezer(&format!("search?q={encoded}&limit=30")).await {
+            Ok(tracks) => tracks,
+            Err("catalog-unavailable") => return Ok(outcome),
+            Err(code) => return Ok(Err(code)),
+        };
+        let mut releases = HashSet::new();
+        releases.extend(matched.source.album.as_deref().map(release_key));
+        for alternate in result.data.into_iter().filter(|track| {
+            spotify_track_matches(source, track, true)
+                && recording_key(&track.title) == recording_key(&matched.source.title)
+        }).take(5) {
+            self.context.checkpoint().await?;
+            let mut full: DeezerTrack = match self.deezer(&format!("track/{}", alternate.id)).await {
+                Ok(track) => track,
+                Err("catalog-unavailable") => continue,
+                Err(code) => return Ok(Err(code)),
+            };
+            if full.id != alternate.id || !spotify_track_matches(source, &full, true)
+                || recording_key(&full.title) != recording_key(&matched.source.title)
+                || !full.isrc.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(isrc))
+                || matched.catalog.as_ref().and_then(|meta| meta.explicit)
+                    .zip(full.explicit_lyrics).is_some_and(|(a, b)| a != b)
+            {
+                continue;
+            }
+            let Some(album) = full.album.take() else { continue; };
+            if !releases.insert(release_key(&album.title)) { continue; }
+            let alternate = entry(&album, full, source.position);
+            let result = self.recover_release(source, &alternate, albums, release_alternates, cover).await?;
+            if !can_try_alternate(&result) {
+                return Ok(result);
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn recover_release(
+        &self,
+        source: &SpotifyImportTrackMetadata,
+        matched: &ImportEntry,
+        albums: &mut HashMap<(String, String), Candidates>,
+        release_alternates: &mut ReleaseAlternates,
+        cover: Option<&Path>,
+    ) -> Result<ProviderResult<PathBuf>, TaskError> {
+        let mut published = matched.clone();
+        // Keep the playlist recording identity and expected duration on disk.
+        published.source = source.clone();
+        let mut attempted = HashSet::new();
+        let mut outcome = match self.video(matched, albums).await? {
+            Ok(id) => {
+                let result = self.transfer(&published, &id, cover).await?;
+                attempted.insert(id);
+                result
+            }
+            Err(code) => Err(code),
+        };
+        if !can_try_alternate(&outcome) {
+            return Ok(outcome);
+        }
+        let Some(album) = matched.source.album.clone() else { return Ok(outcome); };
+        let artist = matched.source.album_artist.clone().unwrap_or_else(|| matched.source.artist.clone());
+        // Album slots may point at a video even when the release also links to
+        // its own audio playlist. Both still need the extracted duration check.
+        for mode in ["album_audio", "album_video"] {
+            let rows = match release_alternates.entry((mode, artist.clone(), album.clone())) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    match self.search(mode, &artist, &album, "").await? {
+                        Ok(rows) => entry.insert(rows),
+                        Err("catalog-unavailable") => continue,
+                        Err(code) => return Ok(Err(code)),
+                    }
+                }
+            };
+            match choose_video(matched, rows) {
+                Ok(id) if !attempted.contains(&id) => {
+                    outcome = self.transfer(&published, &id, cover).await?;
+                    attempted.insert(id);
+                    if !can_try_alternate(&outcome) {
+                        break;
+                    }
+                }
+                Ok(_) | Err("catalog-no-match") => {}
+                Err(code) => return Ok(Err(code)),
+            }
+        }
+        Ok(outcome)
     }
 
     pub async fn acquire<F>(
@@ -696,6 +1069,7 @@ impl<'a> CatalogAudio<'a> {
         super::resume::save(self.stage, &manifest).await?;
         let mut covers = HashMap::new();
         let mut albums = HashMap::new();
+        let mut release_alternates = HashMap::new();
         let mut last_error = None;
         let expected = manifest.expected_count;
         let mut ready = manifest
@@ -706,9 +1080,12 @@ impl<'a> CatalogAudio<'a> {
         for index in 0..manifest.entries.len() {
             self.context.checkpoint().await?;
             let item = &manifest.entries[index];
-            if item.file_path.is_some()
-                || item.library_path.is_some()
-                || item.status == ImportEntryStatus::FailedMetadataMissing
+            if item.file_path.is_some() || item.library_path.is_some() {
+                continue;
+            }
+            // Recheck older checkpoints that rejected punctuation-only titles.
+            if item.status == ImportEntryStatus::FailedMetadataMissing
+                && !has_recording_metadata(&item.source)
             {
                 continue;
             }
@@ -726,25 +1103,18 @@ impl<'a> CatalogAudio<'a> {
                     break Err("download-timeout");
                 }
                 progress("download", ready).await;
-                let result = match self.video(item, &mut albums).await? {
-                    Ok(id) => {
-                        let cover = if let Some(url) = item.source.artwork_url.as_deref() {
-                            match covers.entry(url.to_owned()) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => {
-                                    entry.insert(self.cover(url).await)
-                                }
-                            }
-                            .as_deref()
-                        } else {
-                            None
-                        };
-                        self.transfer(item, &id, cover).await?
+                let cover = if let Some(url) = item.source.artwork_url.as_deref() {
+                    match covers.entry(url.to_owned()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(self.cover(url).await)
+                        }
                     }
-                    Err(code) => Err(code),
+                    .as_deref()
+                } else {
+                    None
                 };
+                let result = self.recover_recording(&item.source, item, &mut albums, &mut release_alternates, cover).await?;
                 if let Err(code) = result {
                     if self.retry(code, |stage| progress(stage, ready)).await? {
                         continue;
@@ -773,7 +1143,6 @@ impl<'a> CatalogAudio<'a> {
                             | "download-timeout"
                             | "provider-forbidden"
                             | "bot-challenge"
-                            | "auth-required"
                             | "catalog-runtime"
                             | "missing-converter"
                             | "missing-js-runtime"
@@ -789,37 +1158,50 @@ impl<'a> CatalogAudio<'a> {
     }
 }
 
+fn has_recording_metadata(source: &SpotifyImportTrackMetadata) -> bool {
+    source.duration.is_finite()
+        && source.duration > 0.0
+        && !key(&source.title).is_empty()
+        && !key(&source.artist).is_empty()
+        && source
+            .album
+            .as_deref()
+            .is_some_and(|album| !key(album).is_empty())
+        && source
+            .url
+            .strip_prefix("https://www.deezer.com/track/")
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_some_and(|id| id > 0)
+}
+
 fn entry(album: &DeezerAlbum, track: DeezerTrack, position: usize) -> ImportEntry {
-    let ready = track.id > 0
-        && track.duration > 0
-        && !key(&track.title).is_empty()
-        && !key(&track.artist.name).is_empty()
-        && !key(&album.title).is_empty();
     let album_artist = if album.artist.name.is_empty() {
         track.artist.name.clone()
     } else {
         album.artist.name.clone()
     };
+    let source = SpotifyImportTrackMetadata {
+        position,
+        url: format!("https://www.deezer.com/track/{}", track.id),
+        title: track.title,
+        artists: vec![track.artist.name.clone()],
+        artist: track.artist.name,
+        duration: f64::from(track.duration),
+        album: Some(album.title.clone()),
+        album_artist: Some(album_artist),
+        year: album
+            .release_date
+            .as_deref()
+            .and_then(|date| date.get(..4))
+            .filter(|year| year.bytes().all(|b| b.is_ascii_digit()) && *year != "0000")
+            .map(ToOwned::to_owned),
+        artwork_url: album.cover_big.clone(),
+        isrc: track.isrc,
+    };
+    let ready = has_recording_metadata(&source);
     ImportEntry {
         position,
-        source: SpotifyImportTrackMetadata {
-            position,
-            url: format!("https://www.deezer.com/track/{}", track.id),
-            title: track.title,
-            artists: vec![track.artist.name.clone()],
-            artist: track.artist.name,
-            duration: f64::from(track.duration),
-            album: Some(album.title.clone()),
-            album_artist: Some(album_artist),
-            year: album
-                .release_date
-                .as_deref()
-                .and_then(|date| date.get(..4))
-                .filter(|year| year.bytes().all(|b| b.is_ascii_digit()) && *year != "0000")
-                .map(ToOwned::to_owned),
-            artwork_url: album.cover_big.clone(),
-            isrc: track.isrc,
-        },
+        source,
         status: if ready {
             ImportEntryStatus::Pending
         } else {
@@ -833,6 +1215,7 @@ fn entry(album: &DeezerAlbum, track: DeezerTrack, position: usize) -> ImportEntr
         provider_track_id: None,
         duplicate_of: None,
         requires_scan: None,
+        audio: None,
         catalog: Some(CatalogTrackDetails {
             track_number: track.track_position,
             disc_number: track.disk_number,
@@ -914,6 +1297,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spotify_retry_keeps_the_recording_and_does_not_substitute_a_remix() {
+        let mut source = recording(1, "Beggin (original version)", 1).source;
+        source.artist = "Madcon".into();
+        source.album = Some("Beggin".into());
+        source.duration = 219.0;
+        let mut deezer: DeezerTrack = serde_json::from_value(json!({
+            "id": 16284181, "title": "Beggin", "artist": {"name":"Madcon"},
+            "album": {"title":"Beggin EP"}, "duration": 219
+        })).unwrap();
+        assert!(spotify_track_matches(&source, &deezer, false));
+        deezer.title = "Beggin (Frank Walker Remix)".into();
+        assert!(!spotify_track_matches(&source, &deezer, false));
+        deezer.title = "Beggin".into();
+        deezer.duration = 194;
+        assert!(!spotify_track_matches(&source, &deezer, true));
+        deezer.duration = 219;
+        deezer.album.as_mut().unwrap().title = "Compilation".into();
+        assert!(!spotify_track_matches(&source, &deezer, false));
+        assert!(spotify_track_matches(&source, &deezer, true));
+        assert_eq!(recording_key("Baianá"), recording_key("Baiana"));
+        assert_eq!(recording_key("Six Days (Remix) (feat. Mos Def)"), recording_key("Six Days - Remix"));
+    }
+
+    #[test]
+    fn matches_punctuation_only_titles_without_treating_all_symbols_as_equal() {
+        let mut track = recording(2913801141, "???", 1);
+        assert_eq!(track.status, ImportEntryStatus::Pending);
+        track.source.album = Some("???".into());
+        let mut row = candidate("ZPwhib2uuJ4", "!!!", 215, "2016");
+        row["album"] = json!("???");
+        let choose = |row| {
+            let candidates = serde_json::from_value(json!({ "tracks": [row] })).unwrap();
+            choose_video(&track, &candidates)
+        };
+        assert_eq!(choose(row.clone()), Err("catalog-no-match"));
+        row["title"] = json!("???");
+        assert_eq!(choose(row.clone()), Ok("ZPwhib2uuJ4".into()));
+        row["album"] = json!("!!!");
+        assert_eq!(choose(row), Err("catalog-no-match"));
+    }
+
+    #[test]
+    fn accepts_a_remaster_suffix_on_the_same_album_and_checks_the_recording() {
+        let mut track = recording(135367320, "Stand Back (2016 Remaster)", 1);
+        track.source.artist = "Stevie Nicks".into();
+        track.source.album = Some("The Wild Heart (2016 Remastered)".into());
+        track.source.duration = 291.0;
+        track.source.year = Some("1983".into());
+        let mut row = json!({
+            "video_id": "q3jrhQvoCSc", "title": "Stand Back", "artists": ["Stevie Nicks"],
+            "album": "The Wild Heart (2016 Remastered)", "duration": 292, "explicit": false
+        });
+        let choose = |track: &ImportEntry, row| {
+            let candidates = serde_json::from_value(json!({ "tracks": [row] })).unwrap();
+            choose_video(track, &candidates)
+        };
+        assert_eq!(choose(&track, row.clone()), Ok("q3jrhQvoCSc".into()));
+        row["duration"] = json!(272);
+        assert_eq!(choose(&track, row.clone()), Err("catalog-no-match"));
+        row["duration"] = json!(292);
+        row["title"] = json!("Stand Back (Live)");
+        assert_eq!(choose(&track, row.clone()), Err("catalog-no-match"));
+        row["title"] = json!("Stand Back");
+        row["album"] = json!("The Wild Heart");
+        assert_eq!(choose(&track, row.clone()), Err("catalog-no-match"));
+        track.source.album = Some("The Wild Heart (2023 Remastered)".into());
+        row["album"] = json!("The Wild Heart (2023 Remastered)");
+        assert_eq!(choose(&track, row), Err("catalog-no-match"));
+    }
+
     #[derive(Default)]
     struct Fixture {
         rate_limited: AtomicBool,
@@ -934,21 +1388,26 @@ mod tests {
             if args[0] == "-m" {
                 assert_eq!(args[1], "yt_dlp");
                 assert!(args.iter().any(|arg| arg == "--no-playlist"));
-                let option = |name: &str| {
-                    args.windows(2).find(|pair| pair[0] == name).unwrap()[1].as_str()
-                };
-                let format = option("--audio-format");
+                let option = |name: &str| args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].as_str());
+                let format = option("--audio-format").unwrap();
                 let url = args.last().unwrap().to_owned();
                 self.downloads.lock().unwrap().push((
                     url.clone(),
                     format.to_owned(),
-                    option("--audio-quality").to_owned(),
+                    option("--audio-quality").unwrap_or_default().to_owned(),
                 ));
                 if url.ends_with("fixture0002") && self.rate_limited.swap(false, Ordering::SeqCst) {
                     exit_code = Some(1);
                     stderr = "HTTP Error 429: Too Many Requests".into();
                 } else {
-                    let path = options.cwd.unwrap().join(format!("audio.{format}"));
+                    let extension = if format == "best" {
+                        assert_eq!(option("-f"), Some(NATIVE_AUDIO_SELECTOR));
+                        assert_eq!(option("--postprocessor-args"), Some("ExtractAudio+ffmpeg_o:-c:a copy"));
+                        if url.ends_with("fixture0002") { "opus" } else { "m4a" }
+                    } else {
+                        format
+                    };
+                    let path = options.cwd.unwrap().join(format!("audio.{extension}"));
                     fs::write(path, b"simulated audio").await.unwrap();
                 }
             } else if args[1] != BRIDGE {
@@ -962,7 +1421,7 @@ mod tests {
             } else if args[2] == "album" {
                 stdout = json!({"tracks":[
                     candidate("fixture0001", "Ellipse", 214, "2016"),
-                    candidate("fixture0003", "Monolith", 215, "2016"),
+                    candidate("fixture0003", "???", 215, "2016"),
                 ]})
                 .to_string();
             } else {
@@ -1028,11 +1487,13 @@ mod tests {
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let stage = fs::canonicalize(directory.path()).await.unwrap();
+        let mut legacy_punctuation_track = recording(3, "???", 3);
+        legacy_punctuation_track.status = ImportEntryStatus::FailedMetadataMissing;
         let initial = ManifestDownload {
             entries: vec![
                 recording(1, "Ellipse", 1),
                 recording(2, "SVU", 2),
-                recording(3, "Monolith", 3),
+                legacy_punctuation_track,
             ],
             expected_count: 3,
             name: None,
@@ -1064,7 +1525,10 @@ mod tests {
             cached.entries[1].error_code.as_deref(),
             Some("rate-limited")
         );
-        assert_eq!(cached.entries[2].status, ImportEntryStatus::Pending);
+        assert_eq!(
+            cached.entries[2].status,
+            ImportEntryStatus::FailedMetadataMissing
+        );
         let first_file = cached.entries[0].file_path.clone().unwrap();
         assert_eq!(Path::new(&first_file).extension().unwrap(), "mp3");
         assert_eq!(fixture.downloads.lock().unwrap().len(), 2);
@@ -1080,7 +1544,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("UPDATE plugin_configs SET config_json=? WHERE plugin_id='spotdl-downloader'")
-            .bind(json!({"outputFormat": " M4A "}).to_string())
+            .bind(json!({"outputFormat": " Auto "}).to_string())
             .execute(db.inner())
             .await
             .unwrap();
@@ -1095,11 +1559,11 @@ mod tests {
             resumed.entries[0].file_path.as_deref(),
             Some(first_file.as_str())
         );
-        for entry in &resumed.entries[1..] {
+        for (entry, extension) in resumed.entries[1..].iter().zip(["opus", "m4a"]) {
             assert_eq!(entry.status, ImportEntryStatus::Downloaded);
             assert_eq!(
                 Path::new(entry.file_path.as_ref().unwrap()).extension().unwrap(),
-                "m4a"
+                extension
             );
         }
         assert_eq!(
@@ -1107,8 +1571,8 @@ mod tests {
             [
                 ("fixture0001", "mp3", "320k"),
                 ("fixture0002", "mp3", "320k"),
-                ("fixture0002", "m4a", "0"),
-                ("fixture0003", "m4a", "0"),
+                ("fixture0002", "best", ""),
+                ("fixture0003", "best", ""),
             ]
             .map(|(id, format, quality)| (
                 format!("https://music.youtube.com/watch?v={id}"),

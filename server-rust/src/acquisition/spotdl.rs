@@ -2,7 +2,7 @@
 //!
 //! Ports:
 //! - `server/src/domain/spotdl-format.ts`:
-//!   - [`SpotDLOutputFormat`] (`best | mp3 | flac | m4a | ogg | opus | wav`) and [`spotdl_format_args`]
+//!   - [`SpotDLOutputFormat`] (`best | auto | mp3 | flac | m4a | ogg | opus | wav`) and [`spotdl_format_args`]
 //! - `server/src/domain/acquisition-url-policy.ts`:
 //!   - [`canonical_spotify_url`], [`canonical_manual_acquisition_url`], [`validate_spotdl_request`]
 //! - `server/src/domain/spotdl-downloader-adapter.ts`:
@@ -35,6 +35,7 @@ pub const SPOTDL_LIBRARY_TEMPLATE: &str =
 pub enum SpotDLOutputFormat {
     #[default]
     Best,
+    Auto,
     Mp3,
     Flac,
     M4a,
@@ -44,13 +45,14 @@ pub enum SpotDLOutputFormat {
 }
 
 impl SpotDLOutputFormat {
-    /// Parses a format string (`"best" | "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav"`).
+    /// Parses a format string (`"best" | "auto" | "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav"`).
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self::Best);
         };
         match s.to_ascii_lowercase().as_str() {
             "best" => Ok(Self::Best),
+            "auto" => Ok(Self::Auto),
             "mp3" => Ok(Self::Mp3),
             "flac" => Ok(Self::Flac),
             "m4a" => Ok(Self::M4a),
@@ -69,23 +71,27 @@ impl SpotDLOutputFormat {
         }
     }
 
-    /// On-disk extension and concrete `spotdl --format` argument.
+    /// On-disk extension for a fixed format. Auto selects it per recording.
     #[must_use]
-    pub const fn container_arg(self) -> &'static str {
+    pub const fn container_arg(self) -> Option<&'static str> {
         match self {
-            Self::Best | Self::M4a => "m4a",
-            Self::Mp3 => "mp3",
-            Self::Flac => "flac",
-            Self::Ogg => "ogg",
-            Self::Opus => "opus",
-            Self::Wav => "wav",
+            Self::Auto => None,
+            Self::Best | Self::M4a => Some("m4a"),
+            Self::Mp3 => Some("mp3"),
+            Self::Flac => Some("flac"),
+            Self::Ogg => Some("ogg"),
+            Self::Opus => Some("opus"),
+            Self::Wav => Some("wav"),
         }
     }
 
     pub(super) const fn ytdlp_format_arg(self) -> &'static str {
         match self {
             Self::Ogg => "vorbis",
-            _ => self.container_arg(),
+            _ => match self.container_arg() {
+                Some(extension) => extension,
+                None => "best",
+            },
         }
     }
 
@@ -103,13 +109,23 @@ impl SpotDLOutputFormat {
 /// Returns the `["--format", <container>, "--bitrate", <bitrate>]` CLI flags for `format`.
 #[must_use]
 pub fn spotdl_format_args(format: SpotDLOutputFormat) -> Vec<String> {
+    let Some(container) = format.container_arg() else {
+        return Vec::new();
+    };
     vec![
         String::from("--format"),
-        format.container_arg().to_owned(),
+        container.to_owned(),
         String::from("--bitrate"),
         format.bitrate_arg().to_owned(),
     ]
 }
+
+// A codec allowlist keeps yt-dlp's "best" audio extraction in its stream-copy paths.
+pub(super) const NATIVE_AUDIO_SELECTOR: &str = concat!(
+    "bestaudio[acodec~='^(mp4a[.]|aac$|opus$|vorbis$|mp3$|flac$)']/",
+    "best[acodec~='^(mp4a[.]|aac$|opus$|vorbis$|mp3$|flac$)']"
+);
+const NATIVE_SPOTDL_BRIDGE: &str = include_str!("spotdl_native.py");
 
 /// Error returned when an acquisition URL or search query violates security policy.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -862,8 +878,8 @@ impl SpotDLDownloaderAdapter {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            spotdl_path: std::env::var("SPOTDL_PATH").unwrap_or_else(|_| String::from("spotdl")),
-            ffmpeg_path: std::env::var("FFMPEG_PATH").unwrap_or_else(|_| String::from("ffmpeg")),
+            spotdl_path: crate::audio::toolchain::spotdl_command(),
+            ffmpeg_path: crate::audio::toolchain::ffmpeg_command(),
             output_format: Ok(SpotDLOutputFormat::Best),
             runner: Arc::new(DefaultProcessRunner::new()),
             timeout_ms: 300_000,
@@ -886,7 +902,13 @@ impl SpotDLDownloaderAdapter {
     }
 
     pub(super) fn tagger(&self) -> crate::audio::AudioTaggerService {
-        crate::audio::AudioTaggerService::with_runner(Arc::clone(&self.runner))
+        crate::audio::AudioTaggerService::with_tools(
+            Arc::clone(&self.runner), self.ffmpeg_path.clone(), self.python_path(),
+        )
+    }
+
+    pub(super) fn python_path(&self) -> String {
+        crate::audio::toolchain::python_command(Some(&self.spotdl_path))
     }
 
     pub(super) fn catalog_tools(&self) -> (&dyn ProcessRunner, &str, Option<&PrivacyManager>) {
@@ -901,7 +923,17 @@ impl SpotDLDownloaderAdapter {
         self.output_format.as_ref().copied().map_err(String::as_str)
     }
 
-    /// Overrides the executable; otherwise `SPOTDL_PATH` or `spotdl` on PATH is used.
+    pub(super) fn youtube_cookie_file(&self) -> Option<&Path> {
+        self.cookie_file.as_deref().map(Path::new)
+    }
+
+    pub(super) fn for_output_format(&self, format: SpotDLOutputFormat) -> Self {
+        let mut adapter = self.clone();
+        adapter.output_format = Ok(format);
+        adapter
+    }
+
+    /// Overrides the executable selected from the environment, local venv, or PATH.
     #[must_use]
     pub fn with_spotdl_path(mut self, path: impl Into<String>) -> Self {
         self.spotdl_path = path.into();
@@ -1231,10 +1263,10 @@ impl SpotDLDownloaderAdapter {
         let python_args = ["-c", "import spotdl, yt_dlp, ytmusicapi, mutagen; from spotdl.utils.deno import is_deno_installed; raise SystemExit(0 if is_deno_installed() else 2)"]
             .map(str::to_owned);
         let deno_args = ["--version".to_owned()];
-        let python = if cfg!(windows) { "python" } else { "python3" };
+        let python = self.python_path();
         let (converter, packages, deno) = tokio::join!(
             self.runner.run(&self.ffmpeg_path, &ffmpeg_args, options()),
-            self.runner.run(python, &python_args, options()),
+            self.runner.run(&python, &python_args, options()),
             self.runner.run("deno", &deno_args, options()),
         );
         let converter_ok = converter.is_ok_and(|result| result.exit_code == Some(0));
@@ -1310,8 +1342,7 @@ impl SpotDLDownloaderAdapter {
             .tempfile_in(stage)
             .map_err(|_| fail("Could not create the Spotify page output file"))?
             .into_temp_path();
-        let python = std::env::var("PYTHON_PATH")
-            .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+        let python = self.python_path();
         let args = [
             "-c".into(),
             BRIDGE.into(),
@@ -1508,8 +1539,19 @@ impl SpotDLDownloaderAdapter {
             }
         }
         let started = std::time::SystemTime::now();
+        let python;
+        let (command, args) = if self.output_format() == Ok(SpotDLOutputFormat::Auto) {
+            python = self.python_path();
+            let mut bridge_args = vec![
+                "-c".into(), NATIVE_SPOTDL_BRIDGE.into(), NATIVE_AUDIO_SELECTOR.into(),
+            ];
+            bridge_args.extend(args);
+            (python.as_str(), bridge_args)
+        } else {
+            (self.spotdl_path.as_str(), args)
+        };
         let work = self.runner.run(
-            &self.spotdl_path,
+            command,
             &args,
             ProcessOptions {
                 cwd: Some(request.output_directory.clone()),
@@ -1662,10 +1704,15 @@ mod settings_tests {
         ] {
             let format =
                 SpotDLOutputFormat::from_plugin_config(&json!({"outputFormat": setting})).unwrap();
-            assert_eq!(format.container_arg(), extension);
+            assert_eq!(format.container_arg(), Some(extension));
             assert_eq!(spotdl_format_args(format)[1], extension);
             assert_eq!(format.ytdlp_format_arg(), ytdlp_format);
         }
+        let native = SpotDLOutputFormat::parse(Some(" AUTO ")).unwrap();
+        assert_eq!(native, SpotDLOutputFormat::Auto);
+        assert_eq!(native.container_arg(), None);
+        assert!(spotdl_format_args(native).is_empty());
+        assert_eq!(native.ytdlp_format_arg(), "best");
         for config in [
             json!({}),
             json!({"outputFormat": null}),

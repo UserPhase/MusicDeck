@@ -11,6 +11,7 @@ pub mod shrink;
 pub mod silence;
 pub(crate) mod analysis_scan;
 pub mod tagger;
+pub(crate) mod toolchain;
 
 pub use loudness::{
     LOUDNESS_CACHE_TTL_MS, LOUDNESS_TARGET, LibraryScanStatus,

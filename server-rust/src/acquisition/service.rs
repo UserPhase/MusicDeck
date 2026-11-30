@@ -168,6 +168,8 @@ pub struct AcquiredFileRecord {
     /// True when the job linked to an existing library file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<crate::audio::tagger::AudioEncoding>,
     pub status: String,
 }
 
@@ -253,6 +255,7 @@ pub struct AcquisitionCreateOptions {
     pub spotify_url: Option<String>,
     #[serde(default)]
     pub auto_play: Option<bool>,
+    pub output_format: Option<super::spotdl::SpotDLOutputFormat>,
 }
 
 /// Real-time SSE event broadcast by [`AcquisitionService`].
@@ -820,6 +823,8 @@ impl AcquisitionService {
                     "Saved download target is unavailable. Submit the download again.".into(),
                 )
             })?;
+        let override_adapter = target.output_format.map(|format| downloader.for_output_format(format));
+        let downloader = override_adapter.as_ref().unwrap_or(downloader);
         let job_id = &job.id;
         let library = match self.library.as_ref().zip(config) {
             Some((library, config)) => Some(library.ready(config).await?),
@@ -1049,6 +1054,7 @@ impl AcquisitionService {
                 provider_track_id: Some(id.clone()),
                 connection_id: Some(backend.connection_id.clone()),
                 reused: entry.library_reused,
+                audio: entry.audio.clone(),
                 status: "imported".into(),
             });
         }

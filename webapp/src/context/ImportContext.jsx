@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { cancelSpotifyPlaylistImport, getSpotifyPlaylistImport, startSpotifyPlaylistImport } from "../api/playlists";
+import { cancelSpotifyPlaylistImport, getSpotifyPlaylistImport, retrySpotifyPlaylistWithDeezer, startSpotifyPlaylistImport } from "../api/playlists";
 import { useAuth } from "./AuthContext";
 import { assertBrowserIntegrationAllowed } from "../services/privacyPolicy";
 
@@ -44,6 +44,8 @@ export function ImportProvider({ children }) {
   const [openProgressToken, setOpenProgressToken] = useState(0);
   const [notice, setNotice] = useState(null);
   const [statusRetrying, setStatusRetrying] = useState(false);
+  const [deezerRetryPending, setDeezerRetryPending] = useState(false);
+  const [deezerRetryError, setDeezerRetryError] = useState("");
 
   useEffect(() => {
     const jobId = sessionStorage.getItem(storageKey);
@@ -91,6 +93,7 @@ export function ImportProvider({ children }) {
           : `Successfully imported '${job.playlistName}'!`,
         playlistId: job.playlistId,
         trackErrors: job.trackErrors,
+        deezerRetryJobId: job.canRetryWithDeezer ? job.id : undefined,
       });
     } else {
       setNotice({
@@ -98,6 +101,7 @@ export function ImportProvider({ children }) {
         text: job.error || "Could not import the Spotify playlist.",
         playlistId: job.playlistId,
         trackErrors: job.trackErrors,
+        deezerRetryJobId: job.canRetryWithDeezer ? job.id : undefined,
       });
     }
     setIsMinimized(false);
@@ -109,9 +113,9 @@ export function ImportProvider({ children }) {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const startImport = useCallback(async (url, timeout) => {
+  const startImport = useCallback(async (url, timeout, outputFormat) => {
     assertBrowserIntegrationAllowed("imports");
-    const started = await startSpotifyPlaylistImport(url, timeout);
+    const started = await startSpotifyPlaylistImport(url, timeout, outputFormat);
     setStatusRetrying(false);
     setNotice(null);
     setJob(started);
@@ -132,6 +136,22 @@ export function ImportProvider({ children }) {
     setIsMinimized(false);
     setOpenProgressToken((current) => current + 1);
   }, []);
+  async function retryWithDeezer(jobId) {
+    setDeezerRetryPending(true);
+    setDeezerRetryError("");
+    try {
+      assertBrowserIntegrationAllowed("imports");
+      const queued = await retrySpotifyPlaylistWithDeezer(jobId);
+      setJob(queued);
+      setStatusRetrying(false);
+      setIsMinimized(true);
+      setNotice({ type: "success", text: "Retrying missing tracks with Deezer / yt-dlp in the background…" });
+    } catch (error) {
+      setDeezerRetryError(error?.message || "Could not retry the playlist with Deezer.");
+    } finally {
+      setDeezerRetryPending(false);
+    }
+  }
 
   return <ImportContext.Provider value={{ job, isMinimized, statusRetrying, openProgressToken, startImport, cancelImport, minimize, openProgress, setNotice }}>
     {children}
@@ -144,10 +164,15 @@ export function ImportProvider({ children }) {
         <summary>Track errors ({notice.trackErrors.length})</summary>
         <ul>{notice.trackErrors.map(({ position, title, message }) => <li key={position}>{title || `Track ${position}`} · {message}</li>)}</ul>
       </details>}
-      {(notice.playlistId || notice.trackErrors?.length > 0) && <div className="playlist-notice-actions">
+      {(notice.playlistId || notice.trackErrors?.length > 0 || notice.deezerRetryJobId) && <div className="playlist-notice-actions">
         {notice.playlistId && <Link to={`/playlist/${encodeURIComponent(notice.playlistId)}`} onClick={() => setNotice(null)}>Open playlist</Link>}
+        {notice.deezerRetryJobId && <button type="button" disabled={deezerRetryPending || Boolean(activeJobId)}
+          onClick={() => void retryWithDeezer(notice.deezerRetryJobId)}>
+          {deezerRetryPending ? "Starting retry…" : "Try again with Deezer / yt-dlp"}
+        </button>}
         <button type="button" onClick={() => setNotice(null)}>Dismiss</button>
       </div>}
+      {notice.deezerRetryJobId && deezerRetryError && <p role="alert">{deezerRetryError}</p>}
     </div>}
   </ImportContext.Provider>;
 }

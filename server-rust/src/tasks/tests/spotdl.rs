@@ -90,7 +90,7 @@ impl ProcessRunner for SuccessfulProcessRunner {
                 signal: None,
             });
         }
-        if args.first().is_some_and(|arg| arg == "-c") {
+        if args.first().is_some_and(|arg| arg == "-c") && !args.iter().any(|arg| arg == "download") {
             let file = tokio::fs::read(args.last().expect("tag inspection filename"))
                 .await
                 .unwrap();
@@ -103,7 +103,7 @@ impl ProcessRunner for SuccessfulProcessRunner {
                 exit_code: Some(0),
                 stdout: json!({
                     "hasArtwork": false, "sourceUrl": format!("https://open.spotify.com/track/{id}"),
-                    "duration": if file[44] == 9 { 60.0 } else { 180.0 }
+                    "duration": if file[44] == 9 { 60.0 } else { 180.0 }, "codec": "pcm_s16le"
                 })
                 .to_string(),
                 stderr: String::new(),
@@ -689,7 +689,10 @@ async fn resumes_interrupted_playlists_in_place_and_reuses_library_audio() {
             })
             .await
             .unwrap();
-            let resumed = imports.start(url, &user, Some(&manager)).await.unwrap();
+            let resumed = imports.start_with_options(
+                url, Default::default(), Some(crate::acquisition::SpotDLOutputFormat::Auto), &user,
+                Some(&manager),
+            ).await.unwrap();
             assert_eq!(resumed.id, initial.id);
             manager
                 .wait_for_settlement(&task_for(initial.id.clone()).await, Duration::from_secs(8))
@@ -715,6 +718,7 @@ async fn resumes_interrupted_playlists_in_place_and_reuses_library_audio() {
                 AcquisitionCreateOptions {
                     user_id: "alice".into(),
                     track_id: Some(format!("https://open.spotify.com/track/{FIRST_RECORDING}")),
+                    output_format: Some(crate::acquisition::SpotDLOutputFormat::Auto),
                     ..Default::default()
                 },
                 Some(&manager),
@@ -733,7 +737,11 @@ async fn resumes_interrupted_playlists_in_place_and_reuses_library_audio() {
             .await
             .unwrap();
         assert_eq!(reused.status, AcquisitionJobStatus::Completed);
-        assert!(reused.files.unwrap()[0].reused);
+        let files = reused.files.unwrap();
+        assert!(files[0].reused);
+        let audio = files[0].audio.as_ref().unwrap();
+        assert_eq!(audio.format, "wav");
+        assert_eq!(audio.codec.as_deref(), Some("pcm_s16le"));
         assert_eq!(scan_requests.load(Ordering::SeqCst), scans_before_reuse);
         let downloads = process.downloads.lock().unwrap();
         assert_eq!(downloads.len(), 2);
@@ -1271,7 +1279,9 @@ fn unconfigured_spotdl_without_path_binary_fails_using_production_defaults() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "tasks::tests::spotdl::unconfigured_spotdl_without_path_binary_fails_using_production_defaults", "--nocapture"])
         .env_remove("SPOTDL_PATH")
+        .env_remove("VIRTUAL_ENV")
         .env("PATH", path.path())
+        .current_dir(path.path())
         .env(CHILD, "1")
         .output().expect("run isolated missing-binary test");
     assert!(

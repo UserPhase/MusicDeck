@@ -21,7 +21,7 @@ type ServerJob = {
   requestedTitle?: string;
   requestedArtist?: string;
   requestedAlbumId?: string;
-  files?: { title?: string; artist?: string }[];
+  files?: { title?: string; artist?: string; audio?: { format: string; codec?: string } }[];
   errorMessage?: string;
   progress?: { percent?: number; bytesDownloaded?: number; totalBytes?: number; speedBytesPerSecond?: number };
 };
@@ -43,6 +43,7 @@ function ServerDownloadRow({ job, online, onUpdate }: { job: ServerJob; online: 
   const active = isActive(job);
   const canRetry = ["failed", "partial", "cancelled"].includes(job.status);
   const waiting = job.stage === "provider_cooldown" || job.stage === "retry_wait";
+  const audioFiles = job.files?.filter(file => file.audio) ?? [];
   async function updateJob() {
     setPending(true);
     setActionError("");
@@ -63,6 +64,13 @@ function ServerDownloadRow({ job, online, onUpdate }: { job: ServerJob; online: 
     {downloader && job.status !== "queued" && <p>{downloader}</p>}
     {(job.status === "completed" || job.status === "partial") && Boolean(job.importedCount) &&
       <p>{job.importedCount} {job.importedCount === 1 ? "track" : "tracks"} indexed in the library</p>}
+    {audioFiles.length > 0 && <details>
+      <summary>Audio formats</summary>
+      <ul>{audioFiles.map((file, index) => <li key={index}>
+        {file.title || `Track ${index + 1}`} · {file.audio?.format.toUpperCase()}
+        {file.audio?.codec && ` (${file.audio.codec})`}
+      </li>)}</ul>
+    </details>}
     {job.status === "downloading" && !waiting && <>
       <progress max={100} value={value} aria-label={`${title} download progress`} />
       <p className="server-download-transfer">

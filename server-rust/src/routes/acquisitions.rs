@@ -40,6 +40,7 @@ struct StartSpotifyImportBody {
     pub playlist_url: String,
     #[serde(default)]
     pub timeout: PlaylistImportTimeout,
+    pub output_format: Option<crate::acquisition::SpotDLOutputFormat>,
 }
 
 /// Builds the router for `/api/acquisitions/*` and `/api/v1/playlists/import-spotify*`.
@@ -73,6 +74,10 @@ pub fn acquisition_routes() -> Router<AppState> {
         .route(
             "/api/v1/playlists/import-spotify/:job_id/cancel",
             post(cancel_spotify_playlist_import_handler),
+        )
+        .route(
+            "/api/v1/playlists/import-spotify/:job_id/retry-deezer",
+            post(retry_deezer_playlist_import_handler),
         )
 }
 
@@ -274,9 +279,10 @@ async fn start_spotify_playlist_import_handler(
 
     match state
         .spotify_imports()
-        .start_with_timeout(
+        .start_with_options(
             &body.playlist_url,
             body.timeout,
+            body.output_format,
             &auth.user,
             Some(state.tasks()),
         )
@@ -324,12 +330,30 @@ async fn get_spotify_playlist_import_handler(
     let Some(job) = state.spotify_imports().get(&job_id, &auth.user.id).await else {
         return Err(ServerError::NotFound(String::from("Import job not found")));
     };
+    let can_retry = state.config().acquisition_deezer_ytdlp && job.can_retry_with_deezer();
+    let mut value = public_import_job(job, params.get("summary").is_some_and(|value| value == "1"));
+    value["canRetryWithDeezer"] = json!(can_retry);
     Ok((
         StatusCode::OK,
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(json!({ "job": public_import_job(job, params.get("summary").is_some_and(|value| value == "1")) })),
+        Json(json!({ "job": value })),
     )
         .into_response())
+}
+
+async fn retry_deezer_playlist_import_handler(
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+    Path(job_id): Path<String>,
+) -> Result<Response, ServerError> {
+    match state.spotify_imports().retry_deezer(&job_id, &auth.user, state.tasks(), &state.config()).await {
+        Ok(job) => Ok((StatusCode::ACCEPTED, Json(json!({ "job": public_import_job(job, true) }))).into_response()),
+        Err(error) if error == "NOT_FOUND" => Err(ServerError::NotFound("Import job not found".into())),
+        Err(error) if error == "FORBIDDEN" => Err(ServerError::Forbidden("Deezer playlist retry is disabled".into())),
+        Err(error) if error.starts_with("CAPACITY:") => Ok(capacity_response(&error)),
+        Err(error) if error.starts_with("STORAGE:") => Err(ServerError::Internal(error)),
+        Err(error) => Err(ServerError::BadRequest(error)),
+    }
 }
 
 async fn cancel_spotify_playlist_import_handler(
@@ -493,10 +517,12 @@ mod tests {
         let legacy: StartSpotifyImportBody =
             serde_json::from_value(json!({ "playlistUrl": url })).unwrap();
         assert_eq!(legacy.timeout, PlaylistImportTimeout::Auto);
+        assert_eq!(legacy.output_format, None);
         let manual: StartSpotifyImportBody = serde_json::from_value(json!({
-            "playlistUrl": url, "timeout": { "mode": "manual", "minutes": 90 }
+            "playlistUrl": url, "timeout": { "mode": "manual", "minutes": 90 }, "outputFormat": "auto"
         }))
         .unwrap();
+        assert_eq!(manual.output_format, Some(crate::acquisition::SpotDLOutputFormat::Auto));
         assert_eq!(
             manual.timeout,
             PlaylistImportTimeout::Manual { minutes: 90 }

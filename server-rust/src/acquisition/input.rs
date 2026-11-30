@@ -88,6 +88,8 @@ pub(super) struct ValidatedTarget {
     pub expected_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deezer: Vec<DeezerTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<super::spotdl::SpotDLOutputFormat>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -340,6 +342,7 @@ impl ValidatedTarget {
             operands,
             expected_count,
             deezer,
+            output_format: options.output_format,
         })
     }
 }

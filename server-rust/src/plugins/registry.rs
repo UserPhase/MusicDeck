@@ -1124,6 +1124,10 @@ impl SpotDLDownloaderPlugin {
                                     label: String::from("Default (M4A) - recommended"),
                                 },
                                 PluginConfigOption {
+                                    value: json!("auto"),
+                                    label: String::from("Auto (keep source codec)"),
+                                },
+                                PluginConfigOption {
                                     value: json!("m4a"),
                                     label: String::from("M4A (AAC)"),
                                 },

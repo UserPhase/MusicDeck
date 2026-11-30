@@ -198,9 +198,15 @@ impl<'a> LibraryRecordingLookup<'a> {
                 .and_then(normalize_isrc)
                 .zip(tags.metadata.isrc.as_deref().and_then(normalize_isrc))
                 .is_some_and(|(a, b)| a == b);
-            // Exact source identity wins. ISRC-only reuse also needs edition metadata and duration.
+            // Exact source identity wins once the duration has been verified.
+            let valid_duration = source.duration <= 0.0 || tags.duration.is_some_and(|duration| {
+                crate::audio::tagger::duration_matches(source.duration, duration)
+            });
             if exact_url {
-                return Ok(Some(relative.clone()));
+                if valid_duration {
+                    return Ok(Some(relative.clone()));
+                }
+                continue;
             }
             if actual_url.is_none()
                 && isrc_match
@@ -215,9 +221,8 @@ impl<'a> LibraryRecordingLookup<'a> {
                     .as_deref()
                     .zip(source.album.as_deref())
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                && tags.duration.is_some_and(|duration| {
-                    source.duration > 0.0 && (duration - source.duration).abs() <= 2.0
-                })
+                && source.duration > 0.0
+                && valid_duration
             {
                 // Keep looking for an exact Spotify match even if the ISRC
                 // candidates turn out to be ambiguous.
@@ -506,6 +511,13 @@ fn recording_match(
     metadata: &SpotifyImportTrackMetadata,
     spotify_url: Option<&str>,
 ) -> Option<bool> {
+    if metadata.duration > 0.0
+        && existing.duration.is_some_and(|duration| {
+            !crate::audio::tagger::duration_matches(metadata.duration, duration)
+        })
+    {
+        return Some(false);
+    }
     if let Some((expected, actual)) = deezer_track_url(&metadata.url)
         .zip(existing.source_url.as_deref().and_then(deezer_track_url))
     {
@@ -551,7 +563,7 @@ fn recording_match(
         )
         && existing
             .duration
-            .is_some_and(|value| value > 0.0 && duration > 0.0 && (value - duration).abs() <= 1.0)
+            .is_some_and(|value| duration > 0.0 && crate::audio::tagger::duration_matches(duration, value))
     {
         return Some(
             first == second && existing.disc_number.unwrap_or(1) == staged.disc_number.unwrap_or(1),

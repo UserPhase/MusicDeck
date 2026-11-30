@@ -177,12 +177,16 @@ mod tests {
             unreadable_manifest: None,
             playlist_intent: None,
             timeout: PlaylistImportTimeout::Auto,
+            output_format: Some(SpotDLOutputFormat::Auto),
+            retry_with_deezer: false,
+            retry_playlist_revision: None,
             download_sample: None,
         };
 
         repo.save(&stored).await.expect("save import checkpoint");
         let loaded = repo.get("spimp_1", "alice").await.expect("load checkpoint");
         assert_eq!(loaded.job.playlist_name.as_deref(), Some("Synthwave"));
+        assert_eq!(loaded.output_format, Some(SpotDLOutputFormat::Auto));
         assert_eq!(repo.unfinished().await.len(), 1);
 
         let acq = AcquisitionService::new(Some(pool.clone()));

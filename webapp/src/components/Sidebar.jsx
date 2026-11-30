@@ -125,7 +125,7 @@ function Sidebar({ id }) {
 
   const navigate = useNavigate();
   const [cancelPending, setCancelPending] = useState(false);
-  const { job: importJob, statusRetrying, openProgressToken, startImport, cancelImport, minimize } = useImport();
+  const { job: importJob, statusRetrying, openProgressToken, startImport, cancelImport, minimize, setNotice: setImportNotice } = useImport();
   const importStage = importJob?.stage;
   const discovering = importStage === "discovering";
   const isScanStage = importStage === "scan" || importStage === "scanning";
@@ -141,6 +141,7 @@ function Sidebar({ id }) {
   const [playlistName, setPlaylistName] = useState("");
   const [description, setDescription] = useState("");
   const [playlistUrl, setPlaylistUrl] = useState("");
+  const [outputFormat, setOutputFormat] = useState("");
   const [timeoutMode, setTimeoutMode] = useState("auto");
   const [timeoutMinutes, setTimeoutMinutes] = useState("60");
   const [timeoutError, setTimeoutError] = useState("");
@@ -245,15 +246,15 @@ function Sidebar({ id }) {
       loadPlaylists();
       window.dispatchEvent(new Event("playlistsChanged"));
       setModalStep(null);
-      setNotice(importJob.status === "partial"
-        ? { type: "warning", text: importJob.error || `Only part of '${importJob.playlistName}' could be imported.`, trackErrors: importJob.trackErrors }
+      setImportNotice(importJob.status === "partial"
+        ? { type: "warning", text: importJob.error || `Only part of '${importJob.playlistName}' could be imported.`, trackErrors: importJob.trackErrors, deezerRetryJobId: importJob.canRetryWithDeezer ? importJob.id : undefined }
         : { type: "success", text: `Successfully imported '${importJob.playlistName}'!` });
       navigate(`/playlist/${encodeURIComponent(importJob.playlistId)}`);
     } else {
-      setNotice({ type: importJob.status === "cancelled" ? "success" : "error", text: importJob.error || "Could not import the Spotify playlist.", trackErrors: importJob.trackErrors });
+      setImportNotice({ type: importJob.status === "cancelled" ? "success" : "error", text: importJob.error || "Could not import the Spotify playlist.", trackErrors: importJob.trackErrors, deezerRetryJobId: importJob.canRetryWithDeezer ? importJob.id : undefined });
       setModalStep(importJob.status === "cancelled" ? null : "import");
     }
-  }, [importJob, modalStep, loadPlaylists, navigate, setNotice]);
+  }, [importJob, modalStep, loadPlaylists, navigate, setImportNotice]);
 
   useEffect(() => {
 
@@ -294,6 +295,7 @@ function Sidebar({ id }) {
     setPlaylistName("");
     setDescription("");
     setPlaylistUrl("");
+    setOutputFormat("");
     setTimeoutMode("auto");
     setTimeoutMinutes("60");
     setTimeoutError("");
@@ -369,7 +371,7 @@ function Sidebar({ id }) {
     setBusy(true);
     try {
       const timeout = timeoutMode === "manual" ? { mode: "manual", minutes } : { mode: "auto" };
-      await startImport(playlistUrl.trim(), timeout);
+      await startImport(playlistUrl.trim(), timeout, outputFormat || undefined);
       setModalStep("progress");
     } catch (error) {
       setNotice({ type: "error", text: error.message || "Could not import the Spotify playlist." });
@@ -529,6 +531,17 @@ function Sidebar({ id }) {
                   <label htmlFor="spotify-playlist-url">Spotify playlist URL</label>
                   <input id="spotify-playlist-url" type="url" value={playlistUrl} onChange={(event) => { setPlaylistUrl(event.target.value); setFormError(""); }} placeholder="https://open.spotify.com/playlist/..." aria-invalid={Boolean(formError)} aria-describedby={formError ? "spotify-url-error" : undefined} autoFocus disabled={busy} />
                   {formError && <p id="spotify-url-error" className="playlist-modal-error" role="alert">{formError}</p>}
+                  <label htmlFor="spotify-import-audio-format">Audio format</label>
+                  <select id="spotify-import-audio-format" value={outputFormat} onChange={(event) => setOutputFormat(event.target.value)} disabled={busy}>
+                    <option value="">Use server setting</option>
+                    <option value="auto">Auto (keep source codec)</option>
+                    <option value="m4a">M4A (AAC)</option>
+                    <option value="opus">Opus</option>
+                    <option value="mp3">MP3</option>
+                    <option value="flac">FLAC</option>
+                    <option value="ogg">OGG Vorbis</option>
+                    <option value="wav">WAV</option>
+                  </select>
                   <label htmlFor="spotify-import-timeout-mode">Download timeout</label>
                   <select id="spotify-import-timeout-mode" value={timeoutMode} onChange={(event) => { setTimeoutMode(event.target.value); setTimeoutError(""); }} aria-describedby="spotify-import-timeout-help" disabled={busy}>
                     <option value="auto">Auto</option>
