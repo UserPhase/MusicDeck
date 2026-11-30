@@ -43,7 +43,7 @@ docker run --rm \
   --mount "type=volume,src=${VOLUME_PREFIX}-config,dst=/app/config" \
   --mount "type=volume,src=${VOLUME_PREFIX}-cache,dst=/app/cache" \
   --mount "type=bind,src=$SERVER_DIR/tests,dst=/bridge/tests,readonly" \
-  --mount "type=bind,src=$SERVER_DIR/src/acquisition,dst=/bridge/src/acquisition,readonly" \
+  --mount "type=bind,src=$SERVER_DIR/src,dst=/bridge/src,readonly" \
   "$IMAGE" \
   sh -ec '
     test "$(id -u)" = "$PUID"
