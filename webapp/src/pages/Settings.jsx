@@ -667,7 +667,7 @@ function Settings() {
                 <option value="256">256 kbps</option>
                 <option value="320">320 kbps</option>
                 <option value="direct">Direct passthrough (no server normalization)</option>
-                <option value="original">Original/Lossless</option>
+                <option value="original">Original</option>
               </select>
             </label>
           </article>
@@ -675,16 +675,16 @@ function Settings() {
           <article className="settings-row">
             <div className="settings-row-copy">
               <h3>Download Quality</h3>
-              <p>Choose the format used when saving music for offline playback.</p>
+              <p>Original keeps the library file. Bitrate limits can convert larger files to MP3.</p>
             </div>
             <label className="settings-select-control">
               <span>Download quality</span>
               <select value={downloadQuality} onChange={handleDownloadQualityChange}>
-                <option value="lossless">Lossless (FLAC / Original)</option>
-                <option value="320kbps">320 kbps (High Quality MP3)</option>
-                <option value="256kbps">256 kbps (Medium)</option>
-                <option value="192kbps">192 kbps (Standard)</option>
-                <option value="128kbps">128 kbps (Data Saver)</option>
+                <option value="lossless">Original file</option>
+                <option value="320kbps">Up to 320 kbps</option>
+                <option value="256kbps">Up to 256 kbps</option>
+                <option value="192kbps">Up to 192 kbps</option>
+                <option value="128kbps">Up to 128 kbps</option>
               </select>
             </label>
           </article>

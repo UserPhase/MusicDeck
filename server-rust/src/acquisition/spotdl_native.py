@@ -1,10 +1,12 @@
 """Run spotDL with a stream-copy output container selected per recording."""
 
 import asyncio
+import json
 import logging
 import shlex
 import sys
 from copy import copy
+from pathlib import Path
 
 
 def native_format(codec):
@@ -64,7 +66,17 @@ def install_native_download(selector):
         )
         song = copy(song)
         song.download_url = url
-        return await download(worker, song)
+        result = await download(worker, song)
+        if result[1] is not None:
+            path = Path(result[1])
+            try:
+                path.with_name(path.name + ".source.json").write_text(json.dumps({
+                    **{key: info.get(key) for key in ("ext", "acodec", "abr", "asr")},
+                    "processing": "streamCopy",
+                }), encoding="utf-8")
+            except OSError:
+                logger.debug("Could not save native audio source diagnostics")
+        return result
 
     Downloader.async_search_and_download = download_native
 

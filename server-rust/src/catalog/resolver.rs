@@ -14,6 +14,7 @@
 //!    the request; if all sources fail, returns [`SourceUnavailableError`].
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -492,6 +493,7 @@ impl SourceResolver {
                             if_range.filter(|_| previous_session.is_none()),
                             None,
                             previous_source,
+                            false,
                         )
                         .await?;
                     if let Some(representation) = representation {
@@ -500,7 +502,7 @@ impl SourceResolver {
                     return Ok(result);
                 }
             }
-            self.open_stream(key, range, if_range, pin.representation.get(), None)
+            self.open_stream(key, range, if_range, pin.representation.get(), None, false)
                 .await
                 .map(|(result, _)| result)
         })
@@ -514,6 +516,35 @@ impl SourceResolver {
         })
     }
 
+    pub(crate) async fn fetch_device_download(
+        &self, key: &PlaybackStreamKey<'_>, range: Option<&str>, if_range: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<StreamResult, SourceUnavailableError> {
+        tokio::time::timeout_at(deadline, self.open_stream(key, range, if_range, None, None, true))
+            .await.unwrap_or_else(|_| Err(SourceUnavailableError::default())).map(|(stream, _)| stream)
+    }
+
+    async fn download_source_audio(&self, source: &SourceRef, provider: &RegisteredProvider) -> Option<AudioMetadataSummary> {
+        let reported = async {
+            tokio::time::timeout(Duration::from_secs(2), provider.provider.get_track(&source.provider_item_id))
+                .await.ok()?.ok()?.and_then(|track| track.audio_metadata)
+        };
+        let measured = async {
+            let root = self.library.music_root()?.to_owned();
+            let path = provider.provider.get_track_file_path(&source.provider_item_id).await.ok()??;
+            let file = tokio::task::spawn_blocking(move || {
+                crate::audio::safe_music_path(Path::new(&root), Path::new(&path), false).ok().filter(|path| path.is_file())
+            }).await.ok()??;
+            let audio = crate::audio::AudioTaggerService::new().inspect_encoding(&file).await?;
+            Some(AudioMetadataSummary {
+                codec: audio.codec, container: audio.container.or(Some(audio.format)), bitrate_kbps: audio.bitrate_kbps,
+                sample_rate_hz: audio.sample_rate_hz, bit_depth: audio.bit_depth, channels: None,
+            })
+        };
+        let (reported, measured) = tokio::join!(reported, tokio::time::timeout(Duration::from_secs(4), measured));
+        measured.ok().flatten().or(reported)
+    }
+
     async fn open_stream(
         &self,
         key: &PlaybackStreamKey<'_>,
@@ -521,6 +552,7 @@ impl SourceResolver {
         if_range: Option<&str>,
         pin: Option<&StreamRepresentation>,
         previous_source: Option<&SourceRef>,
+        device_download: bool,
     ) -> Result<(StreamResult, Option<StreamRepresentation>), SourceUnavailableError> {
         let mut candidates = self
             .try_candidate_sources(key.track, key.preferred_source)
@@ -536,9 +568,15 @@ impl SourceResolver {
             }) {
                 continue;
             }
+            let metadata = if device_download {
+                self.download_source_audio(&source, &provider).await
+            } else { None };
+            let bitrate = if device_download {
+                device_bitrate_cap(key.max_bit_rate, metadata.as_ref())
+            } else { key.max_bit_rate };
             let mut result = match provider
                 .provider
-                .fetch_stream(&source.provider_item_id, range, if_range, key.max_bit_rate)
+                .fetch_stream(&source.provider_item_id, range, if_range, bitrate)
                 .await
             {
                 Ok(result) => result,
@@ -573,8 +611,8 @@ impl SourceResolver {
                     continue;
                 }
                 let mut stream_info = result.audio_stream.take().unwrap_or(AudioStreamInfo {
-                    direct: key.max_bit_rate.is_none(),
-                    requested_bitrate_kbps: key.max_bit_rate,
+                    direct: bitrate.is_none(),
+                    requested_bitrate_kbps: bitrate,
                     source_connection_id: None,
                     source_item_id: None,
                 });
@@ -601,6 +639,19 @@ impl SourceResolver {
                 };
                 stream_info.source_connection_id = Some(source.connection_id.clone());
                 stream_info.source_item_id = Some(source.provider_item_id.clone());
+                if device_download {
+                    result.headers.remove("x-musicdeck-source-audio");
+                    result.headers.insert("x-musicdeck-download-mode", HeaderValue::from_static(
+                        if stream_info.direct { "original" } else { "transcode-requested" },
+                    ));
+                    if let Some(metadata) = metadata
+                        && let Ok(json) = serde_json::to_string(&metadata)
+                        && json.len() <= 512
+                        && let Ok(value) = HeaderValue::from_str(&json)
+                    {
+                        result.headers.insert("x-musicdeck-source-audio", value);
+                    }
+                }
                 result.audio_stream = Some(stream_info);
                 return Ok((result, representation));
             }
@@ -736,6 +787,21 @@ impl SourceResolver {
 
         Ok(true)
     }
+}
+
+fn device_bitrate_cap(requested: Option<u32>, source: Option<&AudioMetadataSummary>) -> Option<u32> {
+    requested.filter(|cap| source.and_then(|audio| audio.bitrate_kbps).is_some_and(|rate| rate > *cap))
+}
+
+#[test]
+fn device_download_only_requests_a_lower_bitrate_than_the_source() {
+    let mut source = AudioMetadataSummary { bitrate_kbps: Some(128), ..Default::default() };
+    assert_eq!(device_bitrate_cap(Some(320), Some(&source)), None);
+    assert_eq!(device_bitrate_cap(Some(128), Some(&source)), None);
+    assert_eq!(device_bitrate_cap(Some(128), None), None);
+    source.bitrate_kbps = Some(992);
+    assert_eq!(device_bitrate_cap(None, Some(&source)), None);
+    assert_eq!(device_bitrate_cap(Some(192), Some(&source)), Some(192));
 }
 
 #[cfg(test)]

@@ -251,7 +251,7 @@ function Sidebar({ id }) {
         : { type: "success", text: `Successfully imported '${importJob.playlistName}'!` });
       navigate(`/playlist/${encodeURIComponent(importJob.playlistId)}`);
     } else {
-      setImportNotice({ type: importJob.status === "cancelled" ? "success" : "error", text: importJob.error || "Could not import the Spotify playlist.", trackErrors: importJob.trackErrors, deezerRetryJobId: importJob.canRetryWithDeezer ? importJob.id : undefined });
+      setImportNotice({ type: importJob.status === "cancelled" ? "success" : "error", text: importJob.error || "Could not import the Spotify playlist.", playlistId: importJob.playlistId, trackErrors: importJob.trackErrors, deezerRetryJobId: importJob.canRetryWithDeezer ? importJob.id : undefined });
       setModalStep(importJob.status === "cancelled" ? null : "import");
     }
   }, [importJob, modalStep, loadPlaylists, navigate, setImportNotice]);

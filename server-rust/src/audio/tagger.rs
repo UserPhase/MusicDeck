@@ -24,8 +24,8 @@ use crate::audio::loudness::safe_music_path;
 use crate::tasks::{DefaultProcessRunner, ProcessOptions, ProcessRunner};
 
 /// Supported audio container file extensions for metadata inspection & repair.
-pub const SUPPORTED_AUDIO_EXTENSIONS: [&str; 7] =
-    ["mp3", "flac", "m4a", "mp4", "ogg", "opus", "wav"];
+pub const SUPPORTED_AUDIO_EXTENSIONS: [&str; 11] =
+    ["mp3", "flac", "m4a", "mp4", "ogg", "opus", "wav", "alac", "aif", "aiff", "aac"];
 
 /// Returns `true` if `file_path` has a supported audio container extension.
 #[must_use]
@@ -118,15 +118,44 @@ pub(crate) struct RecordingTags {
     pub source_url: Option<String>,
     pub duration: Option<f64>,
     pub codec: Option<String>,
+    pub container: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub lossless: Option<bool>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AudioEncoding {
     pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lossless: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processing: Option<AudioProcessing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::providers::AudioMetadataSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioProcessing {
+    LibraryOriginal,
+    StreamCopy,
+    OutputFormatRequested,
+    TranscodeRequested,
 }
 
 pub(crate) fn duration_matches(expected: f64, actual: f64) -> bool {
@@ -398,8 +427,12 @@ impl AudioTaggerService {
 
     pub(crate) async fn inspect_encoding(&self, path: &Path) -> Option<AudioEncoding> {
         let format = path.extension()?.to_str()?.to_ascii_lowercase();
-        let codec = self.inspect_recording(path).await.ok().and_then(|tags| tags.codec);
-        Some(AudioEncoding { format, codec })
+        let tags = self.inspect_recording(path).await.ok()?;
+        Some(AudioEncoding {
+            format, codec: tags.codec, container: tags.container, bitrate_kbps: tags.bitrate_kbps,
+            sample_rate_hz: tags.sample_rate_hz, bit_depth: tags.bit_depth, lossless: tags.lossless,
+            processing: None, source: None,
+        })
     }
 
     /// Verifies `file_path`'s tags against `expected` and atomically rewrites the file via FFmpeg `-c copy`

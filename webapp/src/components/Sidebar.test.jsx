@@ -348,6 +348,21 @@ test("retries the same incomplete playlist with Deezer from the result notice", 
   expect(startSpotifyPlaylistImport).toHaveBeenCalledTimes(1);
 });
 
+test("keeps an existing playlist openable when a later import attempt fails", async () => {
+  startSpotifyPlaylistImport.mockResolvedValue({
+    id: "job-retry-failed", status: "failed", playlistId: "mdpl_existing", canRetryWithDeezer: true,
+    error: "Some tracks could not be recovered.",
+  });
+  renderSidebar([]);
+  fireEvent.click(screen.getByRole("button", { name: /add playlist/i }));
+  fireEvent.click(screen.getByRole("button", { name: /import spotify playlist/i }));
+  fireEvent.change(screen.getByLabelText("Spotify playlist URL"), { target: { value: "https://open.spotify.com/playlist/abc123" } });
+  fireEvent.click(screen.getByRole("button", { name: "Import & Download" }));
+
+  expect(await screen.findByRole("link", { name: "Open playlist" })).toHaveAttribute("href", "/playlist/mdpl_existing");
+  expect(screen.getByRole("button", { name: "Try again with Deezer / yt-dlp" })).toBeEnabled();
+});
+
 test("restores a saved import after a transient failure and shows its provider cooldown", async () => {
   jest.useFakeTimers();
   try {

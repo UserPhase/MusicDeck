@@ -602,7 +602,7 @@ export async function startSilenceScan(parameters) {
   return (await request("/api/playback/silence-scan", { method: "POST", body: JSON.stringify(parameters) })).scan;
 }
 
-export function getStreamUrl(songId, source, streamQuality = "original") {
+export function getStreamUrl(songId, source, streamQuality = "original", deviceDownload = false) {
   if (!songId) {
     return null;
   }
@@ -613,6 +613,7 @@ export function getStreamUrl(songId, source, streamQuality = "original") {
   if (["128", "192", "256", "320"].includes(streamQuality)) {
     params.set("maxBitRate", streamQuality);
   }
+  if (deviceDownload) params.set("deviceDownload", "1");
 
   const query = params.toString();
   return query ? `${base}?${query}` : base;

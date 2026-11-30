@@ -180,6 +180,7 @@ mod tests {
             output_format: Some(SpotDLOutputFormat::Auto),
             retry_with_deezer: false,
             retry_playlist_revision: None,
+            retry_attached_positions: None,
             download_sample: None,
         };
 

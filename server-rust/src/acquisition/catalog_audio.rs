@@ -604,6 +604,9 @@ impl<'a> CatalogAudio<'a> {
             format.ytdlp_format_arg(),
             "-o",
             "audio.%(ext)s",
+            "--no-simulate",
+            "--print",
+            "before_dl:musicdeck-source:%(.{ext,acodec,abr,asr})j",
         ]
         .map(str::to_owned)
         .into();
@@ -653,12 +656,13 @@ impl<'a> CatalogAudio<'a> {
             "--".into(),
             format!("https://music.youtube.com/watch?v={id}"),
         ]);
-        if let Err(code) = self
+        let transfer = match self
             .process(work.path(), &args, "source-unavailable")
             .await?
         {
-            return Ok(Err(code));
-        }
+            Ok(output) => output,
+            Err(code) => return Ok(Err(code)),
+        };
         let audio = if let Some(extension) = format.container_arg() {
             work.path().join(format!("audio.{extension}"))
         } else {
@@ -721,6 +725,13 @@ impl<'a> CatalogAudio<'a> {
             .stage
             .join(format!("deezer-{}.{extension}", uuid::Uuid::new_v4().simple()));
         fs::rename(audio, &target).await.map_err(filesystem)?;
+        if let Some(mut info) = transfer.stdout.lines().find_map(|line| {
+            let payload = line.strip_prefix("musicdeck-source:")?.trim();
+            (payload.len() <= 4096).then(|| serde_json::from_str::<serde_json::Value>(payload).ok()).flatten()
+        }).filter(serde_json::Value::is_object) {
+            info["processing"] = serde_json::json!(if native { "streamCopy" } else { "transcodeRequested" });
+            let _ = fs::write(super::resume::source_sidecar(&target), info.to_string()).await;
+        }
         Ok(Ok(target))
     }
 

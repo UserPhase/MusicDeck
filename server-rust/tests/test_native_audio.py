@@ -75,13 +75,41 @@ class NativeAudioTests(unittest.TestCase):
 
             with patch.object(Downloader, "async_search_and_download", download):
                 with patch("spotdl.providers.audio.base.AudioProvider", autospec=True) as provider:
-                    provider.return_value.get_download_metadata.side_effect = lambda url: {"acodec": url}
+                    provider.return_value.get_download_metadata.side_effect = lambda url: {
+                        "acodec": url, "ext": sources[url].suffix[1:], "abr": 128,
+                    }
                     NATIVE["install_native_download"]("bestaudio")
                     results = asyncio.run(download_all())
 
             self.assertEqual(downloader.errors, [])
             self.assertEqual(downloader.settings["format"], "mp3")
             self.assertEqual([file.suffix for _, file in results], [".opus", ".m4a"])
+            for source, file in results:
+                metadata = json.loads(file.with_name(file.name + ".source.json").read_text(encoding="utf-8"))
+                self.assertEqual(metadata["acodec"], source.name)
+                self.assertEqual(metadata["processing"], "streamCopy")
+
+    def test_inspects_original_lossless_and_lossy_stream_properties(self):
+        with tempfile.TemporaryDirectory() as directory:
+            variants = [
+                ("flac", "flac", "flac", 24, ("-sample_fmt", "s32")),
+                ("m4a", "alac", "alac", 24, ("-sample_fmt", "s32p")),
+                ("wav", "pcm_s24le", "pcm_s24le", 24, ()),
+                ("mp3", "libmp3lame", "mp3", None, ("-b:a", "128k")),
+            ]
+            for extension, encoder, codec, depth, args in variants:
+                with self.subTest(codec=codec):
+                    audio = Path(directory) / f"source.{extension}"
+                    make_audio(audio, encoder, "-ar", "48000", *args)
+                    original = audio.read_bytes()
+                    tags = inspect(audio)
+                    self.assertEqual(tags["codec"], codec)
+                    self.assertEqual(tags["sampleRateHz"], 48000)
+                    self.assertEqual(tags["bitDepth"], depth)
+                    self.assertEqual(tags["lossless"], depth is not None)
+                    if codec == "mp3":
+                        self.assertEqual(tags["bitrateKbps"], 128)
+                    self.assertEqual(audio.read_bytes(), original)
 
     def test_ytdlp_native_postprocessor_and_tags_keep_opus_packets(self):
         with tempfile.TemporaryDirectory() as directory:

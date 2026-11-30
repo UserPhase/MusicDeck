@@ -1008,6 +1008,7 @@ impl AcquisitionService {
                 &music_root,
                 &mut manifest,
                 &downloader.tagger(),
+                downloader.output_format(),
             ),
         )
         .await?;

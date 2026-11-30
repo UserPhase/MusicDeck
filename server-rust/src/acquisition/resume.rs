@@ -930,6 +930,29 @@ where
     Ok(last_error)
 }
 
+pub(super) fn source_sidecar(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".source.json");
+    path.with_file_name(name)
+}
+
+async fn download_source(stage: &Path, path: &str) -> Option<(crate::providers::AudioMetadataSummary, crate::audio::tagger::AudioProcessing)> {
+    let path = source_sidecar(Path::new(path));
+    let metadata = fs::symlink_metadata(&path).await.ok()?;
+    if !metadata.is_file() || metadata.len() > 4096 || !fs::canonicalize(&path).await.ok()?.starts_with(stage) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&fs::read(&path).await.ok()?).ok()?;
+    let code = |name: &str| value[name].as_str().filter(|text| {
+        !text.is_empty() && text.len() <= 32 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }).map(str::to_owned);
+    let number = |name: &str| value[name].as_f64().filter(|n| (1.0..=f64::from(u32::MAX)).contains(n)).map(|n| n.round() as u32);
+    Some((crate::providers::AudioMetadataSummary {
+        codec: code("acodec"), container: code("ext"), bitrate_kbps: number("abr"),
+        sample_rate_hz: number("asr"), ..Default::default()
+    }, serde_json::from_value(value["processing"].clone()).ok()?))
+}
+
 pub(super) async fn publish(
     context: &TaskRunContext,
     journal: &PublicationJournal<'_>,
@@ -937,6 +960,7 @@ pub(super) async fn publish(
     root: &Path,
     manifest: &mut ManifestDownload,
     tagger: &AudioTaggerService,
+    format: Result<super::spotdl::SpotDLOutputFormat, &str>,
 ) -> Result<(), TaskError> {
     let mut files = HashMap::<String, (String, bool)>::new();
     let mut encodings = HashMap::new();
@@ -990,7 +1014,33 @@ pub(super) async fn publish(
                 };
                 cache.insert(encoding);
             }
-            entry.audio = encodings[path].clone();
+            if let Some(mut encoding) = encodings[path].clone() {
+                use crate::audio::tagger::AudioProcessing;
+                if entry.library_reused && (entry.file_path.is_none() || entry.requires_scan == Some(false) && entry.audio.is_none()) {
+                    encoding.processing = Some(AudioProcessing::LibraryOriginal);
+                    encoding.source = Some(crate::providers::AudioMetadataSummary {
+                        codec: encoding.codec.clone(), container: encoding.container.clone(), bitrate_kbps: encoding.bitrate_kbps,
+                        sample_rate_hz: encoding.sample_rate_hz, bit_depth: encoding.bit_depth, channels: None,
+                    });
+                } else if let Some(previous) = &entry.audio {
+                    encoding.processing = previous.processing;
+                    encoding.source = previous.source.clone();
+                } else if let Some(path) = entry.file_path.as_deref() {
+                    if let Some((source, processing)) = download_source(stage, path).await {
+                        encoding.processing = Some(processing);
+                        encoding.source = Some(source);
+                    } else {
+                        encoding.processing = format.ok().map(|format| {
+                            if format == super::spotdl::SpotDLOutputFormat::Auto {
+                                AudioProcessing::StreamCopy
+                            } else {
+                                AudioProcessing::OutputFormatRequested
+                            }
+                        });
+                    }
+                }
+                entry.audio = Some(encoding);
+            }
         }
         if changed == 32 {
             save(stage, manifest).await?;
@@ -1181,7 +1231,11 @@ mod tests {
                 fs::write(&args[6], response.to_string()).await.unwrap();
             } else if args.first().is_some_and(|arg| arg == "-c") {
                 let path = Path::new(args.last().unwrap());
-                let id = staged_recording_id(path).unwrap();
+                let id = if path.file_name().is_some_and(|name| name == "reused.wav") {
+                    "recording0"
+                } else {
+                    staged_recording_id(path).unwrap()
+                };
                 stdout = json!({"sourceUrl": format!("https://open.spotify.com/track/{id}"), "duration":180.0,"hasArtwork":false}).to_string();
             } else if args.last().is_some_and(|arg| arg == BATCH_INPUT) {
                 let directory = options.cwd.unwrap();

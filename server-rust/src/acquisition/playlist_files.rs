@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -91,6 +91,7 @@ pub(super) struct LibraryRecordingLookup<'a> {
     root: &'a Path,
     receipts: HashMap<String, Vec<(String, Vec<u8>)>>,
     albums: HashMap<PathBuf, AlbumTitles>,
+    inspected: HashMap<PathBuf, Option<RecordingTags>>,
 }
 
 impl<'a> LibraryRecordingLookup<'a> {
@@ -127,6 +128,7 @@ impl<'a> LibraryRecordingLookup<'a> {
             root,
             receipts,
             albums: HashMap::new(),
+            inspected: HashMap::new(),
         })
     }
 
@@ -139,15 +141,23 @@ impl<'a> LibraryRecordingLookup<'a> {
         let catalog_url = deezer_track_url(&source.url);
         let catalog = catalog_url.is_some();
         let url = catalog_url.or_else(|| spotify_track_url(&source.url));
-        if let Some(saved) = url.as_ref().and_then(|url| self.receipts.get(url)) {
+        let saved = url.as_ref().and_then(|url| self.receipts.get(url));
+        let mut receipt = None;
+        if let Some(saved) = saved {
             for (path, digest) in saved {
                 let relative = PathBuf::from(path.as_str());
                 if let Some(file) = regular_library_file(root, &relative).await
-                    && digest_file(file)
+                    && digest_file(file.clone())
                         .await
                         .is_ok_and(|actual| actual.as_slice() == digest)
                 {
-                    return Ok(Some(relative));
+                    let tags = inspector.inspect_recording(&file).await.unwrap_or_default();
+                    if tags.duration.is_none_or(|duration| crate::audio::tagger::duration_matches(source.duration, duration)) {
+                        let rank = audio_preference(&tags, true);
+                        if receipt.as_ref().is_none_or(|(_, previous)| rank > *previous) {
+                            receipt = Some((relative, rank));
+                        }
+                    }
                 }
             }
         }
@@ -166,73 +176,45 @@ impl<'a> LibraryRecordingLookup<'a> {
         } else {
             library_album(source)
         };
-        if !self.albums.contains_key(&album) {
-            let titles = if artist_only {
-                artist_titles(root, &album).await?
-            } else {
-                album_titles(root, &album).await?
-            };
-            self.albums.insert(album.clone(), titles);
-        }
         let title = sanitize_segment(&source.title, "Unknown Track").to_lowercase();
-        let mut matched = None;
-        for relative in self.albums[&album].get(&title).into_iter().flatten() {
-            let Some(file) = regular_library_file(root, relative).await else {
-                continue;
-            };
-            let Ok(tags) = inspector.inspect_recording(&file).await else {
-                continue;
-            };
-            let actual_url = tags.source_url.as_deref().and_then(if catalog {
-                deezer_track_url
-            } else {
-                spotify_track_url
-            });
-            let exact_url = url
-                .as_ref()
-                .zip(actual_url.as_ref())
-                .is_some_and(|(a, b)| a == b);
-            let isrc_match = source
-                .isrc
-                .as_deref()
-                .and_then(normalize_isrc)
-                .zip(tags.metadata.isrc.as_deref().and_then(normalize_isrc))
-                .is_some_and(|(a, b)| a == b);
-            // Exact source identity wins once the duration has been verified.
-            let valid_duration = source.duration <= 0.0 || tags.duration.is_some_and(|duration| {
-                crate::audio::tagger::duration_matches(source.duration, duration)
-            });
-            if exact_url {
-                if valid_duration {
-                    return Ok(Some(relative.clone()));
-                }
-                continue;
+        let artist_title = format!("{} - {title}", sanitize_segment(&source.artist, "Unknown Artist").to_lowercase());
+        let mut directories = vec![album.clone()];
+        if let Some(album_artist) = source.album_artist.as_deref().filter(|name| !name.eq_ignore_ascii_case(&source.artist)) {
+            let alternative = PathBuf::from(sanitize_segment(album_artist, "Unknown Artist"));
+            directories.push(album.file_name().filter(|_| !artist_only).map_or_else(|| alternative.clone(), |name| alternative.join(name)));
+        }
+        let mut candidates = BTreeSet::new();
+        for directory in directories {
+            if !self.albums.contains_key(&directory) {
+                self.albums.insert(directory.clone(), artist_titles(root, &directory).await?);
             }
-            if actual_url.is_none()
-                && isrc_match
-                && tags
-                    .metadata
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| title.eq_ignore_ascii_case(&source.title))
-                && tags
-                    .metadata
-                    .album
-                    .as_deref()
-                    .zip(source.album.as_deref())
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                && source.duration > 0.0
-                && valid_duration
-            {
-                // Keep looking for an exact Spotify match even if the ISRC
-                // candidates turn out to be ambiguous.
-                match matched {
-                    None => matched = Some(Some(relative.clone())),
-                    Some(_) => matched = Some(None),
+            let titles = &self.albums[&directory];
+            candidates.extend([&title, &artist_title].into_iter().filter_map(|name| titles.get(name)).flatten().cloned());
+            if !artist_only {
+                // Tags can identify user files whose names differ from the track title.
+                // Keep this scan scoped to the release and reuse one probe per file.
+                let tagged: BTreeSet<_> = titles.values().flatten().cloned().collect();
+                candidates.extend(tagged.into_iter().take(128));
+            }
+        }
+        let mut matched = receipt;
+        for relative in candidates {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.inspected.entry(relative.clone()) {
+                let tags = match regular_library_file(root, &relative).await {
+                    Some(file) => inspector.inspect_recording(&file).await.ok(),
+                    None => None,
+                };
+                entry.insert(tags);
+            }
+            if let Some(tags) = &self.inspected[&relative] && library_recording_matches(tags, source) {
+                let downloaded = saved.is_some_and(|files| navidrome_path(&relative).is_some_and(|path| files.iter().any(|(file, _)| *file == path)));
+                let rank = audio_preference(tags, downloaded);
+                if matched.as_ref().is_none_or(|(path, current)| rank > *current || (rank == *current && relative < *path)) {
+                    matched = Some((relative, rank));
                 }
             }
         }
-        Ok(matched.flatten())
+        Ok(matched.map(|(path, _)| path))
     }
 }
 
@@ -281,7 +263,11 @@ async fn album_titles(root: &Path, album: &Path) -> io::Result<AlbumTitles> {
             if let Some((base, suffix)) = stem.rsplit_once(" [")
                 && suffix.ends_with(']')
             {
-                titles.entry(base.to_owned()).or_default().push(relative);
+                titles.entry(base.to_owned()).or_default().push(relative.clone());
+            }
+            let numbered = stem.trim_start_matches(|character: char| character.is_ascii_digit() || matches!(character, ' ' | '-' | '_' | '.'));
+            if !numbered.is_empty() && numbered != stem && stem.starts_with(|character: char| character.is_ascii_digit()) {
+                titles.entry(numbered.to_owned()).or_default().push(relative);
             }
         }
     }
@@ -340,6 +326,7 @@ pub(super) async fn publish_staged_track(
 
     loop {
         let mut occupied = contested.clone();
+        let mut compatible = None;
         let mut files = tokio::fs::read_dir(&directory).await?;
         while let Some(entry) = files.next_entry().await? {
             let name = entry.file_name();
@@ -379,10 +366,12 @@ pub(super) async fn publish_staged_track(
             let existing = inspector.inspect_recording(&path).await.unwrap_or_default();
             match recording_match(&existing, staged_tags, metadata, spotify_url.as_deref()) {
                 Some(true) => {
-                    return Ok(PublishedTrack {
-                        path: relative_album.join(name),
-                        reused: true,
-                    });
+                    let rank = audio_preference(&existing, existing.source_url.is_some());
+                    let path = relative_album.join(name);
+                    if compatible.as_ref().is_none_or(|(best, current)| rank > *current || (rank == *current && path < *best)) {
+                        compatible = Some((path, rank));
+                    }
+                    continue;
                 }
                 Some(false) => continue,
                 None => {}
@@ -390,12 +379,12 @@ pub(super) async fn publish_staged_track(
             if file.len() == source_info.len() {
                 let source_digest = load_digest(&mut digest, &source).await?;
                 if source_digest == digest_file(path).await? {
-                    return Ok(PublishedTrack {
-                        path: relative_album.join(name),
-                        reused: true,
-                    });
+                    compatible.get_or_insert((relative_album.join(name), audio_preference(&existing, true)));
                 }
             }
+        }
+        if let Some((path, _)) = compatible {
+            return Ok(PublishedTrack { path, reused: true });
         }
 
         let filename = if !occupied.contains(&plain_name.to_lowercase()) {
@@ -504,6 +493,37 @@ fn deezer_track_url(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+fn audio_preference(tags: &RecordingTags, downloaded: bool) -> (bool, bool, u32, u32, u32) {
+    let lossless = tags.lossless == Some(true);
+    (lossless && !downloaded, lossless, tags.bitrate_kbps.unwrap_or(0),
+        tags.bit_depth.unwrap_or(0), tags.sample_rate_hz.unwrap_or(0))
+}
+
+fn library_recording_matches(tags: &RecordingTags, source: &SpotifyImportTrackMetadata) -> bool {
+    if !tags.duration.is_some_and(|duration| crate::audio::tagger::duration_matches(source.duration, duration)) {
+        return false;
+    }
+    let incoming = tags.source_url.as_deref().unwrap_or_default();
+    for canonical in [spotify_track_url, deezer_track_url] {
+        if let Some((expected, actual)) = canonical(&source.url).zip(canonical(incoming)) {
+            return expected == actual;
+        }
+    }
+    let codes = source.isrc.as_deref().and_then(normalize_isrc)
+        .zip(tags.metadata.isrc.as_deref().and_then(normalize_isrc));
+    if codes.as_ref().is_some_and(|(a, b)| a != b) || source.duration <= 0.0 {
+        return false;
+    }
+    let matches = |actual: Option<&str>, expected: &str| {
+        !expected.trim().is_empty() && actual.is_some_and(|value| value.trim().eq_ignore_ascii_case(expected.trim()))
+    };
+    matches(tags.metadata.title.as_deref(), &source.title)
+        && (matches(tags.metadata.artist.as_deref(), &source.artist)
+            || source.artists.iter().any(|artist| matches(tags.metadata.artist.as_deref(), artist)))
+        && source.album.as_deref().map_or(codes.is_some(), |album| matches(tags.metadata.album.as_deref(), album))
+        && source.year.as_deref().zip(tags.metadata.year.as_deref()).is_none_or(|(expected, actual)| expected.get(..4) == actual.get(..4))
+}
+
 /// A conflicting recording identifier takes precedence over name, duration, and byte comparison.
 fn recording_match(
     existing: &RecordingTags,
@@ -511,24 +531,23 @@ fn recording_match(
     metadata: &SpotifyImportTrackMetadata,
     spotify_url: Option<&str>,
 ) -> Option<bool> {
+    let known_duration = metadata.duration <= 0.0 || existing.duration.is_some();
     if metadata.duration > 0.0
-        && existing.duration.is_some_and(|duration| {
-            !crate::audio::tagger::duration_matches(metadata.duration, duration)
-        })
+        && existing.duration.is_some_and(|duration| !crate::audio::tagger::duration_matches(metadata.duration, duration))
     {
         return Some(false);
     }
     if let Some((expected, actual)) = deezer_track_url(&metadata.url)
         .zip(existing.source_url.as_deref().and_then(deezer_track_url))
     {
-        return Some(expected == actual);
+        return Some(expected == actual && known_duration);
     }
     let existing_url = existing.source_url.as_deref().and_then(spotify_track_url);
     let staged_url = spotify_url
         .map(str::to_owned)
         .or_else(|| staged.source_url.as_deref().and_then(spotify_track_url));
     if let Some((existing, staged)) = existing_url.zip(staged_url) {
-        return Some(existing == staged);
+        return Some(existing == staged && known_duration);
     }
     let existing_isrc = existing.metadata.isrc.as_deref().and_then(normalize_isrc);
     let staged_isrc = metadata
@@ -537,7 +556,10 @@ fn recording_match(
         .and_then(normalize_isrc)
         .or_else(|| staged.metadata.isrc.as_deref().and_then(normalize_isrc));
     if let Some((existing, staged)) = existing_isrc.zip(staged_isrc) {
-        return Some(existing == staged);
+        return Some(existing == staged && known_duration);
+    }
+    if library_recording_matches(existing, metadata) {
+        return Some(true);
     }
     // In the absence of IDs, require matching tags, duration and album position.
     let equal = |actual: Option<&str>, expected: &str| {
@@ -793,6 +815,52 @@ pub(super) async fn staged_playlist_path(stage: &Path, raw: &str) -> Option<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct LibraryAudioFixture;
+
+    #[async_trait::async_trait]
+    impl crate::tasks::ProcessRunner for LibraryAudioFixture {
+        async fn run(&self, _: &str, args: &[String], _: crate::tasks::ProcessOptions)
+            -> Result<crate::tasks::ProcessExecutionResult, crate::tasks::ProcessError>
+        {
+            let path = args.last().unwrap();
+            let lossless = path.ends_with("flac");
+            let stdout = serde_json::json!({
+                "artist":"Artist", "album":"Album", "title":"Song", "duration": 200, "hasArtwork": false,
+                "codec": if lossless { "flac" } else { "aac" },
+                "lossless": lossless, "bitrateKbps": if lossless { 1050 } else { 128 },
+                "sampleRateHz": 48000, "bitDepth": if lossless { Some(24) } else { None },
+            }).to_string();
+            Ok(crate::tasks::ProcessExecutionResult { exit_code: Some(0), stdout, stderr: String::new(), signal: None })
+        }
+    }
+
+    #[tokio::test]
+    async fn library_lookup_prefers_tagged_lossless_over_an_older_download_receipt() {
+        let db = DbPool::connect_memory().await.unwrap();
+        crate::db::run_migrations(&db, None).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("Artist/Album")).unwrap();
+        let original = PathBuf::from("Artist/Album/Disc 1/Rip-001.flac");
+        let prior = "Artist/Album/Song.m4a";
+        fs::create_dir_all(root.join(&original).parent().unwrap()).unwrap();
+        fs::write(root.join(&original), b"existing original").unwrap();
+        fs::write(root.join(prior), b"previous download").unwrap();
+        let mut source: SpotifyImportTrackMetadata = serde_json::from_value(serde_json::json!({
+            "position": 1, "url":"https://open.spotify.com/track/FixtureSong", "artist":"Artist",
+            "album":"Album", "title":"Song", "duration":200,
+        })).unwrap();
+        sqlx::query("INSERT INTO acquisition_library_files VALUES (?, ?, ?, ?, 'fixture', 0)")
+            .bind(root.to_string_lossy().as_ref()).bind(prior).bind(Sha256::digest(b"previous download").to_vec())
+            .bind(&source.url).execute(db.inner()).await.unwrap();
+        let inspector = AudioTaggerService::with_runner(Arc::new(LibraryAudioFixture));
+        let mut lookup = LibraryRecordingLookup::load(&db, &root, &[&source.url]).await.unwrap();
+        assert_eq!(lookup.find(&source, &inspector).await.unwrap(), Some(original.clone()));
+        assert_eq!(fs::read(root.join(original)).unwrap(), b"existing original");
+        source.duration = 220.0;
+        assert!(lookup.find(&source, &inspector).await.unwrap().is_none());
+    }
 
     #[test]
     fn sanitizes_library_components_and_respects_filesystem_name_limits() {

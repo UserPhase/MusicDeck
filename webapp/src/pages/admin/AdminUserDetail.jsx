@@ -37,11 +37,11 @@ const PREFERENCE_FIELDS = [
     label: "Download quality",
     fallback: "320kbps",
     options: [
-      ["lossless", "Lossless"],
-      ["320kbps", "320 kbps"],
-      ["256kbps", "256 kbps"],
-      ["192kbps", "192 kbps"],
-      ["128kbps", "128 kbps"],
+      ["lossless", "Original file"],
+      ["320kbps", "Up to 320 kbps"],
+      ["256kbps", "Up to 256 kbps"],
+      ["192kbps", "Up to 192 kbps"],
+      ["128kbps", "Up to 128 kbps"],
     ],
   },
 ];

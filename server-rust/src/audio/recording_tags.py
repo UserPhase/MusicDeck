@@ -17,12 +17,12 @@ def probe_audio():
     try:
         result = subprocess.run([
             ffprobe, '-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'a:0',
-            '-show_entries', 'stream=codec_name,duration,duration_ts,time_base:format=duration',
+            '-show_entries', 'stream=codec_name,bit_rate,sample_rate,bits_per_sample,bits_per_raw_sample,duration,duration_ts,time_base:format=duration,format_name',
             '-of', 'json', filename,
         ], stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
         probe = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None, None
+        return None, {}, {}
     stream = next(iter(probe.get('streams', [])), {})
     duration = positive_duration(stream.get('duration'))
     if duration is None:
@@ -30,8 +30,30 @@ def probe_audio():
             duration = positive_duration(int(stream['duration_ts']) * Fraction(stream['time_base']))
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             pass
-    return duration or positive_duration(probe.get('format', {}).get('duration')), stream.get('codec_name')
-duration, codec = probe_audio()
+    container = probe.get('format', {})
+    return duration or positive_duration(container.get('duration')), stream, container
+
+
+def positive_int(*values):
+    for value in values:
+        try:
+            number = int(value)
+            if 0 < number <= 4294967295:
+                return number
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return None
+
+
+duration, stream, container = probe_audio()
+codec = stream.get('codec_name')
+codec_info = getattr(audio.info, 'codec', None)
+if codec is None and isinstance(codec_info, str):
+    codec = codec_info
+bitrate = positive_int(stream.get('bit_rate'), getattr(audio.info, 'bitrate', None))
+lossless = codec in ('flac', 'alac', 'wavpack', 'ape', 'tta') or (
+    isinstance(codec, str) and codec.startswith(('pcm_s', 'pcm_u', 'pcm_f'))
+)
 def value(*keys):
     for key in keys:
         try: item = tags.get(key)
@@ -72,6 +94,12 @@ print(json.dumps({
     'sourceUrl': value('WOAS', '----:spotdl:WOAS', 'woas'),
     'duration': duration or positive_duration(getattr(audio.info, 'length', None)),
     'codec': codec,
+    'container': container.get('format_name'),
+    'bitrateKbps': round(bitrate / 1000) or None if bitrate else None,
+    'sampleRateHz': positive_int(stream.get('sample_rate'), getattr(audio.info, 'sample_rate', None)),
+    'bitDepth': positive_int(stream.get('bits_per_raw_sample'), stream.get('bits_per_sample'),
+                            getattr(audio.info, 'bits_per_sample', None)) if lossless else None,
+    'lossless': lossless if codec else None,
     'trackNumber': number('trkn', 'TRCK', 'tracknumber'),
     'discNumber': number('disk', 'TPOS', 'discnumber'),
     'hasArtwork': bool(artwork),

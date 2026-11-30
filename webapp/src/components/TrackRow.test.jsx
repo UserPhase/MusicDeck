@@ -181,7 +181,7 @@ test("renders the shared columns and page-specific action menu slot", () => {
   expect(screen.queryByTestId("download-status")).not.toBeInTheDocument();
   expect(container.querySelector(".track-server-placeholder")).toHaveTextContent("\u2063");
   expect(screen.getByText("Download to Device").closest("button")).toBeInTheDocument();
-  expect(screen.getByText("320 kbps")).toBeInTheDocument();
+  expect(screen.getByText("Up to 320 kbps")).toBeInTheDocument();
 });
 
 
@@ -206,7 +206,7 @@ test("downloads a server track for offline playback at the selected quality", as
 
   await waitFor(() => {
     expect(mockDownloadToDevice).toHaveBeenCalledWith("track-1", "320kbps", song);
-    expect(screen.getByText("320 kbps • Downloaded")).toBeInTheDocument();
+    expect(screen.getByText("Downloaded")).toBeInTheDocument();
   });
 });
 

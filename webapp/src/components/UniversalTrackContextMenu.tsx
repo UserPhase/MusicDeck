@@ -11,6 +11,7 @@ import RecommendationMenuItems from "./RecommendationMenuItems";
 import MobileTrackActionSheet from "./MobileTrackActionSheet";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
+import { downloadQualityLabel } from "../utils/deviceAudio";
 import { toArtistRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
 import "../styles/track-actions.css";
 
@@ -141,7 +142,7 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
   const libraryOnly = actions.allLibrary || mayBeLibrary;
   const downloadLabel = batch || unresolved ? "Download Selected" : offlineStatus === "downloading" ? "Downloading to Device"
     : actions.allLibrary ? offlineStatus === "needs-redownload" ? "Re-download to Device" : "Download to Device" : "Download via spotDL";
-  const quality = downloadQuality === "lossless" ? "Lossless" : downloadQuality.replace("kbps", " kbps");
+  const quality = downloadQualityLabel(downloadQuality);
   function item(name: TrackActionName, label: string, icon: string, hint: string, unavailable = false) {
     return <button type="button" role="menuitem" className="playlist-menu-item track-context-menu-item" disabled={disabled || unavailable}
       aria-label={label} aria-describedby={`${menuId}-${name}-hint`}
@@ -157,7 +158,7 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
   const secondary = <>
     {item("hideFromRecommendations", "Hide from recommendations", "⊘", "Stop suggesting these tracks")}
     {item("downloadSelected", downloadLabel, "↓", offlineError || (offlineStatus === "needs-redownload" ? "Offline copy is missing or damaged"
-      : actions.allLibrary ? `${quality}${offlineStatus === "downloaded" ? " • Downloaded" : ""}` : "External tracks import to your server; library tracks save on this device"),
+      : actions.allLibrary ? offlineStatus === "downloaded" ? "Downloaded" : quality : "External tracks import to your server; library tracks save on this device"),
       (!actions.canDownload && !mayBeLibrary) || (!batch && ["downloaded", "downloading"].includes(offlineStatus || "")))}
     {!batch && actions.allLibrary && item("startRadio", "Start radio", "◉", "Play a station based on this track")}
     {!batch && <RecommendationMenuItems song={song} onRequestClose={onRequestClose} excludeHide disabled={disabled} allowRadio={actions.allLibrary} />}

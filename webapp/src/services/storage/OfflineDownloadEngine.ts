@@ -1,4 +1,4 @@
-import { getStreamUrl } from "../../api/musicdeck";
+import { deviceAudioFromHeaders, getDeviceDownloadUrl, normalizeDownloadQuality as qualityOf, type DeviceAudioProcessing, type DeviceSourceAudio } from "../../utils/deviceAudio";
 import { downloadKey, downloadTransaction, listDownloads, readDownload } from "./offlineDatabase";
 
 export interface DownloadTrack {
@@ -17,6 +17,8 @@ export interface OfflineManifest {
   track: DownloadTrack;
   file_size: number;
   bitrate: number | null;
+  processing?: DeviceAudioProcessing;
+  sourceAudio?: DeviceSourceAudio;
   quality: string;
   downloaded_at: string;
   checksum: string;
@@ -59,10 +61,6 @@ export const messageOf = (error: unknown): string => {
   if (error instanceof DOMException && error.name === "QuotaExceededError") return "Browser storage is full. Remove downloads or free device space, then retry.";
   return error instanceof Error ? error.message : "Offline storage could not complete the operation.";
 };
-function qualityOf(value: string): string {
-  if (["original", "lossless", "raw"].includes(value)) return "lossless";
-  return `${["128", "192", "256", "320"].find((rate) => value.startsWith(rate)) ?? "320"}kbps`;
-}
 export async function checksumBlob(blob: Blob): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error("Integrity verification requires HTTPS or localhost.");
   const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
@@ -271,7 +269,7 @@ export class OfflineDownloadEngine {
         if (request.result) return;
         tx.objectStore("media").put({ key, owner, blob } satisfies MediaRecord);
         store.put({ key, owner, track_id: String(track.id), track, file_size: blob.size,
-          bitrate: normalizedQuality === "lossless" ? null : parseInt(normalizedQuality, 10), quality: normalizedQuality,
+          bitrate: null, quality: normalizedQuality,
           downloaded_at: downloadedAt && Number.isFinite(Date.parse(downloadedAt)) ? downloadedAt : new Date().toISOString(),
           checksum, content_type: blob.type || "audio/mpeg", status: "verified" } satisfies OfflineManifest);
       };
@@ -405,8 +403,7 @@ export class OfflineDownloadEngine {
     const resetTimeout = () => { clearTimeout(timeout); timeout = setTimeout(() => controller.abort(), 45_000); };
     let timeout = setTimeout(() => controller.abort(), 45_000);
     try {
-      const quality = job.quality === "lossless" ? "original" : job.quality.replace("kbps", "");
-      const url = getStreamUrl(job.track.id, null, quality);
+      const url = getDeviceDownloadUrl(job.track.id, job.quality);
       if (!url) throw new Error("This track has no downloadable stream.");
       const response = await fetch(url, { headers, signal, credentials: "include", cache: "no-store" });
       assertActive();
@@ -467,7 +464,7 @@ export class OfflineDownloadEngine {
       const checksum = await checksumBlob(blob);
       assertActive();
       const manifest: OfflineManifest = { key: job.key, owner: job.owner, track_id: String(job.track.id), track: job.track,
-        file_size: blob.size, bitrate: job.quality === "lossless" ? null : parseInt(job.quality, 10), quality: job.quality,
+        file_size: blob.size, ...deviceAudioFromHeaders(response.headers), quality: job.quality,
         downloaded_at: new Date().toISOString(), checksum, content_type: type, status: "verified" };
       // This is the only publication point: media + manifest + queue removal commit together.
       await downloadTransaction<void>(["queue", "media", "manifest"], "readwrite", (tx) => {

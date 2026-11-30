@@ -6,21 +6,22 @@ import {
   purgeDeviceDownloads,
 } from "./downloadManager";
 
-test("maps bitrate preferences to transcoded stream URLs", () => {
+test("sends bitrate caps on the device download path", () => {
   expect(normalizeDownloadQuality("128")).toBe("128kbps");
   expect(normalizeDownloadQuality("320kbps")).toBe("320kbps");
   expect(getDeviceDownloadUrl("track-1", "320kbps"))
-    .toBe("/api/tracks/track-1/stream?maxBitRate=320");
+    .toBe("/api/tracks/track-1/stream?maxBitRate=320&deviceDownload=1");
   expect(getDeviceDownloadUrl("track-1", "256kbps"))
-    .toBe("/api/tracks/track-1/stream?maxBitRate=256");
+    .toBe("/api/tracks/track-1/stream?maxBitRate=256&deviceDownload=1");
   expect(getDeviceDownloadUrl("track-1", "192kbps"))
-    .toBe("/api/tracks/track-1/stream?maxBitRate=192");
+    .toBe("/api/tracks/track-1/stream?maxBitRate=192&deviceDownload=1");
 });
 
-test("requests the raw stream for lossless downloads", () => {
+test("requests the raw stream for Original and the legacy lossless preference", () => {
   expect(normalizeDownloadQuality("original")).toBe("lossless");
   expect(getDeviceDownloadUrl("track-1", "lossless"))
-    .toBe("/api/tracks/track-1/stream");
+    .toBe("/api/tracks/track-1/stream?deviceDownload=1");
+  expect(getDeviceDownloadUrl("track-1", "auto")).toBe("/api/tracks/track-1/stream?deviceDownload=1");
 });
 
 function installIndexedDb({ failRead = false, abortWrite = false, closeError = null, transactionError = new Error("transaction failed"), storedCount = 0 } = {}) {

@@ -32,9 +32,33 @@ test("commits the complete blob and checksum manifest, then removes the queue jo
   await instance.enqueueDownload(track, "192kbps"); await instance.drain();
   const record = await instance.readVerifiedTrack("one");
   expect(await record.blob.text()).toBe("audio");
-  expect(record).toMatchObject({ track_id: "one", file_size: 5, bitrate: 192, status: "verified", checksum: await checksumBlob(new Blob(["audio"])) });
+  expect(record).toMatchObject({ track_id: "one", file_size: 5, bitrate: null, status: "verified", checksum: await checksumBlob(new Blob(["audio"])) });
   expect(instance.getSnapshot().jobs).toEqual([]);
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+test("records the actual source separately from the requested bitrate cap", async () => {
+  fetch.mockResolvedValue(response("audio", 200, {
+    "content-type": "audio/mp4", "x-musicdeck-download-mode": "original",
+    "x-musicdeck-source-audio": JSON.stringify({ codec: "aac", container: "m4a", bitrateKbps: 128 }),
+  }));
+  const instance = engine(); await instance.activate("alice");
+  await instance.enqueueDownload(track, "320kbps"); await instance.drain();
+  expect(fetch.mock.calls[0][0]).toBe("/api/tracks/one/stream?maxBitRate=320&deviceDownload=1");
+  expect(await instance.readVerifiedTrack("one")).toMatchObject({
+    bitrate: 128, processing: "original", sourceAudio: { codec: "aac", bitrateKbps: 128 },
+  });
+});
+test("Original stores genuine FLAC bytes without asking for a transcode", async () => {
+  fetch.mockResolvedValue(response("fLaC", 200, {
+    "content-type": "audio/flac", "x-musicdeck-download-mode": "original",
+    "x-musicdeck-source-audio": JSON.stringify({ codec: "flac", container: "flac", bitrateKbps: 1100, bitDepth: 24 }),
+  }));
+  const instance = engine(); await instance.activate("alice");
+  await instance.enqueueDownload(track, "original"); await instance.drain();
+  expect(fetch.mock.calls[0][0]).toBe("/api/tracks/one/stream?deviceDownload=1");
+  const record = await instance.readVerifiedTrack("one");
+  expect(await record.blob.text()).toBe("fLaC");
+  expect(record).toMatchObject({ processing: "original", bitrate: 1100, sourceAudio: { codec: "flac", bitDepth: 24 } });
 });
 test("queues a batch atomically, validates every ID before writing, and deduplicates repeated tracks", async () => {
   const instance = engine(); await instance.activate("alice", false);

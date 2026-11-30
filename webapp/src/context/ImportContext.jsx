@@ -117,6 +117,7 @@ export function ImportProvider({ children }) {
     assertBrowserIntegrationAllowed("imports");
     const started = await startSpotifyPlaylistImport(url, timeout, outputFormat);
     setStatusRetrying(false);
+    setDeezerRetryError("");
     setNotice(null);
     setJob(started);
     setIsMinimized(false);

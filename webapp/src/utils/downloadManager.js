@@ -1,31 +1,11 @@
-import { getStreamUrl } from "../api/musicdeck";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import { deviceAudioFromHeaders, getDeviceDownloadUrl, normalizeDownloadQuality } from "./deviceAudio";
+export { getDeviceDownloadUrl, normalizeDownloadQuality } from "./deviceAudio";
 
 const OFFLINE_DB_NAME = "musicdeck-offline";
 const OFFLINE_STORE_NAME = "tracks";
 const OFFLINE_DB_VERSION = 1;
 const FALLBACK_STORAGE_KEY = "musicdeckOfflineTrackMetadata";
-
-export function normalizeDownloadQuality(quality) {
-  const normalized = String(quality || "320kbps").toLowerCase();
-
-  if (["lossless", "original", "raw"].includes(normalized)) {
-    return "lossless";
-  }
-
-  const bitrate = ["128", "192", "256", "320"].find((value) => normalized.startsWith(value));
-  return bitrate ? `${bitrate}kbps` : "320kbps";
-}
-
-export function getDeviceDownloadUrl(trackId, quality) {
-  const normalizedQuality = normalizeDownloadQuality(quality);
-  const streamQuality = normalizedQuality === "lossless"
-    ? "original"
-    : normalizedQuality.replace("kbps", "");
-
-  // `original` makes getStreamUrl omit maxBitRate, requesting the raw file.
-  return getStreamUrl(trackId, null, streamQuality);
-}
 
 export function openOfflineDatabase() {
   if (typeof window === "undefined" || !window.indexedDB) {
@@ -359,6 +339,7 @@ async function performDeviceDownload(trackId, quality, signal, generation) {
     size: audioBlob.size,
     ...(expectedSize !== undefined ? { expectedSize } : {}),
     blob: audioBlob,
+    ...deviceAudioFromHeaders(response.headers),
   };
 
   if (signal.aborted) throw new OfflineDownloadError("Offline download cancelled by storage cleanup.", "cancelled");

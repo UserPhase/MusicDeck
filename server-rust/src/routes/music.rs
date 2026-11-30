@@ -1379,6 +1379,19 @@ async fn stream_track_handler(
         preferred_source,
         max_bit_rate,
     };
+    if params.get("deviceDownload").is_some_and(|flag| flag == "1") {
+        return match resolver.fetch_device_download(&key, range_header.as_deref(), if_range, deadline).await {
+            Ok(upstream) => {
+                let headers: Vec<_> = ["x-musicdeck-download-mode", "x-musicdeck-source-audio"].into_iter()
+                    .filter_map(|name| upstream.headers.get(name).cloned().map(|value| (name, value))).collect();
+                let mut response = proxy_upstream_stream(upstream, None);
+                for (name, value) in headers { response.headers_mut().insert(name, value); }
+                response
+            }
+            Err(error) if error.database_unavailable => stream_database_unavailable(),
+            Err(_) => send_error_response(StatusCode::BAD_GATEWAY, "Download unavailable", "BACKEND_ERROR"),
+        };
+    }
     match resolver
         .fetch_recoverable_stream(
             &key,

@@ -347,19 +347,12 @@
   font-size: .6875rem;
   line-height: 1.25;
 }
-:root[data-layout-shell="mobile"] :is(.home-page, .explore-page) :is(.explore-album-row, .explore-skeletons--squares) {
-  grid-template-columns: none;
-  grid-auto-flow: column;
-  grid-auto-columns: clamp(7.75rem, 36vw, 10rem);
-  gap: 12px;
-  margin-inline: calc(-1 * var(--main-padding-x));
-  padding: 4px var(--main-padding-x) 8px;
-  overflow-x: auto;
-  overscroll-behavior-inline: contain;
-  scroll-snap-type: x proximity;
-  scroll-padding-inline: var(--main-padding-x);
+:root[data-layout-shell="mobile"] :is(.explore-album-row, .explore-skeletons--squares, .explore-artist-row, .explore-skeletons--circles, .release-grid) {
+  --shelf-gutter: var(--main-padding-x);
+  --shelf-gap: .75rem;
 }
-:root[data-layout-shell="mobile"] :is(.home-page, .explore-page) :is(.explore-album-row, .explore-skeletons--squares) > * { scroll-snap-align: start; }
+:root[data-layout-shell="mobile"] :is(.explore-album-row, .explore-skeletons--squares) { --shelf-min: clamp(7.75rem, 36cqi, 10rem); }
+:root[data-layout-shell="mobile"] :is(.explore-artist-row, .explore-skeletons--circles) { --shelf-min: clamp(6.5rem, 28cqi, 9rem); }
 :root[data-layout-shell="mobile"] .explore-page { padding-bottom: 0; }
 :root[data-layout-shell="mobile"] .explore-page .page-hero-gradient > .explore-page-heading {
   margin-bottom: 8px;
@@ -377,19 +370,6 @@
 :root[data-layout-shell="mobile"] .explore-page .explore-pulse { gap: 28px; }
 :root[data-layout-shell="mobile"] .explore-page .explore-feed-message { min-height: 0; padding-block: 8px; }
 :root[data-layout-shell="mobile"] .explore-page .explore-skeletons--tracks .explore-skeleton { height: 48px; }
-:root[data-layout-shell="mobile"] .explore-page :is(.explore-artist-row, .explore-skeletons--circles) {
-  grid-template-columns: none;
-  grid-auto-flow: column;
-  grid-auto-columns: clamp(6.5rem, 28vw, 9rem);
-  margin-inline: calc(-1 * var(--main-padding-x));
-  padding: 6px var(--main-padding-x) 12px;
-  overflow-x: auto;
-  overscroll-behavior-inline: contain;
-  scroll-snap-type: x proximity;
-  scroll-padding-inline: var(--main-padding-x);
-  scrollbar-width: none;
-}
-:root[data-layout-shell="mobile"] .explore-page :is(.explore-artist-row, .explore-skeletons--circles) > * { scroll-snap-align: start; }
 .home-playlist-row { list-style: none; }
 .home-playlist-row > li { min-width: 0; }
 .home-playlist-card { display: grid; gap: 8px; border-radius: var(--radius-md); text-decoration: none; }

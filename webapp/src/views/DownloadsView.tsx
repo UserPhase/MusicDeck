@@ -9,12 +9,20 @@ import { autoDownloadPolicies, AUTO_POLICIES_CHANGED, type AutoDownloadPolicy } 
 import { offlineDownloadEngine as engine, storageBoundary, messageOf, permitsAutomaticDownload, type StorageBoundary, type OfflineManifest } from "../services/storage/OfflineDownloadEngine";
 import { countLegacyDownloads, importLegacyDownloads } from "../services/storage/LegacyOfflineImports";
 import { formatStorageSize } from "../utils/browserCache";
+import { downloadQualityLabel } from "../utils/deviceAudio";
 import ServerDownloads from "./ServerDownloads";
 import "../styles/downloads.css";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 
 type PlaylistChoice = { id: string; name: string };
+
+function savedAudioLabel(item: OfflineManifest) {
+  if (item.processing === "transcode-requested") return `${downloadQualityLabel(item.quality)} requested`;
+  if (item.processing !== "original") return "";
+  return ["Original file", item.sourceAudio?.codec?.toUpperCase(), item.bitrate && `${item.bitrate} kbps`]
+    .filter(Boolean).join(" · ");
+}
 export default function DownloadsView() {
   const snapshot = useSyncExternalStore(engine.subscribe, engine.getSnapshot);
   const { isAuthenticated, session } = useAuth()!;
@@ -161,8 +169,11 @@ export default function DownloadsView() {
     {tab === "tracks" && <div className={`downloads-tracks track-list${mobile ? " track-list--mobile" : ""}`} role="table" aria-label="Verified offline tracks">
       {shown.map((item, index) => <TrackRow key={item.key} song={item.track} index={index} mobile={mobile}
         onPlay={() => play(shown, index)} preserveDeleted showImportAction={false}
-        action={mobile ? undefined : <button type="button" className="downloads-remove" disabled={busy}
-          aria-label={`Remove ${item.track.title || "track"} from downloads`} onClick={() => setConfirmRemove(item.track_id)}>Remove</button>}
+        action={mobile ? undefined : <>
+          {item.processing && <small>{savedAudioLabel(item)}</small>}
+          <button type="button" className="downloads-remove" disabled={busy}
+            aria-label={`Remove ${item.track.title || "track"} from downloads`} onClick={() => setConfirmRemove(item.track_id)}>Remove</button>
+        </>}
         menuAction={mobile ? (close) => <button type="button" role="menuitem" className="playlist-menu-item" disabled={busy}
           onClick={() => { close(); setConfirmRemove(item.track_id); }}>Remove download</button> : undefined} />)}
     </div>}

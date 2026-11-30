@@ -154,6 +154,8 @@ test("loads and updates user settings", async () => {
   fireEvent.change(screen.getByRole("combobox", { name: /streaming quality/i }), {
     target: { value: "320" },
   });
+  expect(screen.getByRole("option", { name: "Original file" })).toHaveValue("lossless");
+  expect(screen.getByRole("option", { name: "Up to 320 kbps" })).toHaveValue("320kbps");
   fireEvent.change(screen.getByRole("combobox", { name: /download quality/i }), {
     target: { value: "256kbps" },
   });

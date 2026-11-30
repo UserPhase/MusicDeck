@@ -1,4 +1,4 @@
-.playlist-grid, .album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; }
+.playlist-grid, .album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr)); gap: 20px; }
 .home-page { max-width: var(--content-wide); margin: 0 auto; container-type: inline-size; }
 .home-section { container-type: inline-size; }
 .home-hero-gradient {
@@ -167,7 +167,7 @@
 .play-overlay { position: absolute; right: 10px; bottom: 10px; width: 42px; height: 42px; display: grid; place-items: center; border-radius: 50%; background: var(--accent); color: var(--bg-app); font-size: 16px; opacity: 0; transform: translateY(5px); transition: opacity 0.2s ease, transform 0.2s ease, background 0.15s ease; }
 .album:hover .play-overlay { opacity: 1; transform: translateY(0); }
 .play-overlay:hover { background: var(--accent-hover); }
-.artist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 20px; }
+.artist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr)); gap: 20px; }
 .artist { display: block; padding: 12px; background: transparent; border: 1px solid transparent; border-radius: 9px; cursor: pointer; text-decoration: none; transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease; }
 .artist:hover, .artist:focus-visible { background: var(--card-hover); border-color: var(--border-hover); transform: translateY(-2px); }
 .artist-cover { position: relative; aspect-ratio: 1; margin: 0 auto 12px; overflow: hidden; border-radius: 50%; background: var(--placeholder-surface); transform: scale(1); transition: transform 0.2s ease; }
@@ -178,7 +178,6 @@
 .artist-name { display: block; color: var(--text); font-size: 14px; font-weight: 650; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transform: scale(1); transition: transform 0.2s ease; }
 .home-continue { margin-bottom: 3.5rem; }
 .recent-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.artist-grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
 .artist-card { padding: 12px; background: transparent; border: 1px solid transparent; border-radius: 9px; text-decoration: none; transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease; }
 .artist-card:hover, .artist-card:focus-visible { background: var(--card-hover); border-color: var(--border-hover); transform: translateY(-2px); }
 .artist-card-cover { width: 100%; aspect-ratio: 1; margin-bottom: 12px; overflow: hidden; border-radius: 50%; background: var(--placeholder-surface); transform: scale(1); transition: transform 0.2s ease; }
@@ -192,14 +191,13 @@
 	.home-greeting { min-height: auto; margin-bottom: 28px; }
 	.home-greeting h1 { font-size: 28px; }
 	.home-continue { margin-bottom: 3rem; }
-	.home-discovery-split { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
-	.home-deep-cuts, .home-skeleton-grid--deep-cuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	.recent-list { grid-template-columns: 1fr; }
 	.search-results { grid-template-columns: 1fr; }
 	.search-page .album-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 }
-@media (max-width: 560px) {
-  .home-deep-cuts, .home-skeleton-grid--deep-cuts { grid-template-columns: 1fr; }
+@container (max-width: 40rem) {
+  .home-discovery-split { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
+  .home-deep-cuts, .home-skeleton-grid--deep-cuts { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .home-page *, .home-page *::before, .home-page *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }

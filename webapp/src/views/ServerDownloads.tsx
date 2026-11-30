@@ -21,7 +21,11 @@ type ServerJob = {
   requestedTitle?: string;
   requestedArtist?: string;
   requestedAlbumId?: string;
-  files?: { title?: string; artist?: string; audio?: { format: string; codec?: string } }[];
+  files?: { title?: string; artist?: string; audio?: {
+    format: string; codec?: string; bitrateKbps?: number; sampleRateHz?: number; bitDepth?: number;
+    processing?: "libraryOriginal" | "streamCopy" | "outputFormatRequested" | "transcodeRequested";
+    source?: { container?: string; codec?: string; bitrateKbps?: number };
+  } }[];
   errorMessage?: string;
   progress?: { percent?: number; bytesDownloaded?: number; totalBytes?: number; speedBytesPerSecond?: number };
 };
@@ -69,6 +73,16 @@ function ServerDownloadRow({ job, online, onUpdate }: { job: ServerJob; online: 
       <ul>{audioFiles.map((file, index) => <li key={index}>
         {file.title || `Track ${index + 1}`} · {file.audio?.format.toUpperCase()}
         {file.audio?.codec && ` (${file.audio.codec})`}
+        {file.audio?.bitrateKbps && ` · ${file.audio.bitrateKbps} kbps`}
+        {file.audio?.sampleRateHz && ` · ${file.audio.sampleRateHz / 1000} kHz`}
+        {file.audio?.bitDepth && ` · ${file.audio.bitDepth}-bit`}
+        {file.audio?.processing === "libraryOriginal" && " · Reused library file"}
+        {file.audio?.processing === "streamCopy" && " · Audio stream copied"}
+        {file.audio?.processing === "outputFormatRequested" && " · Fixed output requested"}
+        {file.audio?.processing === "transcodeRequested" && " · Transcode requested"}
+        {file.audio?.source?.codec && file.audio.processing !== "libraryOriginal" &&
+          ` · Source ${[file.audio.source.container?.toUpperCase(), file.audio.source.codec,
+            file.audio.source.bitrateKbps && `${file.audio.source.bitrateKbps} kbps`].filter(Boolean).join(" / ")}`}
       </li>)}</ul>
     </details>}
     {job.status === "downloading" && !waiting && <>

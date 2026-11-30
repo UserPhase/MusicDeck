@@ -8,11 +8,15 @@
 .new-releases--library .release-card h3 { font-size: .875rem; margin-block: 4px; }
 .new-releases--library .release-actions { margin-top: 10px; }
 .new-releases--shelf .release-feed-header { flex-direction: column; align-items: center; gap: 8px; text-align: center; }
-.new-releases--shelf .release-grid { display: flex; flex-wrap: wrap; justify-content: center; }
-.new-releases--shelf .release-card { flex: 0 1 225px; max-width: calc((100% - 12px) / 2); }
+.release-grid {
+  --shelf-min: 10.5rem;
+  --shelf-max: 225px;
+  --shelf-visible: 6;
+  --shelf-gap: 22px;
+  justify-content: safe center;
+}
 .release-feed-header { display: flex; align-items: start; justify-content: space-between; gap: 24px; margin-bottom: 26px; }
 .release-feed-header h2 { font-size: 22px; margin: 0; }
-.release-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 22px; align-items: start; }
 .release-card { min-width: 0; overflow: hidden; border: 1px solid #ffffff12; border-radius: 12px; background: #ffffff04; }
 .release-cover { position: relative; display: grid; aspect-ratio: 1; place-items: center; background: var(--card); color: var(--text-muted); font-size: 52px; overflow: hidden; }
 .release-cover img { width: 100%; height: 100%; object-fit: cover; transition: transform .2s ease; }
@@ -23,7 +27,7 @@
 .release-card h3 { font-size: 17px; line-height: 1.35; margin: 8px 0 5px; overflow-wrap: anywhere; }
 .release-card a { text-decoration: none; color: inherit; }
 .release-card a:hover { text-decoration: underline; }
-.release-card .release-artist { color: var(--text-secondary, #aaa); font-size: 13px; }
+.release-card .release-artist { color: var(--text-secondary, #aaa); font-size: 13px; overflow-wrap: anywhere; }
 .release-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 18px; }
 .new-releases button { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-sm); color: inherit; padding: 9px 11px; font: inherit; font-size: 12px; cursor: pointer; }
 .new-releases button:hover:not(:disabled) { background: var(--card-hover); border-color: var(--border-hover); }
@@ -50,6 +54,5 @@
 .release-following small { display: block; color: var(--text-secondary, #aaa); margin-top: 6px; font-size: 11px; line-height: 1.5; }
 .artist-follow-control { display: inline-flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .artist-follow-control [role=alert] { max-width: 280px; color: #f6b0b4; }
-@media (max-width: 767px) { .release-feed-header { flex-wrap: wrap; gap: 12px; } .release-grid, .album-grid.release-library-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; } .release-card-body { padding: 12px; } .release-card h3 { font-size: 15px; } .release-actions { flex-direction: column; } .release-actions button { min-height: 40px; } .release-following li { align-items: start; } }
-@media (max-width: 359px) { .release-grid { grid-template-columns: 1fr; } }
+@media (max-width: 767px) { .release-feed-header { flex-wrap: wrap; gap: 12px; } .album-grid.release-library-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; } .release-card-body { padding: 12px; } .release-card h3 { font-size: 15px; } .release-actions { flex-direction: column; } .release-actions button { min-height: 40px; } .release-following li { align-items: start; } }
 @media (prefers-reduced-motion: reduce) { .release-cover img { transition: none; } }
