@@ -162,3 +162,23 @@ test("puts the shared sleep timer next to the mobile profile badge", () => {
   fireEvent.click(downloads);
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 });
+
+test("mobile account menu stays open through the start of a tap on Downloads", () => {
+  const matchMedia = window.matchMedia;
+  window.matchMedia = (query) => ({
+    matches: query === "(max-width: 767px)", addEventListener() {}, removeEventListener() {},
+  });
+  try {
+    renderTopbar({ username: "sam", displayName: "Sam", role: "user" }, { mobile: true });
+    fireEvent.click(screen.getByRole("button", { name: "Sam" }));
+    const downloads = screen.getByRole("menuitem", { name: "Downloads" });
+    expect(downloads.closest("dialog")).toHaveAttribute("open");
+    fireEvent.mouseDown(downloads);
+    expect(downloads).toBeInTheDocument();
+    fireEvent.click(downloads);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  } finally {
+    if (matchMedia) window.matchMedia = matchMedia;
+    else delete window.matchMedia;
+  }
+});

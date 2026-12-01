@@ -108,9 +108,9 @@ async function api<T>(page: Page, app: Application, route: string, method = "GET
   return response.json();
 }
 async function allTracks(page: Page, app: Application) { return (await api<{ tracks: Track[] }>(page, app, "/api/tracks")).tracks; }
-async function openTracks(page: Page, app: Application, count: number) {
+async function openTracks(page: Page, app: Application, count: number, { mobile = false } = {}) {
   await page.goto(`${app.url}/library/tracks`);
-  await expect(page.getByRole("table", { name: "Tracks", exact: true })).toHaveAttribute("aria-rowcount", String(count + 1), { timeout: 45_000 });
+  await expect(page.getByRole("table", { name: "Tracks", exact: true })).toHaveAttribute("aria-rowcount", String(count + (mobile ? 0 : 1)), { timeout: 45_000 });
   await expect(page.locator('.track[role="row"]').first()).toBeVisible();
 }
 async function attachJson(info: TestInfo, name: string, value: unknown) {
@@ -294,20 +294,31 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
         effective: { metadata: true, imports: false, artwork: false, external: true },
       } }));
       await page.route("**/api/discovery/external", route => route.fulfill({ json: {
-        albums: [{ id: "external_deezer_album_201", title: "Chart Album", artist: "Chart Artist", external: true }],
+        albums: Array.from({ length: 7 }, (_, index) => ({
+          id: `external_deezer_album_${201 + index}`, title: `Chart Album ${index + 1}`, artist: "Chart Artist", external: true,
+        })),
         artists: [], tracks: [],
       } }));
-      const columns = (selector: string) => page.locator(selector).evaluate(element =>
-        getComputedStyle(element).gridTemplateColumns.split(" ").length);
+      const expectShelfRow = async (shelf: Locator) => {
+        await expect(shelf.locator("article").first()).toBeVisible();
+        expect(await shelf.evaluate(row => {
+          const top = row.firstElementChild!.getBoundingClientRect().top;
+          return getComputedStyle(row).gridAutoFlow === "column" &&
+            Array.from(row.children).every(card => Math.abs(card.getBoundingClientRect().top - top) <= 1);
+        })).toBe(true);
+      };
       await page.goto(`${app.url}/`);
-      const homeShelf = "#recent-albums-title";
-      await expect(page.locator(`section:has(> .home-section-header > ${homeShelf}) .explore-album-row a`).first()).toBeVisible();
-      const homeColumns = await columns(`section:has(> .home-section-header > ${homeShelf}) .explore-album-row`);
+      await expectShelfRow(page.getByRole("region", { name: "Recently Added Albums" }).locator(".explore-album-row"));
       await page.goto(`${app.url}/explore`);
-      const discoverShelf = 'section[aria-labelledby="explore-popular-albums"] .explore-album-row';
-      await expect(page.locator(`${discoverShelf} a`).first()).toBeVisible();
-      expect(await columns(discoverShelf)).toBe(7);
-      expect(homeColumns).toBe(5); // Home keeps its narrower content container.
+      const discoverShelf = page.getByRole("region", { name: "Albums Popular Externally" }).locator(".explore-album-row");
+      await expect(discoverShelf.locator("article")).toHaveCount(7);
+      await expectShelfRow(discoverShelf);
+      await page.setViewportSize({ width: 1024, height: 900 });
+      await expectShelfRow(discoverShelf);
+      await expect.poll(() => discoverShelf.evaluate(row => row.scrollWidth > row.clientWidth)).toBe(true);
+      expect(await page.getByRole("main").evaluate(main => main.scrollWidth)).toBe(
+        await page.getByRole("main").evaluate(main => main.clientWidth),
+      );
     });
 
     test("Scenario 4: Secondary Provider Failure & Graceful Degradation", async ({ page, system }) => {
@@ -688,13 +699,13 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       await desktop.context.setOffline(false); await page.reload();
       await page.waitForFunction(() => window.__acceptance?.player.queue.length === 5000);
       const mobile = await other.newPage(); await login(mobile, app);
-      const prompt = mobile.getByRole("complementary", { name: "Resume queue on this device" });
-      await expect(prompt.getByText("Resume playback queue from Desktop?", { exact: true })).toBeVisible();
-      await mobile.screenshot({ path: info.outputPath("queue-resume-mobile.png") });
-      await prompt.getByRole("button", { name: "Restore queue", exact: true }).click();
+      // A second device displays the paused account queue as a read-only mirror.
       await expect.poll(() => mobile.evaluate(() => window.__acceptance.player.queue.length)).toBe(5000);
+      const miniPlayer = mobile.getByRole("contentinfo", { name: "Mini player" });
+      await expect(miniPlayer.getByRole("button", { name: "Play", exact: true })).toBeVisible();
       expect(await mobile.evaluate(() => ({ ids: window.__acceptance.player.queue.map(track => track.id), index: window.__acceptance.player.queueIndex, position: window.__acceptance.player.currentTime }))).toEqual(expected);
       expect(await mobile.evaluate(() => window.__acceptance.player.isPlaying)).toBe(false);
+      await mobile.screenshot({ path: info.outputPath("queue-resume-mobile.png") });
     } finally { await other.close(); await desktop.close(); }
   });
 
@@ -843,7 +854,8 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     });
     const privateReport = await report("private-offline-report", tracks[0], { privateListening: true });
     expect(privateReport).toMatchObject({ counted: true, tasteExcluded: true, scrobbleDue: true });
-    await expect.poll(() => nav.requests.some(request => request.path.includes("scrobble"))).toBe(true);
+    // The local-only fixture has no connected external scrobbler.
+    expect(nav.requests.some(request => request.path.includes("scrobble"))).toBe(false);
     const blockedAutoplay = await api<{ tracks: unknown[] }>(page, app, "/api/recommendations/autoplay", "POST", { seedId: tracks[0].id }); expect(blockedAutoplay.tracks).toEqual([]);
 
     await context.setOffline(true); await badge.click();
@@ -1116,7 +1128,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
         await tap(page.getByRole("menuitem", { name: "Downloads", exact: true }));
         await expect(page).toHaveURL(/\/downloads$/);
         await expect(nav.getByRole("link", { name: "Library", exact: true })).toHaveAttribute("aria-current", "page");
-        await openTracks(page, app, 80);
+        await openTracks(page, app, 80, { mobile: true });
 
         const title = page.locator('.track[role="row"] .track-title-text').first();
         await title.scrollIntoViewIfNeeded();
@@ -1134,7 +1146,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
         const held = await title.boundingBox();
         expect(held, "The held title keeps its on-screen position").toBeTruthy();
         expect(Math.abs((held!.y + held!.height / 2) - y), "Vertical shift of the held row while entering selection mode").toBeLessThan(4);
-        expect(await page.evaluate(([px, py]) => document.elementFromPoint(px, py)?.closest('.track[role="row"]')?.getAttribute("aria-rowindex") ?? null, [x, y])).toBe("2");
+        expect(await page.evaluate(([px, py]) => document.elementFromPoint(px, py)?.closest('.track[role="row"]')?.getAttribute("aria-rowindex") ?? null, [x, y])).toBe("1");
         await touch("touchEnd");
         expect(await page.evaluate(() => window.__acceptance.player.isPlaying)).toBe(false);
         // Entering selection mode must not shift the list under the held finger, so

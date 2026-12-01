@@ -133,6 +133,30 @@ const editablePlaylist = {
     { id: "same", playlistItemId: "third", title: "Third", artist: "Artist", isDownloaded: true },
   ],
 };
+test("unavailable occurrences leave consecutive rows and return in their saved order", async () => {
+  renderPlaylist(editablePlaylist);
+  const grid = await screen.findByRole("grid", { name: "Playlist tracks" });
+  const rows = () => within(grid).getAllByRole("row").slice(1);
+  const rowIndices = () => rows().map(row => row.getAttribute("aria-rowindex"));
+  expect(rows()).toHaveLength(3);
+  expect(rowIndices()).toEqual(["2", "3", "4"]);
+  expect(screen.getByText(/1 track is unavailable/)).toBeInTheDocument();
+
+  const restored = { ...editablePlaylist, entry: [
+    editablePlaylist.entry[0],
+    { id: "replacement-id", playlistItemId: "missing", title: "Restored", artist: "Artist", isDownloaded: true },
+    ...editablePlaylist.entry.slice(1),
+  ] };
+  act(() => window.dispatchEvent(new CustomEvent("playlistsChanged", {
+    detail: { playlistId: restored.id, playlist: restored },
+  })));
+  expect(rows().map(row => row.getAttribute("aria-label"))).toEqual([
+    "First by Artist", "Restored by Artist", "Second by Artist", "Third by Artist",
+  ]);
+  expect(rowIndices()).toEqual(["2", "3", "4", "5"]);
+  expect(screen.queryByText(/track is unavailable/)).not.toBeInTheDocument();
+});
+
 test("the playlist loop control stays available while controlling another device", async () => {
   const togglePlaylistLoop = jest.fn();
   renderPlaylist(editablePlaylist, { isRemotePlayback: true, loopPlaylistId: editablePlaylist.id, togglePlaylistLoop });

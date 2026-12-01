@@ -15,7 +15,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Acquire, Row};
+use sqlx::{Acquire, Row, SqliteConnection};
 use uuid::Uuid;
 
 use crate::db::{DbError, DbPool, create_id};
@@ -119,6 +119,43 @@ impl LibraryService {
             return Ok(id);
         }
 
+        let mut tx = self.db.inner().begin().await?;
+        let id = Self::ensure_id_in(&mut tx, item_type, &ref_item.connection_id, &ref_item.provider_item_id).await?;
+        tx.commit().await?;
+
+        if item_type == LibraryItemType::Track
+            && let Some(hint) = content
+        {
+            self.observe_content(&id, ref_item, hint).await?;
+        }
+        Ok(id)
+    }
+
+    /// Register missing track sources before serving a cold catalog window.
+    pub(crate) async fn ensure_track_ids(
+        &self,
+        connection_id: &str,
+        missing: &[&str],
+    ) -> Result<HashMap<String, String>, DbError> {
+        let mut identities = HashMap::with_capacity(missing.len());
+        // Bound each writer lease so playback can continue committing checkpoints.
+        for batch in missing.chunks(128) {
+            let mut tx = self.db.inner().begin().await?;
+            for &provider_id in batch {
+                let id = Self::ensure_id_in(&mut tx, LibraryItemType::Track, connection_id, provider_id).await?;
+                identities.insert(provider_id.to_owned(), id);
+            }
+            tx.commit().await?;
+        }
+        Ok(identities)
+    }
+
+    async fn ensure_id_in(
+        conn: &mut SqliteConnection,
+        item_type: LibraryItemType,
+        connection_id: &str,
+        provider_id: &str,
+    ) -> Result<String, DbError> {
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let id = if item_type == LibraryItemType::Artwork {
             create_id("mdart")
@@ -130,9 +167,6 @@ impl LibraryService {
         } else {
             String::new()
         };
-
-        let mut conn = self.db.inner().acquire().await?;
-        let mut tx = conn.begin().await?;
 
         // Take the writer lock before checking again. Another request may have
         // discovered this artist, album, or artwork after the initial lookup.
@@ -152,10 +186,10 @@ impl LibraryService {
         .bind(&now_iso)
         .bind(&now_iso)
         .bind(&revision)
-        .bind(&ref_item.connection_id)
-        .bind(&ref_item.provider_item_id)
+        .bind(connection_id)
+        .bind(provider_id)
         .bind(item_type.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
 
         let id = if let Some(id) = inserted {
@@ -168,10 +202,10 @@ impl LibraryService {
             )
             .bind(&id)
             .bind(item_type.as_str())
-            .bind(&ref_item.connection_id)
-            .bind(&ref_item.provider_item_id)
+            .bind(connection_id)
+            .bind(provider_id)
             .bind(&now_iso)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             id
         } else {
@@ -179,21 +213,12 @@ impl LibraryService {
                 "SELECT library_item_id FROM library_item_sources
                  WHERE connection_id = ? AND provider_item_id = ? AND item_type = ?;",
             )
-            .bind(&ref_item.connection_id)
-            .bind(&ref_item.provider_item_id)
+            .bind(connection_id)
+            .bind(provider_id)
             .bind(item_type.as_str())
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?
         };
-
-        tx.commit().await?;
-        drop(conn);
-
-        if item_type == LibraryItemType::Track
-            && let Some(hint) = content
-        {
-            self.observe_content(&id, ref_item, hint).await?;
-        }
 
         Ok(id)
     }

@@ -4,7 +4,8 @@
 //! `server/src/routes/playlist-collaboration.ts`, plus the live party WebSocket
 //! endpoint (`GET /api/v1/playlists/:playlist_id/party/ws`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use crate::error::ApiJson;
 use axum::Json;
@@ -15,6 +16,7 @@ use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -807,7 +809,31 @@ async fn get_party_state_handler(
         .party_state(&playlist_id, &auth.user, &auth.session_id, device_id)
         .await
     {
-        Ok(party_state) => with_no_store(Json(party_state).into_response()),
+        Ok(mut party_state) => {
+            if let Some(db) = state.db() && !party_state.requests.is_empty() {
+                let library = LibraryService::new(db.clone(), Some(state.config().music_root.clone()));
+                let catalog = CatalogService::new(state.providers().clone(), library);
+                let ids: HashSet<_> = party_state.requests.iter().map(|request| request.track_id.clone()).collect();
+                let mut lookups = stream::iter(ids).map(|id| {
+                    let catalog = &catalog;
+                    async move {
+                        let track = catalog.get_track(&id).await
+                            .and_then(|track| serde_json::to_value(track).ok());
+                        (id, track)
+                    }
+                }).buffer_unordered(8);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let mut tracks = HashMap::new();
+                // A slow or unavailable source must not hold up the party queue.
+                while let Ok(Some((id, track))) = tokio::time::timeout_at(deadline, lookups.next()).await {
+                    tracks.insert(id, track);
+                }
+                for request in &mut party_state.requests {
+                    request.track = tracks.get(&request.track_id).cloned().flatten();
+                }
+            }
+            with_no_store(Json(party_state).into_response())
+        }
         Err(err) => map_collab_error(err),
     }
 }

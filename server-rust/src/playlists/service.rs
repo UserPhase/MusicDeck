@@ -21,6 +21,7 @@
 //!      and compacts remaining item positions to `0..M` inside the same transaction.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -270,6 +271,11 @@ struct RawPlaylistItemRow {
     added_by_user_id: Option<String>,
     added_by_name: Option<String>,
     added_by_avatar: Option<String>,
+}
+
+struct PlaylistSource {
+    source: SourceRef,
+    known_path: Option<String>,
 }
 
 /// MusicDeck playlist service coordinating SQLite persistence, permission checks,
@@ -1282,10 +1288,12 @@ impl PlaylistService {
     async fn read_item_sources(
         conn: &mut SqliteConnection,
         playlist_id: &str,
-    ) -> Result<HashMap<String, Vec<SourceRef>>, PlaylistError> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
+    ) -> Result<HashMap<String, Vec<PlaylistSource>>, PlaylistError> {
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             r"
-            SELECT s.library_item_id, s.connection_id, s.provider_item_id
+            SELECT s.library_item_id, s.connection_id, s.provider_item_id,
+                (SELECT MAX(a.library_path) FROM acquisition_track_sources a
+                 WHERE a.connection_id=s.connection_id AND a.provider_track_id=s.provider_item_id)
             FROM library_item_sources s
             WHERE s.library_item_id IN (
                 SELECT library_track_id FROM playlist_items
@@ -1298,11 +1306,11 @@ impl PlaylistService {
         .bind(playlist_id)
         .fetch_all(conn)
         .await?;
-        let mut sources = HashMap::<String, Vec<SourceRef>>::new();
-        for (id, connection_id, provider_item_id) in rows {
-            sources.entry(id).or_default().push(SourceRef {
-                connection_id,
-                provider_item_id,
+        let mut sources = HashMap::<String, Vec<PlaylistSource>>::new();
+        for (id, connection_id, provider_item_id, known_path) in rows {
+            sources.entry(id).or_default().push(PlaylistSource {
+                source: SourceRef { connection_id, provider_item_id },
+                known_path,
             });
         }
         Ok(sources)
@@ -1311,11 +1319,18 @@ impl PlaylistService {
     async fn hydrate_items(
         &self,
         items: Vec<RawPlaylistItemRow>,
-        sources: HashMap<String, Vec<SourceRef>>,
+        sources: HashMap<String, Vec<PlaylistSource>>,
     ) -> Vec<PlaylistTrack> {
+        let root = match self.library.music_root() {
+            Some(root) if sources.values().flatten().any(|source| source.known_path.is_some()) => {
+                tokio::fs::canonicalize(root).await.ok()
+            }
+            _ => None,
+        };
+        let root = root.as_deref();
         let resolved = stream::iter(sources)
             .map(|(id, mappings)| async move {
-                self.hydrate_library_track(&id, &mappings)
+                self.hydrate_library_track(&id, &mappings, root)
                     .await
                     .map(|track| (id, track))
             })
@@ -1364,7 +1379,13 @@ impl PlaylistService {
         hydrated
     }
 
-    async fn hydrate_library_track(&self, id: &str, mappings: &[SourceRef]) -> Option<Value> {
+    async fn hydrate_library_track(
+        &self,
+        id: &str,
+        sources: &[PlaylistSource],
+        root: Option<&Path>,
+    ) -> Option<Value> {
+        let mappings: Vec<_> = sources.iter().map(|mapping| mapping.source.clone()).collect();
         let candidates = self
             .resolver
             .candidates_for_sources(mappings.iter().cloned(), None);
@@ -1374,17 +1395,21 @@ impl PlaylistService {
         let _slot = PLAYLIST_LOOKUP_SLOTS.acquire().await.ok()?;
         for candidate in candidates {
             let source = candidate.source;
+            let known_path = root.and_then(|root| {
+                let file = sources.iter().find(|mapping| mapping.source == source)?.known_path.as_deref()?;
+                Some((root, Path::new(file).strip_prefix(root).ok()?))
+            });
             let Ok(Some(track)) = candidate
                 .provider
                 .provider
-                .get_track(&source.provider_item_id)
+                .get_track_at_known_path(&source.provider_item_id, known_path)
                 .await
             else {
                 continue;
             };
             let stamped = if track.provider_id == source.provider_item_id {
                 self.catalog
-                    .stamp_mapped_track(track, &source.connection_id, id, mappings)
+                    .stamp_mapped_track(track, &source.connection_id, id, &mappings)
                     .await
             } else {
                 self.catalog.stamp_track(track, &source.connection_id).await

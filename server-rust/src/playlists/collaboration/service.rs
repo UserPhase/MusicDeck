@@ -34,11 +34,13 @@ use tokio::sync::broadcast;
 
 use crate::auth::SessionUser;
 use crate::avatars::avatar_url_for;
-use crate::db::{DbError, DbPool, create_id};
+use crate::db::{DbError, DbPool, begin_sqlite_write, create_id};
 use crate::playlists::{PlaylistPermissions, PlaylistVisibility};
 
 /// Host heartbeat lease duration (`90,000` ms = 90 seconds) for an active party session.
 pub const PARTY_LEASE_MS: i64 = 90_000;
+
+const PARTY_WRITE_LOCK: &str = "UPDATE playlist_party_sessions SET expires_at = expires_at WHERE 0";
 
 /// Invitation link lifetime (`7` days in milliseconds).
 pub const SHARE_LINK_TTL_MS: i64 = 7 * 86_400_000;
@@ -1072,8 +1074,7 @@ impl PlaylistCollaborationService {
         session_id: &str,
         device_id: &str,
     ) -> Result<(String, i64), CollaborationError> {
-        let mut conn = self.db.inner().acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut tx = begin_sqlite_write(self.db.inner(), PARTY_WRITE_LOCK).await?;
 
         let perms = self
             .access_on_conn(&mut tx, playlist_id, user, false)
@@ -1150,8 +1151,7 @@ impl PlaylistCollaborationService {
         session_id: &str,
         device_id: &str,
     ) -> Result<PartySessionState, CollaborationError> {
-        let mut conn = self.db.inner().acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut tx = begin_sqlite_write(self.db.inner(), PARTY_WRITE_LOCK).await?;
 
         let perms = self
             .access_on_conn(&mut tx, playlist_id, user, false)
@@ -1260,8 +1260,7 @@ impl PlaylistCollaborationService {
         track_id: &str,
         idempotency_key: &str,
     ) -> Result<(String, String, String), CollaborationError> {
-        let mut conn = self.db.inner().acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut tx = begin_sqlite_write(self.db.inner(), PARTY_WRITE_LOCK).await?;
 
         let perms = self
             .access_on_conn(&mut tx, playlist_id, user, false)
@@ -1387,8 +1386,7 @@ impl PlaylistCollaborationService {
         action: PartyHostAction,
         request_id: Option<&str>,
     ) -> Result<(), CollaborationError> {
-        let mut conn = self.db.inner().acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut tx = begin_sqlite_write(self.db.inner(), PARTY_WRITE_LOCK).await?;
 
         let perms = self
             .access_on_conn(&mut tx, playlist_id, user, false)

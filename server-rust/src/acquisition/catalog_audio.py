@@ -15,11 +15,33 @@ def key(text):
 
 
 def release_key(text):
-    return key(re.sub(r"(?i)\s*(?:[\[(]\s*(?:deluxe(?: edition)?|expanded(?: edition)?|standard edition)\s*[)\]]|\s+EP)\s*$", "", text))
+    package = r"(?:(?:super\s+)?deluxe|expanded|standard)(?:\s+edition)?"
+    remaster = r"(?:[0-9]{4}\s+remaster(?:ed)?|remaster(?:ed)?\s+[0-9]{4})"
+    text = re.sub(rf"(?i)([\[(])\s*{package}\s*/\s*({remaster}\s*[\])])\s*$", r"\1\2", text)
+    text = re.sub(rf"(?i)(?:\s*[\[(]\s*{package}\s*[\])]|\s+(?:EP|[-–—]\s+single))\s*$", "", text)
+    text = re.sub(r"(?i)\b(?:([0-9]{4})\s+remaster(?:ed)?|remaster(?:ed)?\s+([0-9]{4}))\b",
+                  r"remaster \1\2", text)
+    return key(text)
 
 
 def artists(item):
     return [a["name"] for a in (item.get("artists") or []) if a.get("name")]
+
+
+def artist_key(text):
+    return key(re.sub(r"(?i)^the\s+", "", text.strip()))
+
+
+def artist_parts(credit):
+    return {artist_key(part) for part in re.split(r"(?i)\s+(?:&|and|/)\s+", credit)}
+
+
+def artist_matches(expected, names):
+    if any(artist_key(name) == artist_key(expected) for name in names):
+        return True
+    expected_parts = artist_parts(expected)
+    actual_parts = set().union(*(artist_parts(name) for name in names))
+    return len(expected_parts) > 1 and "" not in expected_parts and expected_parts <= actual_parts
 
 
 def seconds(song):
@@ -43,17 +65,24 @@ def official_audio(artist, album, title):
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
+    def channel_name(row):
+        return re.sub(r" - Topic$", "", row.get("channel") or "")
+
     def named_upload(row):
-        return (row and row.get("channel_is_verified") is True
-                and key(row.get("channel") or "") == key(artist)
-                and official_title(row.get("title") or "", artist) == key(title))
+        if not row:
+            return False
+        channel = channel_name(row)
+        name = row.get("title") or ""
+        return ((artist_matches(artist, [channel]) or artist_key(channel) in artist_parts(artist))
+                and any(official_title(name, credit) == key(title) for credit in (artist, channel)))
 
     opts = {"quiet": True, "skip_download": True, "cachedir": False, "noplaylist": True,
             "socket_timeout": 12, "retries": 0, "extractor_retries": 0}
     with YoutubeDL({**opts, "extract_flat": True, "playlistend": 12}) as ydl:
         results = ydl.extract_info(f"ytsearch12:{artist} {title} audio", download=False)
         ids = dict.fromkeys(row["id"] for row in (results or {}).get("entries", [])
-                            if named_upload(row) and re.fullmatch(r"[\w-]{11}", row.get("id", ""), re.ASCII))
+                            if named_upload(row) and row.get("channel_is_verified") is not False
+                            and re.fullmatch(r"[\w-]{11}", row.get("id", ""), re.ASCII))
     if len(ids) > 3:
         return {"ambiguous": True}
     tracks = []
@@ -65,20 +94,25 @@ def official_audio(artist, album, title):
                 if "sign in to confirm your age" in str(error).lower():
                     continue
                 raise
-            if not named_upload(row) or row.get("id") != video_id or row.get("age_limit") != 0:
+            if (not named_upload(row) or row.get("channel_is_verified") is not True
+                    or row.get("id") != video_id or row.get("age_limit") != 0):
                 continue
             release = row.get("album")
             if release:
-                if key(row.get("artist") or "") != key(artist) or key(row.get("track") or "") != key(title):
+                credits = row.get("artists") or [row.get("artist") or ""]
+                if not artist_matches(artist, credits) or key(row.get("track") or "") != key(title):
                     continue
             else:
+                # A member's channel needs structured credits for the complete group.
+                if not artist_matches(artist, [channel_name(row)]):
+                    continue
                 # A named artist upload must explicitly tie the title to the catalog release.
                 credit = re.search(r"(?im)^[ '\"\u2018\u201c]*(.+?)['\"\u2019\u201d]?\s+is taken from the album\s+['\"\u2018\u201c](.+?)['\"\u2019\u201d](?=\s*(?:[.,!?]|$))",
                                    row.get("description") or "")
                 if credit is None or key(credit[1]) != key(title):
                     continue
                 release = credit[2]
-            if key(release) == key(album):
+            if release_key(release) == release_key(album):
                 date = row.get("release_date") or ""
                 tracks.append({"video_id": video_id, "title": title, "artists": [artist],
                                "album": release, "year": date[:4] or None, "duration": row.get("duration")})
@@ -97,9 +131,9 @@ def candidates(mode, artist, album, title):
             r["browseId"] for r in releases
             if (r.get("browseId") or "").startswith("MPRE")
             and release_key(r.get("title") or "") == release_key(album)
-            and any(key(name) == key(artist) for name in artists(r))
+            and artist_matches(artist, artists(r))
         }
-        if len(matching) > 3:
+        if len(matching) > 6:
             return {"ambiguous": True}
         rows = []
         for browse_id in sorted(matching):
@@ -112,16 +146,17 @@ def candidates(mode, artist, album, title):
                 songs = yt.get_playlist(playlist_id, limit=101).get("tracks") or []
             if len(songs) > 100:
                 continue
+            complete_tracklist = mode != "album_audio" and release.get("trackCount") == len(songs)
             rows.extend(
-                (song, release.get("title"), release.get("year"))
-                for song in songs
+                (song, release.get("title"), release.get("year"), position if complete_tracklist else None)
+                for position, song in enumerate(songs, 1)
             )
     else:
         query = " ".join(value for value in (artist, title, album) if value)
         # Search without provider spelling suggestions and keep enough results
         # for the Rust matcher to check release and recording metadata.
         matches = yt.search(query, filter="songs", limit=20, ignore_spelling=True)
-        rows = [(item, (item.get("album") or {}).get("name"), None) for item in matches[:20]]
+        rows = [(item, (item.get("album") or {}).get("name"), None, None) for item in matches[:20]]
     return {"tracks": [
         {
             "video_id": song.get("videoId"),
@@ -131,8 +166,9 @@ def candidates(mode, artist, album, title):
             "year": str(year) if year else None,
             "duration": seconds(song),
             "explicit": song.get("isExplicit"),
+            **({"release_position": position} if position is not None else {}),
         }
-        for song, name, year in rows
+        for song, name, year, position in rows
         # YouTube Music can substitute a music video in an album slot and still
         # report the song duration for that slot. Let the song search find the audio.
         if song.get("isAvailable", True)

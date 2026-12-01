@@ -1031,6 +1031,21 @@ impl AcquisitionService {
         self.save_track_issues(pool, context, job_id, &manifest.entries)
             .await?;
         indexed?;
+        within_phase(
+            context,
+            scan_deadline,
+            "playlist reconciliation",
+            super::relink::restore_playlist_recordings(
+                context,
+                pool,
+                &backend.provider,
+                &backend.connection_id,
+                &music_root,
+                &manifest.entries,
+                None,
+            ),
+        )
+        .await?;
         let mut files = Vec::new();
         for entry in &manifest.entries {
             let (Some(path), Some(id)) = (

@@ -13,6 +13,8 @@
 //!   descriptor (`available`, `degraded`, `unavailable`) and optional multi-source
 //!   [`SourceOption`] list.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::library::{LibraryItemType, LibraryService, ProviderIdentities, SourceRef};
@@ -602,7 +604,24 @@ impl CatalogService {
                         self.library.provider_track_sources(&entry.connection_id),
                     );
                     let mut identities = identities.ok();
-                    let sources = sources.ok();
+                    let mut sources = sources.ok();
+                    if register_missing && let Some(identities) = identities.as_mut() {
+                        let known = identities.entry(LibraryItemType::Track).or_default();
+                        let mut seen = HashSet::new();
+                        let missing: Vec<_> = tracks.iter()
+                            .map(|track| track.provider_id.as_str())
+                            .filter(|id| !known.contains_key(*id) && seen.insert(*id))
+                            .collect();
+                        if !missing.is_empty() {
+                            match self.library.ensure_track_ids(&entry.connection_id, &missing).await {
+                                Ok(registered) => {
+                                    known.extend(registered);
+                                    sources = self.library.provider_track_sources(&entry.connection_id).await.ok();
+                                }
+                                Err(error) => tracing::warn!(connection_id = %entry.connection_id, %error, "Bulk track registration failed; retrying individual identities"),
+                            }
+                        }
+                    }
                     for track in tracks {
                         let mapped_id = identities.as_ref().and_then(|ids| ids.get(&LibraryItemType::Track))
                             .and_then(|ids| ids.get(&track.provider_id)).cloned();

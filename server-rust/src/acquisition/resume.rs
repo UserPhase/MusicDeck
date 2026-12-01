@@ -595,13 +595,17 @@ pub(super) async fn prepare_existing(
         if index % 32 == 0 || context.is_paused() {
             context.checkpoint().await?;
         }
-        if let Some((root, lookup)) = music.zip(lookup.as_mut()) {
+        if let Some(lookup) = lookup.as_mut() {
             if let Some(path) = entry.library_path.as_deref() {
-                let valid = match verified_library.get(path) {
+                let key = (path.to_owned(), entry.source.url.clone());
+                let valid = match verified_library.get(&key) {
                     Some(valid) => *valid,
                     None => {
-                        let valid = regular_library_file(root, Path::new(path)).await.is_some();
-                        verified_library.insert(path.to_owned(), valid);
+                        let valid = cancel
+                            .run_until_cancelled(lookup.verify_checkpoint(Path::new(path), &entry.source, tagger))
+                            .await
+                            .ok_or(TaskError::Cancelled)?;
+                        verified_library.insert(key, valid);
                         valid
                     }
                 };
@@ -612,6 +616,12 @@ pub(super) async fn prepare_existing(
                     continue;
                 }
                 entry.library_path = None;
+                entry.library_reused = false;
+                entry.requires_scan = None;
+                entry.audio = None;
+                entry.status = ImportEntryStatus::Pending;
+                entry.error = None;
+                entry.error_code = None;
             }
             if !entry.source.url.is_empty() && !library_paths.contains_key(&entry.source.url) {
                 let found = cancel
@@ -1236,7 +1246,12 @@ mod tests {
                 } else {
                     staged_recording_id(path).unwrap()
                 };
-                stdout = json!({"sourceUrl": format!("https://open.spotify.com/track/{id}"), "duration":180.0,"hasArtwork":false}).to_string();
+                let duration = if id == "recording0" && fs::read(path).await.unwrap() != fixture_wav() {
+                    120.0
+                } else {
+                    180.0
+                };
+                stdout = json!({"sourceUrl": format!("https://open.spotify.com/track/{id}"), "duration":duration,"hasArtwork":false}).to_string();
             } else if args.last().is_some_and(|arg| arg == BATCH_INPUT) {
                 let directory = options.cwd.unwrap();
                 let mut batch: Vec<Value> =
@@ -1289,18 +1304,21 @@ mod tests {
         async fn run(&self, _: Value, context: TaskRunContext) -> Result<(), TaskError> {
             let downloader = SpotDLDownloaderAdapter::with_runner(self.fixture.clone());
             let end = Instant::now() + Duration::from_secs(8);
-            let mut manifest = discover(
-                &context,
-                &downloader,
-                &self.stage,
-                &[Operand::Spotify {
-                    url: "https://open.spotify.com/playlist/fixture".into(),
-                }],
-                true,
-                end,
-                |_| std::future::ready(()),
-            )
-            .await?;
+            let mut manifest = match load(&self.stage).await? {
+                Some(manifest) => manifest,
+                None => discover(
+                    &context,
+                    &downloader,
+                    &self.stage,
+                    &[Operand::Spotify {
+                        url: "https://open.spotify.com/playlist/fixture".into(),
+                    }],
+                    true,
+                    end,
+                    |_| std::future::ready(()),
+                )
+                .await?,
+            };
             fetch_missing(
                 &context,
                 &downloader,
@@ -1402,9 +1420,38 @@ mod tests {
                 assert_eq!(entry.source.album.as_deref(), Some("Enriched Album"));
             }
         }
-        let batches = resumed.batches.lock().unwrap();
-        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [48, 12]);
-        assert_eq!(batches.iter().flatten().collect::<HashSet<_>>().len(), 60);
-        assert!(batches.iter().flatten().all(|id| id != "recording0"));
+        {
+            let batches = resumed.batches.lock().unwrap();
+            assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [48, 12]);
+            assert_eq!(batches.iter().flatten().collect::<HashSet<_>>().len(), 60);
+            assert!(batches.iter().flatten().all(|id| id != "recording0"));
+        }
+        let unchanged = Arc::new(LargePlaylistFixture::default());
+        let finished = run(db.clone(), unchanged.clone()).await;
+        assert_eq!(finished.state, TaskStatus::Finished, "{:?}", finished.error);
+        assert!(unchanged.offsets.lock().unwrap().is_empty());
+        assert!(unchanged.batches.lock().unwrap().is_empty());
+
+        // The reused file can be replaced while the server is stopped. A
+        // surviving path with conflicting audio must re-enter the download batch.
+        let replacement = b"fixture with a different duration";
+        db.close().await;
+        fs::write(library.join("reused.wav"), replacement).await.unwrap();
+        let db = DbPool::connect(&db_path).await.unwrap();
+        let repaired = Arc::new(LargePlaylistFixture::default());
+        let finished = run(db, repaired.clone()).await;
+        assert_eq!(finished.state, TaskStatus::Finished, "{:?}", finished.error);
+        assert!(repaired.offsets.lock().unwrap().is_empty());
+        assert_eq!(*repaired.batches.lock().unwrap(), [vec!["recording0".to_owned()]]);
+        let saved = load(stage.path()).await.unwrap().unwrap();
+        assert_eq!(saved.entries.len(), 760);
+        for (position, entry) in saved.entries.iter().enumerate() {
+            assert_eq!(entry.position, position + 1);
+            assert_eq!(entry.source.url, fixture_row(position)["url"]);
+            assert!(entry.file_path.is_some());
+            assert!(entry.library_path.is_none());
+            assert!(!entry.library_reused);
+        }
+        assert_eq!(fs::read(library.join("reused.wav")).await.unwrap(), replacement);
     }
 }

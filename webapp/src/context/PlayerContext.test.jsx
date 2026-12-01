@@ -538,6 +538,51 @@ test("desktop time updates keep the exact audio position without rerendering pla
   }
 });
 
+test("playlist Play shuffles the whole queue from the first draw and Next follows that order", async () => {
+  renderPlayer();
+  await playerReady();
+  fireEvent.click(screen.getByText("shuffle"));
+  const random = jest.spyOn(Math, "random").mockReturnValue(0);
+  const playlistPlay = screen.getByText("playlist-from-start");
+
+  fireEvent.click(playlistPlay);
+  expect(screen.getByTestId("current-song")).toHaveTextContent("song-2");
+  expect(screen.getByTestId("queue").textContent).toBe("song-2,song-3,song-1");
+  expect(screen.getByTestId("queue-index").textContent).toBe("0");
+  fireEvent.click(screen.getByText("next"));
+  expect(screen.getByTestId("current-song")).toHaveTextContent("song-3");
+
+  random.mockReturnValue(0.4);
+  fireEvent.click(playlistPlay);
+  expect(screen.getByTestId("current-song")).toHaveTextContent("song-3");
+  expect(screen.getByTestId("queue").textContent).toBe("song-3,song-1,song-2");
+  expect(screen.getByTestId("queue-index").textContent).toBe("0");
+
+  fireEvent.click(screen.getByText("playlist-from-last"));
+  expect(screen.getByTestId("current-song")).toHaveTextContent("song-3");
+  expect(screen.getByTestId("queue").textContent).toBe("song-3");
+});
+
+test.each([false, true])("Smart Shuffle starts across the playlist when all tracks were recent is %s", async (allRecent) => {
+  const recent = allRecent ? songs : songs.slice(0, 2);
+  renderPlayer({
+    recentHistory: recent.map(song => ({ ...song, playedAt: new Date().toISOString() })),
+    userSettings: [{ key: "playback.shuffleMode", value: '"smart"' }],
+  });
+  await playerReady();
+  await waitFor(() => expect(screen.getByTestId("shuffle-mode")).toHaveTextContent("smart"));
+  await waitFor(() => expect(screen.getByTestId("recently-played")).toHaveTextContent(recent.map(song => song.id).join(",")));
+  jest.spyOn(Math, "random").mockReturnValue(0.5);
+  fireEvent.click(screen.getByText("shuffle"));
+  fireEvent.click(screen.getByText("playlist-from-start"));
+
+  expect(screen.getByTestId("current-song")).toHaveTextContent("song-3");
+  expect(screen.getByTestId("queue-index").textContent).toBe("0");
+  const queue = screen.getByTestId("queue").textContent.split(",");
+  expect(queue.slice().sort()).toEqual(allRecent ? songs.map(song => song.id) : ["song-3"]);
+  expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
+});
+
 test("live Smart Shuffle moves recent tracks later without interrupting playback or losing them", async () => {
   const { container } = renderPlayer({
     recentHistory: [{ ...songs[1], playedAt: new Date().toISOString() }],
@@ -561,7 +606,7 @@ test("live Smart Shuffle moves recent tracks later without interrupting playback
   expect(screen.getByTestId("queue").textContent).toBe("song-1,song-2,song-3");
 });
 
-test("records actually started tracks before scrobbling and excludes them from a replacement smart queue", async () => {
+test("excludes recently started tracks from a replacement Smart Shuffle queue without a playback message", async () => {
   const { container } = renderPlayer();
   await playerReady();
   fireEvent.click(screen.getByText("album"));
@@ -576,6 +621,7 @@ test("records actually started tracks before scrobbling and excludes them from a
   fireEvent.click(screen.getByText("album-start"));
   await waitFor(() => expect(screen.getByTestId("current-song")).toHaveTextContent("song-1"));
   expect(screen.getByTestId("queue")).toHaveTextContent("song-1,song-3");
+  expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
   await waitFor(() => expect(updateUserSettings).toHaveBeenCalledWith({ "playback.shuffleMode": "smart" }));
   expect(localStorage.getItem("playerShuffleMode")).toBe("smart");
 });
@@ -3295,6 +3341,45 @@ test.each([999, 1000, 1001])("resolves a %i-entry playlist with duplicate tracks
       .toEqual(entry.map(track => [track.id, track.playlistItemId]));
     expect(new Set(queue.entries.map(row => row.occurrenceId)).size).toBe(count);
     expect(queue.context).toMatchObject({ id: playlist.id, type: "playlist" });
+  } finally { view.unmount(); hook.mockRestore(); }
+});
+
+test("the active remote device shuffles playlist Play and publishes the selected occurrence first", async () => {
+  let adapter;
+  const session = remoteSessionModule.useRemoteSession();
+  const hook = jest.spyOn(remoteSessionModule, "useRemoteSession").mockImplementation((_user, player) => {
+    adapter = player;
+    return session;
+  });
+  const entry = [songs[0], songs[1], songs[1], songs[2]].map((song, index) => ({
+    ...song, playlistItemId: "occurrence-" + index,
+  }));
+  const playlist = { id: "remote-shuffle", name: "Remote shuffle", entry };
+  const playlistView = { query: "", sort: "custom", descending: false, locale: "en-US" };
+  const view = renderPlayer();
+  getPlaylist.mockResolvedValue(playlist);
+  try {
+    await playerReady();
+    jest.spyOn(Math, "random").mockReturnValue(0.4);
+    fireEvent.click(screen.getByText("shuffle"));
+    let result;
+    await act(async () => {
+      result = adapter.command({ type: "PLAY_PLAYLIST", selection: {
+        playlistId: playlist.id, startIndex: 0, fromHere: false, view: playlistView, order: playlistOrder(entry),
+      } });
+    });
+    await waitFor(() => expect(screen.getByTestId("current-song")).toHaveTextContent("song-2"));
+    const audio = activeAudio(view.container);
+    startDeckPlaying(audio, 200, 0);
+    fireEvent.playing(audio);
+    await act(async () => { await result; });
+
+    const queue = adapter.queue();
+    expect(queue).toMatchObject({ index: 0, shuffle: true, context: { id: playlist.id, type: "playlist" } });
+    expect(queue.entries.map(row => row.resume.occurrenceId)).toEqual([
+      "occurrence-2", "occurrence-0", "occurrence-3", "occurrence-1",
+    ]);
+    expect(adapter.state().current_track.id).toBe(queue.entries[0].trackId);
   } finally { view.unmount(); hook.mockRestore(); }
 });
 

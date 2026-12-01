@@ -132,6 +132,15 @@ pub trait MusicBackend: Send + Sync + std::fmt::Debug {
     /// Fetches a single track by its provider-native ID.
     async fn get_track(&self, track_id: &str) -> Result<Option<Track>, ProviderError>;
 
+    /// Fetches a track and lets a shared-library backend verify a previously indexed file.
+    async fn get_track_at_known_path(
+        &self,
+        track_id: &str,
+        _known_path: Option<(&Path, &Path)>,
+    ) -> Result<Option<Track>, ProviderError> {
+        self.get_track(track_id).await
+    }
+
     /// Resolves the server-side filesystem path of `track_id` (used only by admin media deletion
     /// and loudness/silence analysis; never exposed in public track JSON).
     async fn get_track_file_path(&self, track_id: &str) -> Result<Option<String>, ProviderError>;

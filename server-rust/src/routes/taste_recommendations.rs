@@ -31,11 +31,11 @@ use sqlx::Row;
 
 use crate::AppState;
 use crate::auth::AuthenticatedUser;
-use crate::catalog::CatalogService;
+use crate::catalog::{CatalogService, normalize_music_text};
 use crate::error::ServerError;
 use crate::external::DeezerAdapter;
 use crate::profile::{
-    LibraryInsightsService, TasteProfileError, TasteProfileManager, TasteTarget,
+    LibraryInsightsService, TasteProfileError, TasteProfileManager, TasteTarget, taste_artist_id,
 };
 use crate::recommendations::{
     FeedbackAction, RecommendationContext, RecommendationKind, RecommendationSeed,
@@ -121,7 +121,7 @@ struct ResetTasteBody {
 struct RecommendationFeedbackBody {
     pub action: String,
     pub item_type: String,
-    pub item_id: String,
+    pub item_id: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -528,13 +528,18 @@ async fn post_recommendation_feedback_handler(
             "Invalid feedback action",
         )));
     };
-    if !matches!(body.item_type.as_str(), "track" | "artist" | "album")
-        || body.item_id.trim().is_empty()
-    {
+    let item_id = body.item_id.filter(|id| !id.trim().is_empty()).or_else(|| {
+        if action != FeedbackAction::BlockArtist || body.item_type != "artist" {
+            return None;
+        }
+        let artist = body.artist.as_deref()?;
+        (!normalize_music_text(Some(artist)).is_empty()).then(|| taste_artist_id(artist))
+    });
+    let Some(item_id) = item_id.filter(|_| matches!(body.item_type.as_str(), "track" | "artist" | "album")) else {
         return Err(ServerError::BadRequest(String::from(
             "Invalid feedback target",
         )));
-    }
+    };
 
     state
         .recommendations()
@@ -542,7 +547,7 @@ async fn post_recommendation_feedback_handler(
             &auth.user.id,
             action,
             &body.item_type,
-            &body.item_id,
+            &item_id,
             body.title.as_deref(),
             body.artist.as_deref(),
             body.album.as_deref(),

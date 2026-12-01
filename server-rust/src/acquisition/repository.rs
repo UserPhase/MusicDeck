@@ -1487,6 +1487,21 @@ impl SpotifyPlaylistImportService {
         })).await;
         record.job.manifest = Some(manifest.entries);
         indexed?;
+        record.retry_playlist_revision = within_phase(
+            context,
+            scan_deadline,
+            "playlist reconciliation",
+            super::relink::restore_playlist_recordings(
+                context,
+                &repo.db,
+                &backend.provider,
+                &backend.connection_id,
+                &root,
+                record.job.manifest.as_deref().unwrap_or_default(),
+                record.job.playlist_id.as_deref().zip(record.retry_playlist_revision),
+            ),
+        )
+        .await?;
 
         let library =
             LibraryService::new(repo.db.clone(), Some(root.to_string_lossy().into_owned()));

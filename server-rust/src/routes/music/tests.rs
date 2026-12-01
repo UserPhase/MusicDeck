@@ -3250,6 +3250,25 @@ async fn listening_event_round_trips_browser_reports_and_ignores_stale_progress(
 }
 
 #[tokio::test]
+async fn listening_event_respects_server_playlist_exclusion_without_a_client_flag() {
+    let (db, state, session) = playback_state(true).await;
+    sqlx::query("INSERT INTO playlists (id, owner_user_id, name, exclude_from_taste, created_at, updated_at)
+        VALUES ('excluded-playlist', 'listener', 'Excluded', 1, '2026-01-01', '2026-01-01')")
+        .execute(db.inner())
+        .await
+        .unwrap();
+    let mut event = playback_event(95.0, true);
+    event["playlistId"] = json!("excluded-playlist");
+    event["excludeFromTaste"] = json!(false);
+    let (status, outcome) = report(&state, &session, &event).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(outcome["counted"], true);
+    assert_eq!(outcome["tasteExcluded"], true);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM taste_listening_events")
+        .fetch_one(db.inner()).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn listening_event_writer_returns_retryable_response_until_sqlite_unlocks() {
     let directory = tempfile::tempdir().unwrap();
     let db = DbPool::connect(&directory.path().join("listening.sqlite")).await.unwrap();

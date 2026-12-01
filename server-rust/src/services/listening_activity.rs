@@ -23,6 +23,7 @@ use sqlx::Row;
 use thiserror::Error;
 
 use crate::db::{DbError, DbPool, create_id};
+use crate::profile::TasteProfileManager;
 use crate::scrobbling::ScrobbleQueueService;
 
 /// Maximum listening time (`20.0` seconds) required before a track reaches its scrobble point.
@@ -338,11 +339,24 @@ pub async fn record_playback_with_scrobbles(
     let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let track_json = serde_json::to_string(&event.track)?;
 
-    let (threshold_cfg, mut tx) = tokio::time::timeout(LISTENING_WRITER_TIMEOUT, async {
+    let (threshold_cfg, excluded_by_policy, mut tx) = tokio::time::timeout(LISTENING_WRITER_TIMEOUT, async {
         let threshold = listening_threshold(pool).await?;
+        let excluded = event.private_listening.unwrap_or(false)
+            || event.exclude_from_taste.unwrap_or(false)
+            || TasteProfileManager::new(pool.clone()).assess_exclusion(
+                user_id,
+                &event.track_id,
+                &event.started_at,
+                event.reported_at.as_deref(),
+                false,
+                false,
+                event.playlist_id.as_deref(),
+                Some(&event.track.title),
+                Some(&event.track.artist),
+            ).await.excluded;
         // Acquire the SQLite writer before reading the session inside this transaction.
         let tx = crate::db::begin_sqlite_write(pool.inner(), "UPDATE listening_events SET id = id WHERE 0").await?;
-        Ok::<_, ListeningActivityError>((threshold, tx))
+        Ok::<_, ListeningActivityError>((threshold, excluded, tx))
     })
     .await
     .map_err(|_| {
@@ -397,9 +411,7 @@ pub async fn record_playback_with_scrobbles(
         let scrobbled_before = prev_seconds >= scrobble_point_seconds(prev_duration);
         let scrobble_due = !scrobbled_before && seconds >= scrobble_point_seconds(duration);
         let finished = prev_finished != 0 || event.finished;
-        let excluded = prev_excluded != 0
-            || event.private_listening.unwrap_or(false)
-            || event.exclude_from_taste.unwrap_or(false);
+        let excluded = prev_excluded != 0 || excluded_by_policy;
         let ratio = duration
             .filter(|&d| d > 0.0)
             .map(|d| (seconds / d).min(1.0));
@@ -457,8 +469,7 @@ pub async fn record_playback_with_scrobbles(
     let effective_threshold = duration.map_or(threshold_cfg, |d| threshold_cfg.min(d));
     let counted = seconds >= effective_threshold;
     let scrobble_due = seconds >= scrobble_point_seconds(duration);
-    let excluded =
-        event.private_listening.unwrap_or(false) || event.exclude_from_taste.unwrap_or(false);
+    let excluded = excluded_by_policy;
     let ratio = duration
         .filter(|&d| d > 0.0)
         .map(|d| (seconds / d).min(1.0));

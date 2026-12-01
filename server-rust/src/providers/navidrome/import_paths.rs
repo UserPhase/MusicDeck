@@ -102,18 +102,9 @@ impl<'a> ImportPathIndex<'a> {
         } else {
             path
         };
-        if !absolute(&path) {
-            self.record(&path, id, true, case_insensitive);
-            return;
-        }
         // A path under a known root is authoritative, including when its relative path
         // does not match. It must never fall through to an unrelated suffix.
-        let relative = self
-            .root
-            .as_deref()
-            .and_then(|root| strip_root(&path, root))
-            .or_else(|| strip_root(&path, "/music"));
-        if let Some(relative) = relative {
+        if let Some(relative) = exact_relative_path(&path, self.root.as_deref()) {
             self.record(relative, id, true, case_insensitive);
         } else {
             for (separator, _) in path.match_indices('/') {
@@ -222,6 +213,29 @@ fn windows(path: &str) -> bool {
 
 fn absolute(path: &str) -> bool {
     path.starts_with('/') || windows(path)
+}
+
+/// A reported path can prove that a saved file is missing only under a known mount.
+pub(super) fn matches_known_path(root: &Path, relative: &Path, reported: &str) -> bool {
+    let Some(relative) = relative.to_str().and_then(normalize).filter(|path| !absolute(path)) else {
+        return false;
+    };
+    let Some(reported) = normalize(reported) else { return false; };
+    let root = root.to_str().and_then(normalize).filter(|path| absolute(path));
+    if root.as_deref().is_some_and(windows) || windows(&reported) {
+        let root = root.map(|path| path.to_lowercase());
+        exact_relative_path(&reported.to_lowercase(), root.as_deref()) == Some(relative.to_lowercase().as_str())
+    } else {
+        exact_relative_path(&reported, root.as_deref()) == Some(relative.as_str())
+    }
+}
+
+fn exact_relative_path<'a>(path: &'a str, root: Option<&str>) -> Option<&'a str> {
+    if !absolute(path) {
+        return Some(path);
+    }
+    root.and_then(|root| strip_root(path, root))
+        .or_else(|| strip_root(path, "/music"))
 }
 
 fn strip_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {

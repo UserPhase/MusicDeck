@@ -132,6 +132,7 @@ function Playlist() {
     [deferredQuery, trackSort, sortDescending]);
   const searchTokens = useMemo(() => playlistSearchTokens({ query: deferredQuery, locale: playlistLocale }), [deferredQuery]);
   const entries = playlist?.entry ?? EMPTY_TRACKS;
+  const unavailableCount = Math.max(0, (playlist?.itemIds?.length ?? entries.length) - entries.length);
   const searching = searchTokens.length > 0;
   const searchIndex = useMemo(() => searching ? entries.map(track => playlistTrackSearchText(track, playlistLocale)) : undefined, [entries, searching]);
   const songs = useMemo(() => playlistViewTracks(entries, playlistView, searchTokens, searchIndex),
@@ -1040,6 +1041,10 @@ async function handleRemoveSong(
       </div>}
       {editStatus && <p className="playlist-edit-message" role="status">{editStatus}</p>}
       {editingBusy && <p className="playlist-edit-message" role="status">Saving playlist changes...</p>}
+      {unavailableCount > 0 && <p className="playlist-edit-message">
+        {unavailableCount} {unavailableCount === 1 ? "track is" : "tracks are"} unavailable.
+        Restored tracks return to their saved positions.
+      </p>}
       {mobile && trackTools}
       {mobile && trackMatches}
       <div className="track-list track-list--mobile playlist-track-list" role="grid" aria-label="Playlist tracks" aria-multiselectable="true"
@@ -1050,7 +1055,8 @@ async function handleRemoveSong(
         {songs.length === 0 ? (
 
           <div className="library-empty">
-            {trackQuery ? "No tracks match this search." : "This playlist doesn't have any songs yet."}
+            {trackQuery ? "No tracks match this search." : unavailableCount > 0
+              ? "No tracks are currently playable." : "This playlist doesn't have any songs yet."}
           </div>
 
         ) : (

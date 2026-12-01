@@ -1,5 +1,6 @@
 //! Opt-in acquisition from Deezer metadata and a verified YouTube Music recording.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -32,8 +33,19 @@ const BRIDGE: &str = include_str!("catalog_audio.py");
 type ProviderResult<T> = Result<T, &'static str>;
 type ReleaseAlternates = HashMap<(&'static str, String, String), Candidates>;
 
-fn can_try_alternate<T>(outcome: &ProviderResult<T>) -> bool {
-    matches!(outcome, Err("catalog-no-match" | "source-unavailable" | "recording-mismatch" | "auth-required"))
+fn can_try_alternate(code: &str) -> bool {
+    matches!(code, "catalog-no-match" | "catalog-ambiguous" | "source-unavailable" | "recording-mismatch" | "auth-required")
+}
+
+fn stronger_failure(current: &'static str, alternative: &'static str) -> &'static str {
+    let rank = |code| match code {
+        "recording-mismatch" => 4,
+        "auth-required" => 3,
+        "source-unavailable" => 2,
+        "catalog-ambiguous" => 1,
+        _ => 0,
+    };
+    if rank(alternative) > rank(current) { alternative } else { current }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +53,8 @@ pub(super) struct CatalogTrackDetails {
     track_number: Option<u32>,
     disc_number: Option<u32>,
     explicit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_short: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -89,25 +103,59 @@ fn recording_key(text: &str) -> String {
     });
     let trimmed = CREDITS.replace_all(text, " ");
     static ORIGINAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\s*(?:\(original version\)|\[original version\]|\s+[-\x{2013}\x{2014}]\s+original version)\s*$").unwrap()
+        Regex::new(r"(?i)\s*(?:\((?:original|main) version\)|\[(?:original|main) version\]|\s+[-\x{2013}\x{2014}]\s+(?:original|main) version)\s*$").unwrap()
     });
     let trimmed = ORIGINAL.replace(&trimmed, "");
+    static REMASTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:([0-9]{4})\s+remaster(?:ed)?|remaster(?:ed)?\s+([0-9]{4}))\b").unwrap()
+    });
+    let trimmed = REMASTER.replace_all(&trimmed, "remaster ${1}${2}");
     let folded: String = trimmed.nfkd().filter(|c| !unicode_normalization::char::is_combining_mark(*c)).collect();
     key(&folded)
 }
 
+fn artist_matches(expected: &str, artists: &[String]) -> bool {
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s+(?:&|and|/)\s+").unwrap()
+    });
+    let artist_key = |name: &str| {
+        let trimmed = name.trim();
+        let name = trimmed.get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("the "))
+            .map_or(trimmed, |_| trimmed[4..].trim_start());
+        recording_key(name)
+    };
+    if artists.iter().any(|name| artist_key(name) == artist_key(expected)) {
+        return true;
+    }
+    let parts: Vec<_> = SEPARATOR.split(expected).map(artist_key).collect();
+    parts.len() > 1 && parts.iter().all(|part| !part.is_empty() && artists.iter()
+        .flat_map(|artist| SEPARATOR.split(artist))
+        .any(|artist| artist_key(artist) == *part))
+}
+
 fn search_title(text: &str) -> &str {
     static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\s*(?:[(\[]|\s[-\x{2013}\x{2014}])\s*(?:feat\.?\s|ft\.?\s|with\s|.*(?:remaster|remix|edition|version))").unwrap()
+        Regex::new(r"(?i)\s*(?:[(\[]|\s[-\x{2013}\x{2014}])\s*(?:feat\.?\s|ft\.?\s|with\s|.*(?:remaster|remix|edition|version|radio edit|single edit|sped up|slowed))").unwrap()
     });
     SUFFIX.find(text).map_or(text, |matched| text[..matched.start()].trim_end())
 }
 
-fn release_key(text: &str) -> String {
-    static EDITION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\s*(?:[(\[]\s*(?:deluxe(?:\s+edition)?|expanded(?:\s+edition)?|standard\s+edition)\s*[)\]]|\s+EP)\s*$").unwrap()
+fn release_without_packaging(text: &str) -> Cow<'_, str> {
+    static PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\s*[\[(]\s*(?:(?:super\s+)?deluxe|expanded|standard)(?:\s+edition)?\s*[\])]|\s+(?:EP|[-–—]\s+single))\s*$").unwrap()
     });
-    recording_key(&EDITION.replace(text, ""))
+    static REMASTER_PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([\[(])\s*(?:(?:super\s+)?deluxe|expanded|standard)(?:\s+edition)?\s*/\s*((?:[0-9]{4}\s+remaster(?:ed)?|remaster(?:ed)?\s+[0-9]{4})\s*[\])])\s*$").unwrap()
+    });
+    match REMASTER_PACKAGE.replace(text, "${1}${2}") {
+        Cow::Borrowed(text) => PACKAGE.replace(text, ""),
+        result => result,
+    }
+}
+
+fn release_key(text: &str) -> String {
+    recording_key(&release_without_packaging(text))
 }
 
 fn spotify_track_matches(source: &SpotifyImportTrackMetadata, track: &DeezerTrack, same_isrc: bool) -> bool {
@@ -140,6 +188,7 @@ struct Candidate {
     year: Option<String>,
     duration: Option<f64>,
     explicit: Option<bool>,
+    release_position: Option<u32>,
 }
 
 fn key(text: &str) -> String {
@@ -157,7 +206,7 @@ fn key(text: &str) -> String {
 
 fn remaster_suffix(text: &str) -> Option<(&str, &str)> {
     static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-        let version = r"([0-9]{4})\s+remaster(?:ed)?";
+        let version = r"(?:([0-9]{4})\s+remaster(?:ed)?|remaster(?:ed)?\s+([0-9]{4}))";
         Regex::new(&format!(
             r"(?i)(?:\s*\(\s*{version}\s*\)|\s*\[\s*{version}\s*\]|\s+[-\x{{2013}}\x{{2014}}]\s+{version})\s*$"
         ))
@@ -180,7 +229,8 @@ fn remaster_title(title: &str, album: &str) -> Option<String> {
         return (!base.is_empty()).then_some(base);
     }
     let (base, year) = remaster_suffix(title)?;
-    let (_, album_year) = remaster_suffix(album)?;
+    let album = release_without_packaging(album);
+    let (_, album_year) = remaster_suffix(&album)?;
     (year == album_year && !base.is_empty()).then(|| recording_key(base))
 }
 
@@ -202,42 +252,60 @@ fn edition_matches(entry: &ImportEntry, row: &Candidate) -> bool {
             .is_none_or(|(a, b)| a == b)
 }
 
-fn choose_video(entry: &ImportEntry, candidates: &Candidates) -> ProviderResult<String> {
-    if candidates.ambiguous {
-        return Err("catalog-ambiguous");
-    }
+fn matching_videos(entry: &ImportEntry, candidates: &Candidates) -> Vec<String> {
     let source = &entry.source;
     let title = recording_key(&source.title);
-    let artist = recording_key(&source.artist);
     let album_name = source.album.as_deref().unwrap_or_default();
     let album = release_key(album_name);
-    // Some releases display the remaster year on the album only.
     let title_on_album = remaster_title(&source.title, album_name);
-    let mut ids = candidates
-        .tracks
-        .iter()
-        .filter(|row| {
-            let title_matches = row.title.as_deref().is_some_and(|value| {
-                let candidate = recording_key(value);
-                candidate == title || title_on_album.as_ref() == Some(&candidate)
-            });
-            title_matches
-                && row.artists.iter().any(|value| recording_key(value) == artist)
-                && row
-                    .album
-                    .as_deref()
-                    .is_some_and(|value| release_key(value) == album)
-                && row
-                    .duration
-                    .is_some_and(|value| duration_matches(source.duration, value))
-                && edition_matches(entry, row)
-        })
-        .filter_map(|row| row.video_id.as_deref().filter(|id| valid_video_id(id)));
-    let first = ids.next().ok_or("catalog-no-match")?;
-    if ids.any(|id| id != first) {
-        return Err("catalog-ambiguous");
+    let expected_position = entry.catalog.as_ref()
+        .filter(|details| details.disc_number == Some(1))
+        .and_then(|details| details.track_number);
+    let mut best = None;
+    let mut ids = Vec::new();
+    for row in &candidates.tracks {
+        let (Some(row_title), Some(row_album), Some(id)) =
+            (&row.title, &row.album, row.video_id.as_deref().filter(|id| valid_video_id(id)))
+        else { continue; };
+        let row_title_key = recording_key(row_title);
+        let exact_title = row_title_key == title;
+        let remaster_matches = || {
+            title_on_album.as_ref() == Some(&row_title_key)
+                || remaster_title(row_title, row_album).is_some_and(|base| {
+                    base == title || title_on_album.as_ref() == Some(&base)
+                })
+        };
+        if release_key(row_album) != album
+            || !(exact_title || remaster_matches())
+            || !artist_matches(&source.artist, &row.artists)
+            || !row.duration.is_some_and(|value| duration_matches(source.duration, value))
+            || !edition_matches(entry, row)
+        {
+            continue;
+        }
+        let rank = (
+            recording_key(row_album) == recording_key(album_name),
+            expected_position.is_some_and(|position| row.release_position == Some(position)),
+            exact_title,
+        );
+        if best.is_none_or(|best| rank > best) {
+            best = Some(rank);
+            ids.clear();
+        }
+        if best == Some(rank) && !ids.iter().any(|known| known == id) {
+            ids.push(id.to_owned());
+        }
     }
-    Ok(first.to_owned())
+    ids
+}
+
+fn choose_video(entry: &ImportEntry, candidates: &Candidates) -> ProviderResult<String> {
+    let ids = matching_videos(entry, candidates);
+    match ids.as_slice() {
+        [id] if !candidates.ambiguous => Ok(id.clone()),
+        [] if !candidates.ambiguous => Err("catalog-no-match"),
+        _ => Err("catalog-ambiguous"),
+    }
 }
 
 fn failure(code: &str) -> TaskError {
@@ -755,43 +823,84 @@ impl<'a> CatalogAudio<'a> {
             }
         };
         let result = choose_video(item, candidates);
-        if result != Err("catalog-no-match") {
-            return Ok(result);
+        match result {
+            Err("catalog-no-match") => self.search_song(item, candidates, false).await,
+            Err("catalog-ambiguous") => self.search_song(item, candidates, true).await,
+            _ => Ok(result),
         }
-        let conflicts: HashSet<_> = candidates
-            .tracks
-            .iter()
+    }
+
+    async fn search_song(
+        &self,
+        item: &ImportEntry,
+        album_rows: &Candidates,
+        resolve_ambiguity: bool,
+    ) -> Result<ProviderResult<String>, TaskError> {
+        let source = &item.source;
+        let album = source.album.as_deref().unwrap_or_default();
+        let conflicts: HashSet<_> = album_rows.tracks.iter()
             .filter(|candidate| !edition_matches(item, candidate))
             .filter_map(|candidate| candidate.video_id.as_deref())
             .collect();
-        // Search without the album text as a second query. A song result must
-        // still identify the requested album and pass all recording checks.
+        let allowed: HashSet<_> = if resolve_ambiguity {
+            matching_videos(item, album_rows).into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        let short_title = item.catalog.as_ref().and_then(|details| details.title_short.as_deref())
+            .filter(|title| !title.is_empty() && *title != source.title)
+            .unwrap_or_else(|| search_title(&source.title));
         let mut queries = vec![(album, source.title.as_str())];
         if !album.is_empty() {
             queries.push(("", source.title.as_str()));
         }
-        let short_title = search_title(&source.title);
         if !short_title.is_empty() && short_title != source.title {
-            queries.push((album, short_title));
+            if !album.is_empty() {
+                queries.push((album, short_title));
+            }
+            queries.push(("", short_title));
         }
+        let mut matched_ids = HashSet::new();
+        let mut searched = false;
+        let mut failure = if resolve_ambiguity { "catalog-ambiguous" } else { "catalog-no-match" };
         for (album_query, title_query) in queries {
-            let result = self
-                .search("song", &source.artist, album_query, title_query)
-                .await?
-                .and_then(|mut candidates| {
+            let response = self.search("song", &source.artist, album_query, title_query).await?;
+            match response {
+                Ok(mut candidates) if !candidates.ambiguous => {
+                    searched = true;
                     candidates.tracks.retain(|candidate| {
-                        candidate
-                            .video_id
-                            .as_deref()
-                            .is_none_or(|id| !conflicts.contains(id))
+                        candidate.video_id.as_deref().is_some_and(|id| {
+                            !conflicts.contains(id) && (allowed.is_empty() || allowed.contains(id))
+                        })
                     });
-                    choose_video(item, &candidates)
-                });
-            if result != Err("catalog-no-match") {
-                return Ok(result);
+                    let ids = matching_videos(item, &candidates);
+                    if !resolve_ambiguity && failure == "catalog-no-match" && ids.len() == 1 {
+                        return Ok(Ok(ids.into_iter().next().expect("single verified song")));
+                    }
+                    matched_ids.extend(ids);
+                    if matched_ids.len() > 1 {
+                        return Ok(Err("catalog-ambiguous"));
+                    }
+                }
+                Ok(_) => {
+                    searched = true;
+                    failure = "catalog-ambiguous";
+                }
+                Err("catalog-unavailable") => {}
+                Err(code) => return Ok(Err(code)),
             }
         }
-        Ok(Err("catalog-no-match"))
+        // Use the song catalogue to corroborate a single album candidate when
+        // multiple equally ranked release pages supplied different video IDs.
+        if resolve_ambiguity && matched_ids.len() == 1 {
+            return Ok(Ok(matched_ids.into_iter().next().expect("corroborated song")));
+        }
+        let failure = if !searched && !resolve_ambiguity {
+            "catalog-unavailable"
+        } else {
+            failure
+        };
+        Ok(Err(failure))
     }
 
     async fn retry<F>(
@@ -897,66 +1006,99 @@ impl<'a> CatalogAudio<'a> {
         release_alternates: &mut ReleaseAlternates,
         cover: Option<&Path>,
     ) -> Result<ProviderResult<PathBuf>, TaskError> {
-        let outcome = self.recover_release(source, matched, albums, release_alternates, cover).await?;
-        if !can_try_alternate(&outcome) {
-            return Ok(outcome);
-        }
-        if let Some(album) = matched.source.album.as_deref() {
-            match self.search("official_audio", &matched.source.artist, album, &matched.source.title).await?
-                .and_then(|rows| choose_video(matched, &rows))
-            {
-                Ok(id) => {
-                    let mut published = matched.clone();
-                    published.source = source.clone();
-                    let alternative = self.transfer(&published, &id, cover).await?;
-                    if !can_try_alternate(&alternative) {
-                        return Ok(alternative);
-                    }
-                }
-                Err("catalog-no-match" | "catalog-unavailable" | "auth-required" | "source-unavailable") => {}
-                Err(code) => return Ok(Err(code)),
-            }
-        }
+        let mut attempted = HashSet::new();
+        let outcome = self.recover_release(source, matched, albums, release_alternates, cover, &mut attempted).await?;
+        let mut failure = match outcome {
+            Err(code) if can_try_alternate(code) => code,
+            result => return Ok(result),
+        };
         let Some(isrc) = matched.source.isrc.as_deref().filter(|value| !value.is_empty()) else {
-            return Ok(outcome);
+            return self.try_official_audio(source, matched, cover, &mut attempted, failure).await;
         };
-        let title = search_title(&matched.source.title);
-        let query = format!("{} {title}", matched.source.artist);
-        let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-        let result: DeezerTracks = match self.deezer(&format!("search?q={encoded}&limit=30")).await {
-            Ok(tracks) => tracks,
-            Err("catalog-unavailable") => return Ok(outcome),
-            Err(code) => return Ok(Err(code)),
-        };
+        // Searching the edition's full title is important for radio edits and remixes,
+        // which may be absent from broader searches dominated by the original.
+        let artist = &matched.source.artist;
+        let title = &matched.source.title;
+        let short_title = search_title(title);
+        let mut queries = vec![title.as_str()];
+        if short_title != title {
+            queries.push(short_title);
+        }
         let mut releases = HashSet::new();
         releases.extend(matched.source.album.as_deref().map(release_key));
-        for alternate in result.data.into_iter().filter(|track| {
-            spotify_track_matches(source, track, true)
-                && recording_key(&track.title) == recording_key(&matched.source.title)
-        }).take(5) {
-            self.context.checkpoint().await?;
-            let mut full: DeezerTrack = match self.deezer(&format!("track/{}", alternate.id)).await {
-                Ok(track) => track,
+        let mut checked = HashSet::new();
+        for title in queries {
+            let query = format!("{artist} {title}");
+            let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+            let result: DeezerTracks = match self.deezer(&format!("search?q={encoded}&limit=30")).await {
+                Ok(tracks) => tracks,
                 Err("catalog-unavailable") => continue,
                 Err(code) => return Ok(Err(code)),
             };
-            if full.id != alternate.id || !spotify_track_matches(source, &full, true)
-                || recording_key(&full.title) != recording_key(&matched.source.title)
-                || !full.isrc.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(isrc))
-                || matched.catalog.as_ref().and_then(|meta| meta.explicit)
-                    .zip(full.explicit_lyrics).is_some_and(|(a, b)| a != b)
-            {
-                continue;
-            }
-            let Some(album) = full.album.take() else { continue; };
-            if !releases.insert(release_key(&album.title)) { continue; }
-            let alternate = entry(&album, full, source.position);
-            let result = self.recover_release(source, &alternate, albums, release_alternates, cover).await?;
-            if !can_try_alternate(&result) {
-                return Ok(result);
+            for alternate in result.data.into_iter().filter(|track| {
+                spotify_track_matches(source, track, true)
+                    && recording_key(&track.title) == recording_key(&matched.source.title)
+            }) {
+                if checked.len() >= 5 {
+                    break;
+                }
+                if alternate.album.as_deref().is_none_or(|album| releases.contains(&release_key(&album.title)))
+                    || !checked.insert(alternate.id)
+                {
+                    continue;
+                }
+                self.context.checkpoint().await?;
+                let mut full: DeezerTrack = match self.deezer(&format!("track/{}", alternate.id)).await {
+                    Ok(track) => track,
+                    Err("catalog-unavailable") => continue,
+                    Err(code) => return Ok(Err(code)),
+                };
+                if full.id != alternate.id || !spotify_track_matches(source, &full, true)
+                    || recording_key(&full.title) != recording_key(&matched.source.title)
+                    || !full.isrc.as_deref().is_some_and(|actual| actual.eq_ignore_ascii_case(isrc))
+                    || matched.catalog.as_ref().and_then(|meta| meta.explicit)
+                        .zip(full.explicit_lyrics).is_some_and(|(a, b)| a != b)
+                {
+                    continue;
+                }
+                let Some(album) = full.album.take() else { continue; };
+                if !releases.insert(release_key(&album.title)) { continue; }
+                let alternate = entry(&album, full, source.position);
+                let result = self.recover_release(source, &alternate, albums, release_alternates, cover, &mut attempted).await?;
+                match result {
+                    Err(code) if can_try_alternate(code) => failure = stronger_failure(failure, code),
+                    result => return Ok(result),
+                }
             }
         }
-        Ok(outcome)
+        self.try_official_audio(source, matched, cover, &mut attempted, failure).await
+    }
+
+    async fn try_official_audio(
+        &self,
+        source: &SpotifyImportTrackMetadata,
+        matched: &ImportEntry,
+        cover: Option<&Path>,
+        attempted: &mut HashSet<String>,
+        failure: &'static str,
+    ) -> Result<ProviderResult<PathBuf>, TaskError> {
+        let Some(album) = matched.source.album.as_deref() else { return Ok(Err(failure)) };
+        let selected = self.search("official_audio", &matched.source.artist, album, &matched.source.title).await?
+            .and_then(|rows| choose_video(matched, &rows));
+        match selected {
+            Ok(id) if attempted.insert(id.clone()) => {
+                let mut published = matched.clone();
+                published.source = source.clone();
+                let result = self.transfer(&published, &id, cover).await?;
+                return Ok(match result {
+                    Err(code) if can_try_alternate(code) => Err(stronger_failure(failure, code)),
+                    result => result,
+                });
+            }
+            Ok(_) | Err("catalog-no-match" | "catalog-ambiguous" | "catalog-unavailable" | "auth-required" | "source-unavailable") => {}
+            Err(code) => return Ok(Err(code)),
+        }
+        Ok(Err(failure))
     }
 
     async fn recover_release(
@@ -966,23 +1108,21 @@ impl<'a> CatalogAudio<'a> {
         albums: &mut HashMap<(String, String), Candidates>,
         release_alternates: &mut ReleaseAlternates,
         cover: Option<&Path>,
+        attempted: &mut HashSet<String>,
     ) -> Result<ProviderResult<PathBuf>, TaskError> {
         let mut published = matched.clone();
         // Keep the playlist recording identity and expected duration on disk.
         published.source = source.clone();
-        let mut attempted = HashSet::new();
-        let mut outcome = match self.video(matched, albums).await? {
-            Ok(id) => {
-                let result = self.transfer(&published, &id, cover).await?;
-                attempted.insert(id);
-                result
-            }
+        let outcome = match self.video(matched, albums).await? {
+            Ok(id) if attempted.insert(id.clone()) => self.transfer(&published, &id, cover).await?,
+            Ok(_) => Err("source-unavailable"),
             Err(code) => Err(code),
         };
-        if !can_try_alternate(&outcome) {
-            return Ok(outcome);
-        }
-        let Some(album) = matched.source.album.clone() else { return Ok(outcome); };
+        let mut failure = match outcome {
+            Err(code) if can_try_alternate(code) => code,
+            result => return Ok(result),
+        };
+        let Some(album) = matched.source.album.clone() else { return Ok(Err(failure)); };
         let artist = matched.source.album_artist.clone().unwrap_or_else(|| matched.source.artist.clone());
         // Album slots may point at a video even when the release also links to
         // its own audio playlist. Both still need the extracted duration check.
@@ -997,19 +1137,23 @@ impl<'a> CatalogAudio<'a> {
                     }
                 }
             };
-            match choose_video(matched, rows) {
-                Ok(id) if !attempted.contains(&id) => {
-                    outcome = self.transfer(&published, &id, cover).await?;
-                    attempted.insert(id);
-                    if !can_try_alternate(&outcome) {
-                        break;
+            let selected = match choose_video(matched, rows) {
+                Err("catalog-ambiguous") => self.search_song(matched, rows, true).await?,
+                outcome => outcome,
+            };
+            match selected {
+                Ok(id) if attempted.insert(id.clone()) => {
+                    match self.transfer(&published, &id, cover).await? {
+                        Err(code) if can_try_alternate(code) => failure = stronger_failure(failure, code),
+                        result => return Ok(result),
                     }
                 }
                 Ok(_) | Err("catalog-no-match") => {}
+                Err("catalog-ambiguous") => failure = stronger_failure(failure, "catalog-ambiguous"),
                 Err(code) => return Ok(Err(code)),
             }
         }
-        Ok(outcome)
+        Ok(Err(failure))
     }
 
     pub async fn acquire<F>(
@@ -1231,6 +1375,7 @@ fn entry(album: &DeezerAlbum, track: DeezerTrack, position: usize) -> ImportEntr
             track_number: track.track_position,
             disc_number: track.disk_number,
             explicit: track.explicit_lyrics,
+            title_short: track.title_short,
         }),
     }
 }
@@ -1379,6 +1524,50 @@ mod tests {
         assert_eq!(choose(&track, row), Err("catalog-no-match"));
     }
 
+    #[test]
+    fn matches_split_credits_and_remaster_packaging_without_accepting_other_editions() {
+        let mut track = recording(1, "Over the Hills (Remastered 2016)", 1);
+        track.source.artist = "Ada Jones & Sam King".into();
+        track.source.album = Some("The First Album (2016 Remaster)".into());
+        let mut row = candidate("fixture0001", "Over the Hills", 215, "2016");
+        row["artists"] = json!(["Sam King", "Ada Jones"]);
+        row["album"] = json!("The First Album (Super Deluxe / Remastered 2016)");
+        let choose = |row| {
+            let candidates = serde_json::from_value(json!({ "tracks": [row] })).unwrap();
+            choose_video(&track, &candidates)
+        };
+        assert_eq!(choose(row.clone()), Ok("fixture0001".into()));
+        let mut wrong = row.clone();
+        wrong["artists"] = json!(["Sam King", "Ada Smith"]);
+        assert_eq!(choose(wrong), Err("catalog-no-match"));
+        let mut wrong = row.clone();
+        wrong["title"] = json!("Over the Hills (Radio Edit)");
+        assert_eq!(choose(wrong), Err("catalog-no-match"));
+        let mut wrong = row.clone();
+        wrong["album"] = json!("The First Album (Super Deluxe / Remastered 2021)");
+        assert_eq!(choose(wrong), Err("catalog-no-match"));
+        row["title"] = json!("Over the Hills (2016 Remaster)");
+        assert_eq!(choose(row), Ok("fixture0001".into()));
+    }
+
+    #[test]
+    fn uses_exact_release_and_verified_track_position_to_resolve_duplicate_pages() {
+        let mut track = recording(1, "Ellipse", 1);
+        track.catalog.as_mut().unwrap().disc_number = Some(1);
+        track.catalog.as_mut().unwrap().track_number = Some(3);
+        let mut repackaged = candidate("fixture0001", "Ellipse", 215, "2016");
+        repackaged["album"] = json!("Eden (Super Deluxe)");
+        repackaged["release_position"] = json!(3);
+        let mut other_position = candidate("fixture0002", "Ellipse", 215, "2016");
+        other_position["release_position"] = json!(7);
+        let mut same_position = candidate("fixture0003", "Ellipse", 215, "2016");
+        same_position["release_position"] = json!(3);
+        let candidates = serde_json::from_value(json!({
+            "tracks": [repackaged, other_position, same_position]
+        })).unwrap();
+        assert_eq!(choose_video(&track, &candidates), Ok("fixture0003".into()));
+    }
+
     #[derive(Default)]
     struct Fixture {
         rate_limited: AtomicBool,
@@ -1432,16 +1621,17 @@ mod tests {
             } else if args[2] == "album" {
                 stdout = json!({"tracks":[
                     candidate("fixture0001", "Ellipse", 214, "2016"),
+                    candidate("fixture0005", "Ellipse", 214, "2016"),
                     candidate("fixture0003", "???", 215, "2016"),
                 ]})
                 .to_string();
             } else {
                 assert_eq!(args[2], "song");
-                assert_eq!(args[5], "SVU");
-                let track = if args[4].is_empty() {
-                    candidate("fixture0002", "SVU", 215, "2016")
-                } else {
-                    candidate("fixture0004", "SVU (Live)", 215, "2016")
+                let track = match args[5].as_str() {
+                    "Ellipse" => candidate("fixture0001", "Ellipse", 214, "2016"),
+                    "SVU" if args[4].is_empty() => candidate("fixture0002", "SVU", 215, "2016"),
+                    "SVU" => candidate("fixture0004", "SVU (Live)", 215, "2016"),
+                    other => panic!("unexpected song search: {other}"),
                 };
                 stdout = json!({"tracks":[track]}).to_string();
             }

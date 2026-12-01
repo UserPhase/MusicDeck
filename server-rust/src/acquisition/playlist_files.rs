@@ -132,6 +132,39 @@ impl<'a> LibraryRecordingLookup<'a> {
         })
     }
 
+    pub async fn verify_checkpoint(
+        &self,
+        relative: &Path,
+        source: &SpotifyImportTrackMetadata,
+        inspector: &AudioTaggerService,
+    ) -> bool {
+        let Some(file) = regular_library_file(self.root, relative).await else {
+            return false;
+        };
+        let tags = inspector.inspect_recording(&file).await.unwrap_or_default();
+        if library_recording_matches(&tags, source) {
+            return true;
+        }
+        if tags.duration.is_some_and(|duration| !crate::audio::tagger::duration_matches(source.duration, duration)) {
+            return false;
+        }
+        let Some(receipts) = self.receipts.get(&source.url) else {
+            return false;
+        };
+        let Some(relative) = navidrome_path(relative) else {
+            return false;
+        };
+        let mut digests = receipts.iter().filter(|(path, _)| path == &relative).map(|(_, digest)| digest);
+        let Some(first) = digests.next() else {
+            return false;
+        };
+        // A receipt also verifies an older MusicDeck file with sparse tags, as
+        // long as it still has the exact bytes that passed acquisition checks.
+        digest_file(file).await.is_ok_and(|actual| {
+            std::iter::once(first).chain(digests).any(|expected| actual.as_slice() == expected)
+        })
+    }
+
     pub async fn find(
         &mut self,
         source: &SpotifyImportTrackMetadata,
@@ -474,7 +507,7 @@ fn sanitize_segment(value: &str, fallback: &str) -> String {
     clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn spotify_track_url(value: &str) -> Option<String> {
+pub(super) fn spotify_track_url(value: &str) -> Option<String> {
     canonical_spotify_url(value)
         .ok()
         .filter(|url| url.starts_with("https://open.spotify.com/track/"))
@@ -485,7 +518,7 @@ fn normalize_isrc(value: &str) -> Option<String> {
     (value.len() == 12).then(|| value.to_ascii_uppercase())
 }
 
-fn deezer_track_url(value: &str) -> Option<String> {
+pub(super) fn deezer_track_url(value: &str) -> Option<String> {
     let id = value.strip_prefix("https://www.deezer.com/track/")?;
     id.parse::<u64>()
         .ok()

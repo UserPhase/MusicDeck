@@ -65,7 +65,7 @@ import type { QueueCheckpoint, QueueContent } from "../services/storage/QueueDat
 import { sanitizeQueueTrack } from "../services/storage/QueueDatabase";
 import { createListeningTracker } from "../utils/listeningTracker";
 import { gainToPerceptualVolume, perceptualVolumeToGain } from "../utils/volume";
-import { isShuffleMode, smartShuffle, SMART_SHUFFLE_WINDOW_MS } from "../utils/shuffle";
+import { isShuffleMode, smartShuffle, SMART_SHUFFLE_WINDOW_MS, weightedShuffle } from "../utils/shuffle";
 import type { ShuffleMode, ShufflePlay, SmartShuffleOptions } from "../utils/shuffle";
 import {
   DEFAULT_LOUDNESS_TARGET,
@@ -1467,12 +1467,6 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   }, [loadSequence, lastError]);
 
   useEffect(() => {
-    if (queueState.shuffleExcludedCount > 0) {
-      setPlaybackMessage(`Smart Shuffle left out ${queueState.shuffleExcludedCount} recent or duplicate upcoming tracks. The current track and playback history were kept.`);
-    }
-  }, [queueState.shuffleSeed, queueState.shuffleExcludedCount]);
-
-  useEffect(() => {
     if (!playbackMessage) return undefined;
     const timeout = window.setTimeout(() => setPlaybackMessage(""), MESSAGE_TIMEOUT_MS);
     return () => window.clearTimeout(timeout);
@@ -2368,15 +2362,45 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     storeRef.current.setQueue(items, startIndex, options);
   }
 
-  function startSelection(tracks: Song[], startIndex: number, context: PlaybackContextInfo | null, fromHere: boolean) {
+  function shufflePlaylistStart(tracks: Song[]): SetQueueOptions {
+    const indices = tracks.map((_, index) => index);
+    if (shuffleModeRef.current === "smart") {
+      const playable = indices.filter(index => !unplayableReasonFor(tracks[index]));
+      if (playable.length === 0) return { shuffleOrder: indices };
+      const options = smartShuffleOptionsRef.current();
+      const rank = (preferences: SmartShuffleOptions) => weightedShuffle(playable, preferences, index => tracks[index]).tracks;
+      const order = rank(options);
+      // A playlist of recently played tracks still needs a shuffled starting point.
+      return { shuffleSeed: options.seed, shuffleOrder: order.length ? order : rank({ ...options, recentPlays: [] }) };
+    }
+
+    const order = shuffleUpcoming(indices, -1, randomValues(indices.length - 1));
+    const firstPlayable = order.findIndex(index => !unplayableReasonFor(tracks[index]));
+    if (firstPlayable > 0) order.unshift(...order.splice(firstPlayable, 1));
+    return { shuffleOrder: order };
+  }
+
+  function startSelection(tracks: Song[], startIndex: number, context: PlaybackContextInfo | null, fromHere: boolean, validateStart = false) {
     const allTracks = mediaTracks(tracks, context);
-    playlistPassRef.current = context?.type === "playlist" ? { context, tracks: allTracks } : null;
     const selected = fromHere ? allTracks.slice(startIndex) : allTracks;
     const index = fromHere ? 0 : startIndex;
-    const options = shuffleEnabledRef.current ? shuffleModeRef.current === "smart"
-      ? { smartShuffle: smartShuffleOptionsRef.current() }
-      : { shuffleOrder: shuffleUpcoming(selected.map((_, position) => position), index, randomValues(selected.length - index - 2)) }
-      : undefined;
+    // Playlist Play requests the whole view at index zero. A row click requests a specific track.
+    const shufflePlaylist = shuffleEnabledRef.current && !fromHere && index === 0 && Boolean(playlistIdFor(context));
+    const options: SetQueueOptions | undefined = shufflePlaylist ? shufflePlaylistStart(selected)
+      : shuffleEnabledRef.current ? shuffleModeRef.current === "smart"
+        ? { smartShuffle: smartShuffleOptionsRef.current() }
+        : { shuffleOrder: shuffleUpcoming(selected.map((_, position) => position), index, randomValues(selected.length - index - 2)) }
+        : undefined;
+    if (shufflePlaylist || validateStart) {
+      const reason = unplayableReasonFor(selected[options?.shuffleOrder?.[index] ?? index]);
+      if (reason) {
+        if (validateStart) throw new Error(reason);
+        setPlaybackMessage(reason);
+        setPlaybackUnavailable(true);
+        return;
+      }
+    }
+    playlistPassRef.current = context?.type === "playlist" ? { context, tracks: allTracks } : null;
     startQueue(selected, index, context, options);
   }
 
@@ -2760,11 +2784,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       if (command.type === "PLAY_SELECTION") {
         if (remote.isRemote) throw new Error("The active player changed. Try playing the selection again.");
         const tracks = command.tracks.map(sanitizeQueueTrack);
-        const selected = tracks[command.start_index];
-        if (!selected) throw new Error("The selected track is missing from the queue.");
-        const reason = unplayableReasonFor(selected);
-        if (reason) throw new Error(reason);
-        await applyAndWait(() => startSelection(tracks, command.start_index, command.context, command.from_here));
+        if (!tracks[command.start_index]) throw new Error("The selected track is missing from the queue.");
+        await applyAndWait(() => startSelection(tracks, command.start_index, command.context, command.from_here, true));
         return;
       }
       if (command.type === "PLAY_LIBRARY_TRACKS") {
@@ -2784,10 +2805,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         if (!tracks[startIndex] || playlistOrder(tracks) !== order) {
           throw new Error("The playlist order changed. Refresh the playlist and try again.");
         }
-        const reason = unplayableReasonFor(tracks[startIndex]);
-        if (reason) throw new Error(reason);
         const context = playlistPlaybackContext(playlist, view);
-        await applyAndWait(() => startSelection(tracks, startIndex, context, fromHere));
+        await applyAndWait(() => startSelection(tracks, startIndex, context, fromHere, true));
         return;
       }
       if (!currentEntryOf(stateRef.current)) throw new Error("The selected device has no loaded queue");

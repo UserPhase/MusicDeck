@@ -571,6 +571,14 @@ impl MusicBackend for NavidromeClient {
     }
 
     async fn get_track(&self, track_id: &str) -> Result<Option<Track>, ProviderError> {
+        self.get_track_at_known_path(track_id, None).await
+    }
+
+    async fn get_track_at_known_path(
+        &self,
+        track_id: &str,
+        known_path: Option<(&Path, &Path)>,
+    ) -> Result<Option<Track>, ProviderError> {
         match self
             .request_json(
                 "getSong",
@@ -579,7 +587,21 @@ impl MusicBackend for NavidromeClient {
             )
             .await
         {
-            Ok(res) => Ok(res.get("song").map(map_subsonic_track)),
+            Ok(res) => {
+                let Some(song) = res.get("song").filter(|song| song.is_object()) else {
+                    return Ok(None);
+                };
+                // Navidrome can retain a getSong record after deleting the file.
+                if let Some((root, relative)) = known_path
+                    && let Some(reported) = song.get("path").and_then(Value::as_str)
+                    && import_paths::matches_known_path(root, relative, reported)
+                    && matches!(tokio::fs::symlink_metadata(root.join(relative)).await,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(map_subsonic_track(song)))
+            }
             Err(ProviderError::NotFound { .. }) => Ok(None),
             Err(err) => Err(err),
         }

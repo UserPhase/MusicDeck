@@ -11,6 +11,7 @@ mod input;
 mod playlist_files;
 mod playlist_timeout;
 mod progress;
+mod relink;
 pub mod repository;
 mod resume;
 mod retention;

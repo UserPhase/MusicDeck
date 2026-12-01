@@ -27,7 +27,7 @@ mod tests {
     use crate::playlists::PlaylistVisibility;
     use sqlx::Row;
 
-    async fn setup_collab_fixture() -> (
+    async fn setup_collab_fixture(pool: DbPool) -> (
         DbPool,
         PlaylistOrganizationService,
         PlaylistCollaborationService,
@@ -36,7 +36,6 @@ mod tests {
         String,
         String,
     ) {
-        let pool = DbPool::connect_memory().await.expect("open memory pool");
         run_migrations(&pool, None).await.expect("run migrations");
 
         let mut cfg = AppConfig::default();
@@ -127,7 +126,7 @@ mod tests {
 
     #[tokio::test]
     async fn manages_nested_folders_pin_order_and_reversible_undo_redo_commands() {
-        let (pool, org, _collab, owner, _guest, _sid, md_track) = setup_collab_fixture().await;
+        let (pool, org, _collab, owner, _guest, _sid, md_track) = setup_collab_fixture(DbPool::connect_memory().await.expect("open memory pool")).await;
 
         // 1. Create root and child folders
         let tree_v1 = org
@@ -199,9 +198,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn party_open_waits_for_a_concurrent_database_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = DbPool::connect(&directory.path().join("party.sqlite")).await.unwrap();
+        let (pool, _org, collab, owner, _guest, session, _track) = setup_collab_fixture(db).await;
+        collab.update_sharing("mdpl_party", &owner, 0, PlaylistVisibility::Collaborative, &[])
+            .await
+            .unwrap();
+
+        let mut writer = pool.inner().begin().await.unwrap();
+        sqlx::query("UPDATE playlists SET name = 'Renamed' WHERE id = 'mdpl_party'")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let device = "11111111-2222-3333-4444-555555555555";
+        let opened = collab.start_party("mdpl_party", &owner, &session, device);
+        tokio::pin!(opened);
+        tokio::select! {
+            result = &mut opened => panic!("Party open should wait for the other writer: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        writer.commit().await.unwrap();
+
+        let (id, _) = opened.await.unwrap();
+        let state = collab.party_state("mdpl_party", &owner, &session, device).await.unwrap();
+        assert_eq!(state.party.unwrap().id, id);
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn enforces_share_links_collaborator_roles_and_live_party_requests() {
         let (pool, _org, collab, owner, guest, host_session_id, md_track) =
-            setup_collab_fixture().await;
+            setup_collab_fixture(DbPool::connect_memory().await.expect("open memory pool")).await;
 
         // 1. Grant guest `COLLABORATOR` role under `COLLABORATIVE` mode
         let snap = collab

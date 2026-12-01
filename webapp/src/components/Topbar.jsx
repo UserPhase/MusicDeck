@@ -113,8 +113,6 @@ function Topbar({ leading = null, showPrimaryNav = false, playerSlot = null, mob
   const searchRef =
     useRef(null);
 
-  const accountRef =
-    useRef(null);
 
 
   /*
@@ -251,65 +249,6 @@ function Topbar({ leading = null, showPrimaryNav = false, playerSlot = null, mob
     };
 
   }, [mobile]);
-
-
-  /*
-   * CLOSE ACCOUNT MENU
-   */
-
-  useEffect(() => {
-
-    function handleOutsideClick(event) {
-
-      if (
-        accountRef.current &&
-        !accountRef.current.contains(
-          event.target
-        )
-      ) {
-
-        setShowAccountMenu(false);
-
-      }
-
-    }
-
-
-    function handleEscape(event) {
-
-      if (event.key === "Escape") {
-        setShowAccountMenu(false);
-      }
-
-    }
-
-
-    document.addEventListener(
-      "mousedown",
-      handleOutsideClick
-    );
-
-    document.addEventListener(
-      "keydown",
-      handleEscape
-    );
-
-
-    return () => {
-
-      document.removeEventListener(
-        "mousedown",
-        handleOutsideClick
-      );
-
-      document.removeEventListener(
-        "keydown",
-        handleEscape
-      );
-
-    };
-
-  }, []);
 
 
   /*
@@ -631,10 +570,7 @@ function Topbar({ leading = null, showPrimaryNav = false, playerSlot = null, mob
       {/* PROFILE & DESKTOP WINDOW CONTROLS */}
 
       <div className="topbar-end">
-      <div
-        className="profile"
-        ref={accountRef}
-      >
+      <div className="profile">
 
         {user && isMinimized && (importJob?.status === "queued" || importJob?.status === "running") && (
           <button type="button" className="topbar-import-status" onClick={openProgress} aria-label="Show playlist import progress">

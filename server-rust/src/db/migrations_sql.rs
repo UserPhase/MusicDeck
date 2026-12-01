@@ -1,4 +1,4 @@
-//! SQL definitions for MusicDeck schema migrations 1..=51.
+//! SQL definitions for MusicDeck schema migrations 1..=55.
 //! Preserves byte-for-byte SQLite schema parity with `server/src/db/migrations.ts`.
 
 /// Generated SQL for `smartPlaylistActivitySchema(false)` used by procedural migration 39.
@@ -84,5 +84,59 @@ pub const RAW_MIGRATIONS: &[(u32, &str, Option<&str>)] = &[
             PRIMARY KEY(root, path, digest)
         );
         CREATE INDEX acquisition_library_files_identity ON acquisition_library_files(root, spotify_url);
+    ")),
+    (55, "acquisition-playlist-recording-recovery", Some(r"
+        CREATE TABLE acquisition_track_sources (
+            connection_id TEXT NOT NULL,
+            provider_track_id TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            library_path TEXT,
+            PRIMARY KEY(connection_id, provider_track_id, source_url)
+        );
+        CREATE INDEX acquisition_track_sources_recording
+            ON acquisition_track_sources(connection_id, source_url);
+        CREATE INDEX playlist_items_recording
+            ON playlist_items(connection_id, provider_track_id) WHERE external_track_json IS NULL;
+
+        CREATE INDEX acquisition_library_files_migration_job_path
+            ON acquisition_library_files(job_id, path);
+        INSERT OR IGNORE INTO acquisition_track_sources
+        SELECT history.connection_id, entry.value ->> '$.providerTrackId', entry.value ->> '$.source.url',
+               (SELECT CASE WHEN substr(receipt.root,1,1)=char(92) OR substr(receipt.root,2,1)=':'
+                    THEN rtrim(receipt.root,char(92)) || char(92) || replace(receipt.path,'/',char(92))
+                    ELSE rtrim(receipt.root,'/') || '/' || receipt.path END
+                FROM acquisition_library_files receipt
+                WHERE receipt.job_id=history.id AND receipt.path=entry.value ->> '$.libraryPath'
+                  AND receipt.spotify_url=entry.value ->> '$.source.url'
+                ORDER BY receipt.created_at DESC LIMIT 1)
+        FROM (
+            SELECT id, updated_at,
+                   CASE WHEN json_valid(manifest_json) THEN manifest_json ->> '$.playlistIntent.connectionId' END AS connection_id,
+                   CASE WHEN json_valid(manifest_json) THEN manifest_json -> '$.job.manifest' END AS entries
+            FROM import_jobs
+        ) history, json_each(history.entries) entry
+        WHERE history.connection_id <> '' AND entry.type='object' AND entry.value ->> '$.status'='COMPLETED'
+          AND entry.value ->> '$.providerTrackId' <> ''
+          AND entry.value ->> '$.source.url' <> ''
+        ORDER BY history.updated_at DESC;
+
+        INSERT OR IGNORE INTO acquisition_track_sources
+        SELECT file.value ->> '$.connectionId', file.value ->> '$.providerTrackId', receipt.spotify_url,
+               file.value ->> '$.path'
+        FROM acquisition_jobs j, json_each(CASE WHEN json_valid(j.files_json) THEN j.files_json END) file
+        JOIN acquisition_library_files receipt ON receipt.job_id=j.id
+          AND rtrim(replace(receipt.root, char(92), '/'), '/') || '/' || receipt.path =
+              replace(file.value ->> '$.path', char(92), '/')
+        WHERE file.type='object' AND file.value ->> '$.connectionId' <> ''
+          AND file.value ->> '$.status'='imported'
+          AND file.value ->> '$.reused' IS NOT 1 AND file.value ->> '$.providerTrackId' <> ''
+          AND receipt.spotify_url IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM acquisition_library_files other
+            WHERE other.job_id=receipt.job_id AND other.root=receipt.root AND other.path=receipt.path
+              AND other.spotify_url IS NOT receipt.spotify_url
+          )
+        ORDER BY j.updated_at DESC;
+        DROP INDEX acquisition_library_files_migration_job_path;
     ")),
 ];
