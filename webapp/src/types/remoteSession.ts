@@ -40,7 +40,7 @@ export interface PlaybackState {
 export interface RemotePlaybackSnapshot {
   queueState: {
     entries: { occurrenceId: string; trackId: string; title: string; artist: string; album: string; duration: number;
-      albumPlaybackId?: string; albumTrackIndex?: number; resume?: MediaResumeContext; unshuffledIndex?: number }[];
+      playlistId?: string; albumPlaybackId?: string; albumTrackIndex?: number; resume?: MediaResumeContext; unshuffledIndex?: number }[];
     index: number; repeatOne: boolean; repeatAll?: boolean; shuffle: boolean; shuffleMode: "standard" | "smart"; shuffleSeed: number | null;
     loopPlaylistId?: string;
     albumAware: boolean;

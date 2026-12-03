@@ -18,19 +18,21 @@ interface Actions {
 interface PlayerValue extends Partial<Actions> {
   currentSong?: Song | null;
   isPlaying?: boolean;
+  activePlaylistId?: string | null;
   likedSongIds?: Set<string>;
   downloadQuality?: string;
 }
 export interface ItemState {
   currentId: string | null;
   currentPlaylistItemId: string | null;
+  activePlaylistId: string | null;
   isPlaying: boolean;
   likedSongIds: ReadonlySet<string>;
   downloadQuality: string;
 }
 const emptyLikes = new Set<string>();
 const initialState: ItemState = {
-  currentId: null, currentPlaylistItemId: null, isPlaying: false, likedSongIds: emptyLikes, downloadQuality: "320kbps",
+  currentId: null, currentPlaylistItemId: null, activePlaylistId: null, isPlaying: false, likedSongIds: emptyLikes, downloadQuality: "320kbps",
 };
 
 export function createPlayerItemStore(initial: PlayerValue = {}) {
@@ -49,6 +51,7 @@ export function createPlayerItemStore(initial: PlayerValue = {}) {
     const next: ItemState = {
       currentId: value.currentSong ? String(value.currentSong.id) : null,
       currentPlaylistItemId: typeof value.currentSong?.playlistItemId === "string" ? value.currentSong.playlistItemId : null,
+      activePlaylistId: value.activePlaylistId ?? null,
       isPlaying: Boolean(value.isPlaying),
       likedSongIds: value.likedSongIds ?? emptyLikes,
       downloadQuality: value.downloadQuality ?? "320kbps",
@@ -102,6 +105,7 @@ export function usePlayerItemSelector<T extends object>(selector: (state: ItemSt
     selected: context ? selected : selector({
       currentId: legacy?.currentSong ? String(legacy.currentSong.id) : null,
       currentPlaylistItemId: typeof legacy?.currentSong?.playlistItemId === "string" ? legacy.currentSong.playlistItemId : null,
+      activePlaylistId: legacy.activePlaylistId ?? null,
       isPlaying: Boolean(legacy?.isPlaying),
       likedSongIds: legacy?.likedSongIds ?? emptyLikes,
       downloadQuality: legacy?.downloadQuality ?? "320kbps",

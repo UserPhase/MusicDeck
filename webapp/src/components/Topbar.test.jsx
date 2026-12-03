@@ -1,3 +1,4 @@
+import { closestLayoutElement, layoutParent, queryLayoutElement } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -45,10 +46,10 @@ test("desktop title bar drags from nested header space while controls stay inter
   window.__TAURI__ = { core: { invoke }, window: { getCurrentWindow: () => ({ startDragging }) } };
   try {
     const view = renderTopbar({ username: "sam", displayName: "Sam", role: "user" });
-    const center = view.container.querySelector(".topbar-center");
+    const center = queryLayoutElement(view.container, ".topbar-center");
     center.addEventListener("mousedown", event => event.stopPropagation());
     fireEvent.mouseDown(center, { button: 0, detail: 1 });
-    fireEvent.mouseDown(view.container.querySelector(".topbar-brand-group"), { button: 0, detail: 1 });
+    fireEvent.mouseDown(queryLayoutElement(view.container, ".topbar-brand-group"), { button: 0, detail: 1 });
     fireEvent.mouseDown(screen.getByRole("textbox"), { button: 0, detail: 1 });
     fireEvent.mouseDown(screen.getByRole("link", { name: "Home" }), { button: 0, detail: 1 });
     fireEvent.mouseDown(screen.getByRole("button", { name: "Minimize window" }), { button: 0, detail: 1 });
@@ -84,7 +85,7 @@ test("opens and closes the account menu from the profile button", () => {
   expect(screen.getByRole("menuitem", { name: /profile/i })).toBeInTheDocument();
   expect(screen.getByRole("menuitem", { name: /settings/i })).toBeInTheDocument();
   expect(screen.queryByRole("menuitem", { name: /admin dashboard/i })).not.toBeInTheDocument();
-  expect(screen.getByRole("menu").parentElement).toBe(document.body);
+  expect(layoutParent(screen.getByRole("menu"))).toBe(document.body);
   expect(screen.getByRole("menu")).toHaveClass("glass-dropdown", "account-menu");
 
   fireEvent.keyDown(document, { key: "Escape" });
@@ -133,8 +134,8 @@ test("uses a play button and separate artist links for a live-search result", as
   expect(await screen.findByRole("button", { name: "Digital Love" })).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "Daft Punk" })).toHaveAttribute("href", "/artist/daft-punk");
   expect(screen.getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/artist/guest");
-  const suggestionPanel = screen.getByRole("button", { name: "Digital Love" }).closest(".search-dropdown");
-  expect(suggestionPanel.parentElement).toBe(document.body);
+  const suggestionPanel = closestLayoutElement(screen.getByRole("button", { name: "Digital Love" }), ".search-dropdown");
+  expect(layoutParent(suggestionPanel)).toBe(document.body);
   expect(suggestionPanel).toHaveClass("glass-dropdown");
   jest.useRealTimers();
 });
@@ -172,7 +173,7 @@ test("mobile account menu stays open through the start of a tap on Downloads", (
     renderTopbar({ username: "sam", displayName: "Sam", role: "user" }, { mobile: true });
     fireEvent.click(screen.getByRole("button", { name: "Sam" }));
     const downloads = screen.getByRole("menuitem", { name: "Downloads" });
-    expect(downloads.closest("dialog")).toHaveAttribute("open");
+    expect(closestLayoutElement(downloads, "dialog")).toHaveAttribute("open");
     fireEvent.mouseDown(downloads);
     expect(downloads).toBeInTheDocument();
     fireEvent.click(downloads);

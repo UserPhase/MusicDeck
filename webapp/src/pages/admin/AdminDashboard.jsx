@@ -110,8 +110,8 @@ function AdminDashboard() {
             <small>enabled</small>
           </div>
           <div className="admin-card">
-            <span>Storage</span>
-            <strong>{formatBytes(acquisitions?.storageUsedBytes)}</strong>
+            <span>Library Storage</span>
+            <strong>{acquisitions?.storageUsedBytes == null ? "Unavailable" : formatBytes(acquisitions.storageUsedBytes)}</strong>
             <small>
               temp {formatBytes(acquisitions?.tempStorageUsedBytes)}
             </small>

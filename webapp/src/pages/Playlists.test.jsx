@@ -1,3 +1,4 @@
+import { queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { getStarred, request } from "../api/musicdeck";
@@ -35,7 +36,7 @@ test("sorts each playlist type independently of the visibility filter", async ()
   ]);
   const { container } = render(<MemoryRouter><Playlists /></MemoryRouter>);
   await screen.findByText("Alpha");
-  const names = () => Array.from(container.querySelectorAll(".playlist-title"), item => item.textContent);
+  const names = () => Array.from(queryLayoutElements(container, ".playlist-title"), item => item.textContent);
   const choose = name => {
     fireEvent.click(screen.getByRole("button", { name: "Filter playlists" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name }));
@@ -63,7 +64,7 @@ test("keeps empty Liked Songs pinned through mobile sorting and search", async (
   const list = within(screen.getByRole("list", { name: "Library playlists" }));
   expect(list.getByRole("link", { name: "Liked Songs" })).toHaveAccessibleDescription("Pinned \u00b7 0 songs");
   await list.findByRole("link", { name: "Alpha" });
-  const names = () => list.getAllByRole("link").map(link => link.querySelector(".playlist-title").textContent);
+  const names = () => list.getAllByRole("link").map(link => queryLayoutElement(link, ".playlist-title").textContent);
   const choose = (name) => {
     fireEvent.click(screen.getByRole("button", { name: "Sort playlists" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name }));

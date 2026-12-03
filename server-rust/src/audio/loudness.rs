@@ -335,6 +335,32 @@ impl LoudnessService {
         })
     }
 
+    /// Renews a valid measurement when playback normalization reuses it.
+    pub(crate) async fn reuse_cached_measurement(
+        &self,
+        identity: &str,
+        external_tag: &str,
+        target_lufs: f64,
+    ) -> Option<LoudnessMetadata> {
+        let pool = self.db.as_ref()?;
+        let measurement = self.cached_measurement(identity, external_tag, target_lufs).await?;
+        let now = Utc::now().timestamp_millis();
+        let renewed = sqlx::query(
+            "UPDATE playback_loudness_measurements SET expires_at = ?
+             WHERE cache_key = ? AND expires_at > ? AND expires_at < ?",
+        )
+        .bind(now + LOUDNESS_CACHE_TTL_MS)
+        .bind(loudness_measurement_key(identity, external_tag))
+        .bind(now)
+        .bind(now + LOUDNESS_CACHE_TTL_MS)
+        .execute(pool.inner())
+        .await;
+        if let Err(error) = renewed {
+            tracing::debug!(%error, "Could not renew playback loudness measurement");
+        }
+        Some(measurement)
+    }
+
     /// Measures an audio file on disk using FFmpeg `loudnorm=print_format=json` and caches the result.
     pub async fn analyze_file(
         &self,

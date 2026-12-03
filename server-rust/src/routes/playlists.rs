@@ -248,7 +248,10 @@ async fn create_playlist_handler(
         .create(&body.name, &auth.user, body.description.as_deref())
         .await
     {
-        Ok(playlist) => (StatusCode::CREATED, Json(json!({ "playlist": playlist }))).into_response(),
+        Ok(playlist) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            (StatusCode::CREATED, Json(json!({ "playlist": playlist }))).into_response()
+        }
         Err(PlaylistError::Validation(msg)) => {
             send_error_response(StatusCode::BAD_REQUEST, msg, "BAD_REQUEST")
         }
@@ -318,7 +321,10 @@ async fn patch_playlist_handler(
     };
 
     match service.update(&playlist_id, payload, &auth.user).await {
-        Ok(Some(playlist)) => Json(json!({ "playlist": playlist })).into_response(),
+        Ok(Some(playlist)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": playlist })).into_response()
+        }
         Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(PlaylistError::Validation(msg)) => {
             send_error_response(StatusCode::BAD_REQUEST, msg, "BAD_REQUEST")
@@ -339,7 +345,10 @@ async fn delete_playlist_handler(
     };
 
     match service.remove(&playlist_id, &auth.user).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }
@@ -378,7 +387,12 @@ async fn add_playlist_track_handler(
         .add_track(&playlist_id, &body.track_id, &auth.user)
         .await
     {
-        Ok(added) => Json(json!({ "added": added })).into_response(),
+        Ok(added) => {
+            if added {
+                state.remote_hub().playlists_changed(&auth.user.id);
+            }
+            Json(json!({ "added": added })).into_response()
+        }
         Err(PlaylistError::Validation(msg)) => {
             send_error_response(StatusCode::BAD_REQUEST, msg, "BAD_REQUEST")
         }
@@ -413,7 +427,10 @@ async fn remove_playlist_item_handler(
         .remove_item(&playlist_id, &playlist_item_id, &auth.user)
         .await
     {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }
@@ -460,7 +477,10 @@ async fn reorder_playlist_tracks_handler(
         .reorder_by_track_ids(&playlist_id, &body.track_ids, &auth.user)
         .await
     {
-        Ok(Some(playlist)) => Json(json!({ "playlist": playlist })).into_response(),
+        Ok(Some(playlist)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": playlist })).into_response()
+        }
         Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }
@@ -519,7 +539,10 @@ async fn cas_reorder_playlist_items_handler(
         )
         .await
     {
-        Ok(Some(playlist)) => Json(json!({ "playlist": playlist })).into_response(),
+        Ok(Some(playlist)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": playlist })).into_response()
+        }
         Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }
@@ -555,7 +578,10 @@ async fn batch_edit_playlist_tracks_handler(
     };
 
     match service.edit_tracks(&playlist_id, edit, &auth.user).await {
-        Ok(Some(playlist)) => Json(json!({ "playlist": playlist })).into_response(),
+        Ok(Some(playlist)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": playlist })).into_response()
+        }
         Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }
@@ -653,7 +679,10 @@ async fn put_playlist_artwork_handler(
         .set_custom_artwork(&playlist_id, &data, &content_type, &auth.user)
         .await
     {
-        Ok(Some(playlist)) => Json(json!({ "playlist": playlist })).into_response(),
+        Ok(Some(playlist)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": playlist })).into_response()
+        }
         Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }
@@ -683,7 +712,10 @@ async fn delete_playlist_artwork_handler(
     }
 
     match service.clear_custom_artwork(&playlist_id, &auth.user).await {
-        Ok(Some(playlist)) => Json(json!({ "playlist": playlist })).into_response(),
+        Ok(Some(playlist)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": playlist })).into_response()
+        }
         Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Playlist not found", "NOT_FOUND"),
         Err(err) => map_playlist_error(err),
     }

@@ -1,3 +1,4 @@
+import { queryLayoutElement } from "../../test-utils/domLayout";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { Link, MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { useEffect } from "react";
@@ -95,13 +96,13 @@ function renderLayout(preset, path = "/") {
 
 test.each(["/library/albums", "/new-releases", "/downloads", "/smart-playlist/1", "/listening-activity"])("uses the wide content rail for %s", (path) => {
   const { container } = renderLayout("spotify", path);
-  expect(container.querySelector(".main-content")).toHaveClass("main-content--wide");
-  expect(container.querySelector(".main-content")).not.toHaveClass("main-content--detail");
+  expect(queryLayoutElement(container, ".main-content")).toHaveClass("main-content--wide");
+  expect(queryLayoutElement(container, ".main-content")).not.toHaveClass("main-content--detail");
 });
 
 test.each(["/liked", "/playlist/1", "/album/1", "/artist/1", "/artist/1/album/2"])("uses the detail content rail for %s", (path) => {
   const { container } = renderLayout("spotify", path);
-  expect(container.querySelector(".main-content")).toHaveClass("main-content--wide", "main-content--detail");
+  expect(queryLayoutElement(container, ".main-content")).toHaveClass("main-content--wide", "main-content--detail");
 });
 
 beforeEach(() => {
@@ -262,9 +263,9 @@ test("auto-opens Now Playing on a new track only in docked-panel shells", () => 
   unmount();
 
   mockMatchMedia(false, 1200);
-  const narrow = renderLayout("spotify");
+  const view = renderLayout("spotify");
   expect(setActiveSidebar).not.toHaveBeenCalledWith("now-playing");
-  narrow.unmount();
+  view.unmount();
 
   mockMatchMedia(false);
   renderLayout("spotify");
@@ -275,8 +276,8 @@ test("resizing moves the existing desktop panels to overlays and restores the do
   const resize = mockMatchMedia(false);
   const setActiveSidebar = jest.fn();
   usePlayer.mockReturnValue(playerState({ activeSidebar: "now-playing", setActiveSidebar }));
-  const { container } = renderLayout("spotify");
-  const main = container.querySelector("main");
+  renderLayout("spotify");
+  const main = screen.getByRole("main");
   const panel = screen.getByTestId("now-playing-panel");
   const library = screen.getByTestId("library-sidebar");
 

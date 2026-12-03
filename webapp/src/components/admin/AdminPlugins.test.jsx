@@ -5,7 +5,6 @@ import AdminPlugins from "../../pages/admin/AdminPlugins";
 import AdminPluginDetail from "../../pages/admin/AdminPluginDetail";
 import {
   getAdminPlugins,
-  installAdminPlugin,
   testAdminPlugin,
   uninstallAdminPlugin,
   updateAdminPlugin,

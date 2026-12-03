@@ -519,7 +519,7 @@ impl DeezerAdapter {
         let artwork = self.artwork_tokens.artwork_ref(pic_raw, &["dzcdn.net"]);
 
         let mut albums = Vec::new();
-        if let Some(res) = albums_res.ok() {
+        if let Ok(res) = albums_res {
             if let Ok(alb_payload) = res.json::<Value>().await {
                 if let Some(arr) = alb_payload.get("data").and_then(Value::as_array) {
                     for item in arr {
@@ -1150,7 +1150,7 @@ impl ItunesAdapter {
         }
 
         let mut tracks = Vec::new();
-        if let Some(res) = song_res.ok() {
+        if let Ok(res) = song_res {
             if let Ok(song_payload) = res.json::<Value>().await {
                 if let Some(song_results) = song_payload.get("results").and_then(Value::as_array) {
                     for item in song_results {

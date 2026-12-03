@@ -654,11 +654,14 @@ async fn post_queue_as_playlist_handler(
         )
         .await
     {
-        Ok(playlist_id) => (
-            StatusCode::CREATED,
-            Json(json!({ "playlistId": playlist_id })),
-        )
-            .into_response(),
+        Ok(playlist_id) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            (
+                StatusCode::CREATED,
+                Json(json!({ "playlistId": playlist_id })),
+            )
+                .into_response()
+        }
         Err(err) => map_queue_error(err),
     }
 }

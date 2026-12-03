@@ -3,7 +3,9 @@ import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import PlaylistFolderTree from "./playlists/PlaylistFolderTree";
+import BrandMark from "./BrandMark";
 import PlaylistSearchHighlight from "./playlists/PlaylistSearchHighlight";
+import TrackPlaybackIndicator from "./TrackPlaybackIndicator";
 import MixBuilderModal from "./discovery/MixBuilderModal";
 import { normalizePlaylistSearch } from "../utils/playlistSearch";
 
@@ -13,6 +15,7 @@ import {
 } from "../api/playlists";
 import { useAuth } from "../context/AuthContext";
 import { useImport } from "../context/ImportContext";
+import { usePlayerItemSelector } from "../context/PlayerItemState";
 import { downloadPhaseLabels } from "../services/downloadStatus";
 import { usePrivacy } from "../context/PrivacyContext";
 import { useLikedAlbums } from "../hooks/useLikedAlbums";
@@ -29,6 +32,10 @@ const navigation = [
   { to: "/liked", label: "Liked Songs", icon: "♡" },
 ];
 const navigationItems = navigation.map(item => ({ ...item, id: item.to }));
+const selectPlaylistPlayback = ({ activePlaylistId, isPlaying }) => ({
+  activePlaylistId, isPlaying: Boolean(activePlaylistId && isPlaying),
+});
+
 function useSidebarOrder(items, group, owner) {
   const key = `musicdeck:sidebar-${group}:${owner}`;
   const mime = `application/x-musicdeck-sidebar-${group}`;
@@ -114,6 +121,7 @@ export function isSpotifyPlaylistUrl(value) {
 
 function Sidebar({ id }) {
   const { canImport } = usePrivacy();
+  const { selected: { activePlaylistId, isPlaying } } = usePlayerItemSelector(selectPlaylistPlayback);
   const likedAlbums = useLikedAlbums();
   const smartPlaylists = useSmartPlaylists();
 
@@ -135,6 +143,7 @@ function Sidebar({ id }) {
   const progressCount = discovering ? Math.min(importJob?.discoveredCount || 0, trackTotal || 0) : tracksDownloaded;
 
   const [playlists, setPlaylists] = useState([]);
+  const playlistRequest = useRef(0);
 
   const [loading, setLoading] = useState(true);
   const [modalStep, setModalStep] = useState(null);
@@ -215,26 +224,16 @@ function Sidebar({ id }) {
 
   const loadPlaylists = useCallback(
     async () => {
-
+      const request = playlistRequest.current + 1;
+      playlistRequest.current = request;
       try {
-
         const data = await getPlaylists();
-
-        setPlaylists(data || []);
-
+        if (request === playlistRequest.current) setPlaylists(data || []);
       } catch (error) {
-
-        console.error(
-          "Could not load playlists:",
-          error
-        );
-
+        if (request === playlistRequest.current) console.error("Could not load playlists:", error);
       } finally {
-
-        setLoading(false);
-
+        if (request === playlistRequest.current) setLoading(false);
       }
-
     },
     []
   );
@@ -275,7 +274,7 @@ function Sidebar({ id }) {
 
 
     return () => {
-
+      playlistRequest.current += 1;
       window.removeEventListener(
         "playlistsChanged",
         handlePlaylistsChanged
@@ -385,7 +384,7 @@ function Sidebar({ id }) {
 
     <aside id={id} className="sidebar" aria-label="Main navigation">
       <section className="nav-section" aria-labelledby="library-navigation">
-        <h2 className="nav-title" id="library-navigation">Your Library</h2>
+        <h2 className="nav-title brand-heading" id="library-navigation"><BrandMark size={20} />Your Library</h2>
 
         {orderedNavigation.items.map(({ to: path, label, icon }) => {
           const active = path === "/library/playlists" ? location.pathname.startsWith("/library") : location.pathname === path;
@@ -402,6 +401,8 @@ function Sidebar({ id }) {
           <PlaylistFolderTree
             loading={loading}
             playlists={playlists}
+            activePlaylistId={activePlaylistId}
+            isPlaying={isPlaying}
             onAddPlaylist={handleAddPlaylist}
             extraItems={tokens => {
               const matches = item => {
@@ -414,10 +415,14 @@ function Sidebar({ id }) {
                 </div>] : []),
                 ...orderedSmart.items.filter(matches).map(playlist => {
                   const href = `/smart-playlist/${encodeURIComponent(playlist.id)}`;
-                  return <Link key={playlist.id} to={href} className={`nav-item playlist-nav-item sidebar-reorderable ${location.pathname === href ? "active" : ""}`}
-                    aria-current={location.pathname === href ? "page" : undefined} title={`${playlist.name} · Smart playlist`} {...orderedSmart.dragProps(playlist.id)}>
+                  const selected = location.pathname === href;
+                  const playingFromPlaylist = String(playlist.id) === activePlaylistId;
+                  return <Link key={playlist.id} to={href} className={`nav-item playlist-nav-item sidebar-reorderable${selected ? " active" : ""}${playingFromPlaylist ? " is-playback-source" : ""}`}
+                    aria-current={selected ? "page" : undefined} aria-description={playingFromPlaylist ? isPlaying ? "Now playing" : "Playback paused" : undefined}
+                    title={`${playlist.name} · Smart playlist`} {...orderedSmart.dragProps(playlist.id)}>
                     <span className="nav-icon nav-icon-playlist smart-playlist-mark" aria-hidden="true">✦</span>
                     <span className="nav-label"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
+                    {playingFromPlaylist && <span className="sidebar-playlist-indicator" aria-hidden="true"><TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} /></span>}
                   </Link>;
                 }),
                 ...orderedAlbums.items.filter(matches).map(album => {

@@ -1,3 +1,4 @@
+import { closestLayoutElement, directLayoutChildren, queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { memo, useRef, useState } from "react";
 import { updateViewState, useRouteScrollRestoration } from "../hooks/useViewStateStore";
@@ -52,7 +53,7 @@ beforeEach(() => {
   jest.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(640);
   jest.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1000);
   jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
-    const scroller = this.closest("[data-scroller]");
+    const scroller = closestLayoutElement(this, "[data-scroller]");
     return {
       top: this.classList.contains("virtual-track-window") || this.classList.contains("virtual-album-window")
         ? -(scroller?.scrollTop || 0) : 0,
@@ -92,7 +93,7 @@ function RestoredScroller() {
 test("route restoration mounts the destination virtual rows synchronously before an animation frame", () => {
   updateViewState("anonymous", "/library/tracks", { scrollPosition: 64000.25 });
   const { container } = render(<MemoryRouter initialEntries={["/library/tracks"]}><RestoredScroller /></MemoryRouter>);
-  expect(container.querySelector("[data-scroller]").scrollTop).toBe(64000.25);
+  expect(queryLayoutElement(container, "[data-scroller]").scrollTop).toBe(64000.25);
   expect(screen.getByText("Track 1000")).toBeInTheDocument();
   expect(screen.queryByText("Track 0")).not.toBeInTheDocument();
   expect(screen.getAllByRole("row").length).toBeLessThanOrEqual(17);
@@ -104,17 +105,18 @@ test("10,000 tracks mount only the viewport and 2–3 overscan rows, even after 
     <VirtualizedTrackList itemCount={10000} getItem={getItem} onPlay={play} onRangeChange={onRangeChange} />
   </Scroller>);
   expect(screen.getAllByRole("row").length).toBe(12);
-  const scroller = container.querySelector("[data-scroller]");
-  act(() => { scroller.scrollTop = 64000; fireEvent.scroll(scroller); });
+  const scroller = queryLayoutElement(container, "[data-scroller]");
+  scroller.scrollTop = 64000;
+  fireEvent.scroll(scroller);
   flushFrames();
   expect(screen.getAllByRole("row").length).toBe(16);
   expect(screen.getByText("Track 1000")).toBeInTheDocument();
   expect(screen.queryByText("Track 0")).not.toBeInTheDocument();
   expect(onRangeChange).toHaveBeenLastCalledWith(997, 1013);
-  const window = container.querySelector(".virtual-track-window");
-  const spacers = [...window.children].filter((element) => element.hasAttribute("aria-hidden"));
+  const window = queryLayoutElement(container, ".virtual-track-window");
+  const spacers = [...directLayoutChildren(window)].filter((element) => element.hasAttribute("aria-hidden"));
   expect(spacers.reduce((sum, element) => sum + parseFloat(element.style.height), 0) +
-    container.querySelectorAll("[data-slot]").length * 64).toBe(640000);
+    queryLayoutElements(container, "[data-slot]").length * 64).toBe(640000);
   unmount();
   expect(observers.every((observer) => observer.targets.size === 0)).toBe(true);
   expect(frameCallbacks.size).toBe(0);
@@ -135,8 +137,9 @@ test("favorite #452 renders only #452; playback ticks render zero rows", () => {
     </PlayerItemStateProvider>;
   }
   const { container } = render(<Harness />);
-  const scroller = container.querySelector("[data-scroller]");
-  act(() => { scroller.scrollTop = 450 * 64; fireEvent.scroll(scroller); });
+  const scroller = queryLayoutElement(container, "[data-scroller]");
+  scroller.scrollTop = 450 * 64;
+  fireEvent.scroll(scroller);
   flushFrames();
   mockRowRenders.clear();
   readItem.mockClear();
@@ -155,15 +158,16 @@ test("uncached slots keep their height and expose loading placeholders", () => {
     getItem={() => undefined} onPlay={play} /></Scroller>);
   expect(screen.getAllByRole("row").length).toBe(12);
   expect(screen.getByLabelText("Loading track 1")).toHaveAttribute("aria-busy", "true");
-  const last = container.querySelector(".virtual-track-window").lastElementChild;
+  const last = (directLayoutChildren(queryLayoutElement(container, ".virtual-track-window")).at(-1) ?? null);
   expect(parseFloat(last.style.height)).toBe(640000 - 12 * 64);
 });
 
 test("dynamic heights are measured and resize corrections preserve the visible anchor", () => {
   const { container, unmount } = render(<Scroller><VirtualizedTrackList itemCount={10000}
     getItem={getItem} onPlay={play} dynamicHeight /></Scroller>);
-  const scroller = container.querySelector("[data-scroller]");
-  act(() => { scroller.scrollTop = 400; fireEvent.scroll(scroller); });
+  const scroller = queryLayoutElement(container, "[data-scroller]");
+  scroller.scrollTop = 400;
+  fireEvent.scroll(scroller);
   flushFrames();
   const before = scroller.scrollTop;
   measuredHeight = 100;
@@ -184,8 +188,8 @@ test("keyboard End scrolls to and focuses the final virtual row", () => {
   act(() => row.focus());
   fireEvent.keyDown(row, { key: "End" });
   flushFrames();
-  expect(document.activeElement).toHaveTextContent("Track 9999");
-  expect(container.querySelectorAll("[data-slot]").length).toBeLessThanOrEqual(17);
+  expect(screen.getByRole("row", { name: /Track 9999/ })).toHaveFocus();
+  expect(queryLayoutElements(container, "[data-slot]").length).toBeLessThanOrEqual(17);
 });
 
 test("2,000 albums render only visible matrix rows and lazy, dimensioned images", () => {
@@ -195,8 +199,8 @@ test("2,000 albums render only visible matrix rows and lazy, dimensioned images"
   const { container } = render(<MemoryRouter><Scroller>
     <AlbumGrid itemCount={2000} getItem={(index) => albums[index]} />
   </Scroller></MemoryRouter>);
-  expect(container.querySelectorAll(".virtual-album-row").length).toBeLessThanOrEqual(5);
-  expect(container.querySelectorAll(".album-card-shell").length).toBeLessThanOrEqual(25);
+  expect(queryLayoutElements(container, ".virtual-album-row").length).toBeLessThanOrEqual(5);
+  expect(queryLayoutElements(container, ".album-card-shell").length).toBeLessThanOrEqual(25);
   const image = screen.getAllByRole("img")[0];
   expect(image).toHaveAttribute("loading", "lazy");
   expect(image).toHaveAttribute("decoding", "async");
@@ -205,17 +209,18 @@ test("2,000 albums render only visible matrix rows and lazy, dimensioned images"
   // A failed cover advances to the metadata fallback rather than disappearing.
   fireEvent.error(image);
   expect(image).toHaveAttribute("src", "/api/metadata/album-artwork?artist=Artist&album=Album+0");
-  const scroller = container.querySelector("[data-scroller]");
-  act(() => { scroller.scrollTop = 30000; fireEvent.scroll(scroller); });
+  const scroller = queryLayoutElement(container, "[data-scroller]");
+  scroller.scrollTop = 30000;
+  fireEvent.scroll(scroller);
   flushFrames();
-  expect(container.querySelectorAll(".album-card-shell").length).toBeLessThanOrEqual(45);
+  expect(queryLayoutElements(container, ".album-card-shell").length).toBeLessThanOrEqual(45);
   expect(screen.queryByText("Album 0")).not.toBeInTheDocument();
   jest.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(500);
   act(() => observers.filter((observer) =>
     [...observer.targets].some((target) => target.classList.contains("virtual-album-window")))
     .forEach((observer) => observer.callback([])));
   flushFrames();
-  expect(container.querySelector(".virtual-album-row").style.gridTemplateColumns)
+  expect(queryLayoutElement(container, ".virtual-album-row").style.gridTemplateColumns)
     .toBe("repeat(2, minmax(0, 1fr))");
-  expect(container.querySelectorAll(".album-card-shell").length).toBeLessThanOrEqual(18);
+  expect(queryLayoutElements(container, ".album-card-shell").length).toBeLessThanOrEqual(18);
 });

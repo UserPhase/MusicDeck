@@ -1,3 +1,4 @@
+import { queryLayoutElement, queryLayoutElements } from "../../test-utils/domLayout";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import MixBuilderModal from "./MixBuilderModal";
@@ -30,7 +31,7 @@ test("refresh keeps locked rows in their slots and swapping changes only its req
   (mixRequest as jest.Mock).mockResolvedValueOnce(preview([initial[2], candidate("e"), candidate("f"), candidate("g")]));
   fireEvent.click(screen.getByRole("button", { name: "Refresh mix" }));
   await screen.findByRole("button", { name: "Swap Song e" });
-  const rows = () => [...document.querySelectorAll(".mix-candidates li")].map(row => row.querySelector("strong")!.textContent);
+  const rows = () => [...queryLayoutElements(document, ".mix-candidates li")].map(row => queryLayoutElement(row, "strong")!.textContent);
   expect(rows()).toEqual(["Song e", "Song f", "Song c", "Song g"]);
   expect((mixRequest as jest.Mock).mock.calls.filter(call => call[0] === "preview").at(-1)[2].lockedTrackIds).toEqual(["c"]);
   (mixRequest as jest.Mock).mockResolvedValueOnce(preview([candidate("e"), initial[2], candidate("g"), candidate("replacement")]));

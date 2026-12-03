@@ -24,8 +24,9 @@ test("shows live device status, traps focus, closes with Escape and restores the
   expect(close).toHaveFocus();
   expect(screen.getByText("Live set / 1:42")).toBeInTheDocument();
   fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
-  expect(screen.getByRole("button", { name: "Transfer playback to Phone" })).toHaveFocus();
-  fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+  const transfer = screen.getByRole("button", { name: "Transfer playback to Phone" });
+  expect(transfer).toHaveFocus();
+  fireEvent.keyDown(transfer, { key: "Tab" });
   expect(close).toHaveFocus();
   fireEvent.keyDown(close, { key: "Escape" });
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

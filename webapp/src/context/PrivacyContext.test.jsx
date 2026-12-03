@@ -1,3 +1,4 @@
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { PrivacyProvider, usePrivacy } from "./PrivacyContext";
 import { getPrivacySettings, updatePrivacySettings } from "../api/privacy";
@@ -18,7 +19,7 @@ function Probe() {
     <button onClick={() => { void privacy.save(denied).catch(() => {}); }}>Save policy</button>
   </div>;
 }
-const flush = () => act(async () => {});
+const flush = () => flushReactUpdates();
 beforeEach(() => {
   jest.useFakeTimers();
   jest.clearAllMocks();

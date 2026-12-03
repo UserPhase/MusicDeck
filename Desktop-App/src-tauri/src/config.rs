@@ -265,7 +265,7 @@ impl DesktopConnection {
                 }
                 Some(((!expired).then(|| token.to_owned()), persistent))
             })
-            .last();
+            .next_back();
         if !server_changed && cookie.is_none() {
             return Ok(());
         }
@@ -387,7 +387,7 @@ mod tests {
         let old_request = connection.begin_request();
         assert_eq!(
             old_request.candidate_urls().unwrap(),
-            [config.server_url.clone()]
+            std::slice::from_ref(&config.server_url)
         );
         let mut updated = config.clone();
         updated.server_url = "http://localhost:4534".into();

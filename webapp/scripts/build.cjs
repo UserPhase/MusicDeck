@@ -43,7 +43,7 @@ require.cache[configPath].exports = (environment) => {
   const workbox = config.plugins.find((plugin) => plugin.constructor.name === "InjectManifest");
   workbox.config.dontCacheBustURLsMatching = /\.[0-9a-f]{8,}\./;
   const publicPath = config.output.publicPath === "auto" ? "" : config.output.publicPath;
-  const shellAssets = ["manifest.json", "favicon.ico", "musicdeck-icon.svg", "musicdeck-192.png", "musicdeck-512.png"];
+  const shellAssets = ["manifest.json", "favicon.ico", "apple-touch-icon.png", "musicdeck-icon.svg", "musicdeck-192.png", "musicdeck-512.png"];
   workbox.config.additionalManifestEntries = shellAssets.map((file) => ({
     url: `${publicPath}${file}`,
     revision: createHash("sha256").update(fs.readFileSync(path.join(publicDir, file))).digest("hex"),

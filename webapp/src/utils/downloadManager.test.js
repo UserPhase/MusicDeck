@@ -124,12 +124,15 @@ test("purge aborts in-flight downloads and blocks new ones until cleanup commits
     signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
   }));
   const download = downloadToDevice("purging-track");
-  const rejected = expect(download).rejects.toBeInstanceOf(OfflineDownloadError);
-  await waitFor(() => expect(started).toBe(true));
-  const purge = purgeDeviceDownloads();
-  await expect(downloadToDevice("blocked-during-purge")).rejects.toMatchObject({ code: "storage-busy" });
-  await purge;
-  await rejected;
+  await Promise.all([
+    expect(download).rejects.toBeInstanceOf(OfflineDownloadError),
+    (async () => {
+      await waitFor(() => expect(started).toBe(true));
+      const purge = purgeDeviceDownloads();
+      await expect(downloadToDevice("blocked-during-purge")).rejects.toMatchObject({ code: "storage-busy" });
+      await purge;
+    })(),
+  ]);
   expect(database.clear).toHaveBeenCalledTimes(1);
   expect(isDeviceDownloadPending("purging-track")).toBe(false);
 });

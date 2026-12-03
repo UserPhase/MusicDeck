@@ -51,6 +51,7 @@ ENV PATH="/opt/venv/bin:/usr/local/bin:${PATH}"
 ENV HOME=/app/home
 ENV XDG_CACHE_HOME=/app/cache/runtime
 ENV MUSICDECK_EXTENSIONS_DIR=/extensions
+ENV MUSICDECK_MUSIC_ROOT=/music
 ENV RUST_LOG=info
 ENV RUST_BACKTRACE=1
 

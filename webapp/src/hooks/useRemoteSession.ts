@@ -4,6 +4,7 @@ import { libraryTrackSorts } from "../types/libraryTracks";
 import { playlistTrackSortLabels } from "../utils/playlistPlayback";
 import { isMediaResumeContext } from "../services/mediaSessions";
 import { getVisualActivity, subscribeVisualActivity } from "../services/visualActivity";
+import { invalidatePlaylistViews } from "../services/playlists/playlistInvalidation";
 import { queueDeviceId, queueSyncClient } from "../services/QueueSyncClient";
 import { DESKTOP_CONFIG_CHANGED_EVENT, isDesktopRuntime, resolveRemoteSocketUrl } from "../services/desktop/desktopRuntime";
 
@@ -72,6 +73,9 @@ function livePlayback(value: unknown): value is Omit<PlaybackState, "queue"> {
 function validUnshuffledIndex(value: unknown) {
   return value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
 }
+function validPlaylistId(value: unknown) {
+  return value === undefined || (typeof value === "string" && value.length > 0 && value.length <= 1024);
+}
 function liveQueue(value: unknown): value is NonNullable<PlaybackState["queue"]> {
   return object(value) && Array.isArray(value.entries) && value.entries.length <= 5000 &&
     typeof value.index === "number" && Number.isInteger(value.index) && value.index >= 0 &&
@@ -85,7 +89,7 @@ function liveQueue(value: unknown): value is NonNullable<PlaybackState["queue"]>
     value.entries.every(entry => object(entry) && typeof entry.occurrenceId === "string" && typeof entry.trackId === "string" &&
       typeof entry.title === "string" && typeof entry.artist === "string" && typeof entry.album === "string" &&
       typeof entry.duration === "number" && Number.isFinite(entry.duration) && entry.duration >= 0 &&
-      validUnshuffledIndex(entry.unshuffledIndex));
+      validUnshuffledIndex(entry.unshuffledIndex) && validPlaylistId(entry.playlistId));
 }
 function snapshot(value: unknown): value is RemotePlaybackSnapshot {
   if (!object(value) || !object(value.queueState)) return false;
@@ -94,7 +98,7 @@ function snapshot(value: unknown): value is RemotePlaybackSnapshot {
     queue.entries.every((entry) => object(entry) && typeof entry.trackId === "string" && typeof entry.occurrenceId === "string" &&
       typeof entry.title === "string" && typeof entry.artist === "string" && typeof entry.album === "string" &&
       typeof entry.duration === "number" && Number.isFinite(entry.duration) && entry.duration >= 0 &&
-      validUnshuffledIndex(entry.unshuffledIndex) &&
+      validUnshuffledIndex(entry.unshuffledIndex) && validPlaylistId(entry.playlistId) &&
       (entry.resume === undefined || isMediaResumeContext(entry.resume))) &&
     typeof queue.index === "number" && Number.isInteger(queue.index) && queue.index >= 0 && queue.index < queue.entries.length &&
     new Set(queue.entries.map((entry) => entry.occurrenceId)).size === queue.entries.length &&
@@ -196,7 +200,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     const state = adapterRef.current.state();
     send({ type: "REGISTER", device_id: deviceId, device_name: metadata.current.name, queue_device_id: queueDeviceId(),
       device_type: deviceKind(), can_receive: metadata.current.enabled, state, live_sync: true, command_deadlines: true,
-      playback_lease: true, playbackLeaseProtocol: 1,
+      playback_lease: true, playbackLeaseProtocol: 1, playlist_updates: true,
       ...(leaseGeneration.current ? { leaseGeneration: leaseGeneration.current,
         ...(leaseServerId.current ? { leaseServerId: leaseServerId.current } : {}) } : {}) });
     return state;
@@ -241,6 +245,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     let warningTimer: number | undefined;
     let lastFailure = "";
     let socketPhase: "upgrade" | "registration" | "connected" = "upgrade";
+    let hasConnected = false;
     const clearUnavailableWarning = () => {
       window.clearTimeout(warningTimer);
       warningTimer = undefined;
@@ -248,6 +253,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     };
     const markConnected = () => {
       window.clearTimeout(handshake);
+      if (hasConnected && socketPhase !== "connected") invalidatePlaylistViews();
+      hasConnected = true;
       socketPhase = "connected";
       attempt = 0;
       clearUnavailableWarning();
@@ -260,7 +267,16 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     let positionTimer: number | undefined;
     let retryState = false;
     let liveSync = false;
+    let playlistQueueSources = false;
     let synced: PlaybackState | null = null;
+    // Older servers validate a strict entry schema. Keep their queue frames compatible.
+    const queueForServer = (queue: RemotePlaybackSnapshot["queueState"]) => playlistQueueSources ? queue : {
+      ...queue, entries: queue.entries.map(entry => entry.playlistId === undefined ? entry : { ...entry, playlistId: undefined }),
+    };
+    const captureForServer = () => {
+      const captured = adapterRef.current.capture();
+      return { ...captured, queueState: queueForServer(captured.queueState) };
+    };
     let reportedQueue: ReturnType<NonNullable<RemotePlayerAdapter["queue"]>> | undefined;
     let clockSamples: { offset: number; sampledAt: number }[] = [];
     const observeClock = (serverTime: number) => {
@@ -278,6 +294,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       retryState = false;
       synced = null;
       liveSync = false;
+      playlistQueueSources = false;
       window.clearTimeout(handshake);
       window.clearTimeout(watchdog);
       heartbeatDeadline = undefined;
@@ -407,6 +424,11 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         setPlayback(synced);
         const initialState = message.type === "INITIAL_STATE";
         if (initialState) {
+          if (message.playlistQueueSources === true && !playlistQueueSources) {
+            playlistQueueSources = true;
+            queueDirty.current = true;
+            reportedQueue = undefined;
+          }
           if (prepared.current?.role === "source" && prepared.current.resumeAt &&
               (state.device_id !== deviceId || message.leaseGeneration !== leaseGeneration.current)) {
             cancelPreparation(false);
@@ -443,6 +465,10 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       }
       if (message.type === "QUEUE_CHANGED") {
         if (queueSyncClient.getSnapshot().owner === userId) queueSyncClient.invalidate();
+        return;
+      }
+      if (message.type === "PLAYLISTS_CHANGED") {
+        invalidatePlaylistViews();
         return;
       }
       if (message.type === "DEVICES") {
@@ -520,7 +546,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       if (message.type === "REQUEST_SNAPSHOT") {
         cancelPreparation();
         prepared.current = { id: transferId, controller: new AbortController(), role: "source", paused: false };
-        try { send({ type: "SNAPSHOT", transferId, snapshot: adapterRef.current.capture() }); }
+        try { send({ type: "SNAPSHOT", transferId, snapshot: captureForServer() }); }
         catch (failure) {
           cancelPreparation();
           send({ type: "TRANSFER_FAILED", transferId, message: failure instanceof Error ? failure.message : "Could not capture playback" });
@@ -544,7 +570,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         }
       } else if (message.type === "PAUSE_FOR_TRANSFER" && prepared.current?.id === transferId && prepared.current.role === "source" && !prepared.current.paused) {
         try {
-          const captured = adapterRef.current.capture();
+          const captured = captureForServer();
           adapterRef.current.pause(); prepared.current.paused = true;
           if (captured.playing) prepared.current.resumeAt = { trackId: captured.trackId, positionMs: captured.exactPositionMs };
           send({ type: "SOURCE_PAUSED", transferId, snapshot: captured });
@@ -571,7 +597,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         try {
           await adapterRef.current.start(message.snapshot, signal);
           if (signal.aborted || prepared.current?.id !== transferId) return;
-          const queue = adapterRef.current.queue?.();
+          const localQueue = adapterRef.current.queue?.();
+          const queue = localQueue && queueForServer(localQueue);
           send({ type: "STARTED", transferId,
             queue: queue && new Blob([JSON.stringify(queue)]).size < 1000 * 1024 ? queue : undefined });
         } catch (failure) {
@@ -764,8 +791,9 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         const payload = { type: "STATE", state, claim };
         if (state.playing && claim) reportPlayingOwnership();
         // Very large queues can still be followed through the saved account queue.
-        const fits = updatedQueue && new Blob([JSON.stringify(updatedQueue)]).size < 1000 * 1024;
-        send(fits ? { ...payload, queue: updatedQueue } : updatedQueue ? { ...payload, clear_queue: true } : payload);
+        const wireQueue = updatedQueue && queueForServer(updatedQueue);
+        const fits = wireQueue && new Blob([JSON.stringify(wireQueue)]).size < 1000 * 1024;
+        send(fits ? { ...payload, queue: wireQueue } : updatedQueue ? { ...payload, clear_queue: true } : payload);
         if (updatedQueue) reportedQueue = updatedQueue;
         queueDirty.current = false;
         lastState = serialized;

@@ -1,3 +1,4 @@
+import { queryLayoutElement } from "../test-utils/domLayout";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import AlbumGrid, { AlbumGridCard } from "./AlbumGrid";
@@ -54,13 +55,13 @@ test("mobile renders two columns and moves the caption indicator with album play
   expect(row.style.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
   expect(first).not.toHaveClass("is-current");
   expect(second).toHaveAccessibleDescription("Now playing");
-  expect(second.querySelector(".album-grid-title .track-equalizer")).toHaveClass("is-animating");
-  expect(second.querySelector(".album-cover").querySelector("button, .track-equalizer")).toBeNull();
+  expect(queryLayoutElement(second, ".album-grid-title .track-equalizer")).toHaveClass("is-animating");
+  expect(queryLayoutElement(queryLayoutElement(second, ".album-cover"), "button, .track-equalizer")).toBeNull();
   expect(within(second).getByRole("img", { name: "Volume One cover" })).toHaveAttribute("width", "320");
 
   usePlayer.mockReturnValue({ currentSong: { mediaResume: { type: "album", mediaId: "a1" } }, isPlaying: false });
   rerender(grid());
   expect(first).toHaveAccessibleDescription("Playback paused");
-  expect(first.querySelector(".track-equalizer")).toHaveClass("is-paused");
+  expect(queryLayoutElement(first, ".track-equalizer")).toHaveClass("is-paused");
   expect(second).not.toHaveClass("is-current");
 });

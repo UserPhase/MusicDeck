@@ -1,4 +1,6 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { closestLayoutElement, queryLayoutElement } from "../../test-utils/domLayout";
+import { flushReactUpdates } from "../../test-utils/flushReactUpdates";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import PlaylistFolderTree from "./PlaylistFolderTree";
 import { playlistCommands } from "../../services/playlists/PlaylistCommandStore";
@@ -68,7 +70,7 @@ test("switching accounts immediately removes private folders and stale fallback 
   view.rerender(<MemoryRouter><PlaylistFolderTree {...props} /></MemoryRouter>);
   expect(screen.queryByRole("button", { name: "Expand Road trips" })).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: "Evening Drive" })).not.toBeInTheDocument();
-  await act(async () => {});
+  await flushReactUpdates();
 });
 
 test("folders collapse, inline filtering exposes matching descendants and arrow keys navigate", async () => {
@@ -87,7 +89,7 @@ test("folders collapse, inline filtering exposes matching descendants and arrow 
   expect(screen.queryByRole("link", { name: "Evening Drive" })).not.toBeInTheDocument();
   const tree = screen.getByRole("tree");
   fireEvent.keyDown(tree, { key: "Home" });
-  expect(document.getElementById(tree.getAttribute("aria-activedescendant")!)).toHaveTextContent("Road trips");
+  expect(tree).toHaveAttribute("aria-activedescendant", within(tree).getByRole("treeitem", { name: /Road trips/ }).id);
   fireEvent.keyDown(tree, { key: "Escape" });
   expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
   expect(options).toHaveFocus();
@@ -105,8 +107,8 @@ test("native drag/drop sends a revision-checked move and expands the target fold
   (fetch as jest.Mock).mockImplementation((_url, options) => reply(options?.method === "POST" ? moved : moved));
   const payload: Record<string, string> = {};
   const transfer = { types: ["application/x-musicdeck-playlist-tree"], setData: (type: string, value: string) => { payload[type] = value; }, getData: (type: string) => payload[type], effectAllowed: "", dropEffect: "" };
-  const playlist = container.querySelector('.folder-playlist .folder-tree-row')!;
-  const folder = screen.getByRole("button", { name: "Expand Road trips" }).closest('[role="treeitem"]')!;
+  const playlist = queryLayoutElement(container, '.folder-playlist .folder-tree-row')!;
+  const folder = closestLayoutElement(screen.getByRole("button", { name: "Expand Road trips" }), '[role="treeitem"]')!;
   fireEvent.dragStart(playlist, { dataTransfer: transfer }); fireEvent.drop(folder, { dataTransfer: transfer, clientY: 50 });
   await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/v1/playlist-organization", expect.objectContaining({ method: "POST", body: JSON.stringify({ ownerId: "alice", revision: 0, operation: { kind: "playlist", id: "one", folderId: "parent" } }) })));
   await screen.findByRole("button", { name: "Collapse Road trips" });
@@ -123,18 +125,18 @@ test("pinned playlist dragging ignores regular rows and uses the separate pin or
   const data: Record<string, string> = {};
   const transfer = { types: ["application/x-musicdeck-playlist-tree"],
     setData: (key: string, value: string) => { data[key] = value; }, getData: (key: string) => data[key] };
-  const source = container.querySelector('[data-tree-key="playlist:b"] .folder-tree-row')!;
+  const source = queryLayoutElement(container, '[data-tree-key="playlist:b"] .folder-tree-row')!;
   fireEvent.dragStart(source, { dataTransfer: transfer });
-  fireEvent.dragOver(container.querySelector('[data-tree-key="playlist:one"]')!, { dataTransfer: transfer });
-  expect(container.querySelector("[data-sidebar-drop]")).toBeNull();
-  fireEvent.drop(container.querySelector('[data-tree-key="playlist:one"]')!, { dataTransfer: transfer });
+  fireEvent.dragOver(queryLayoutElement(container, '[data-tree-key="playlist:one"]')!, { dataTransfer: transfer });
+  expect(queryLayoutElement(container, "[data-sidebar-drop]")).toBeNull();
+  fireEvent.drop(queryLayoutElement(container, '[data-tree-key="playlist:one"]')!, { dataTransfer: transfer });
   expect((fetch as jest.Mock).mock.calls.some(([, options]) => options?.method === "POST")).toBe(false);
   (fetch as jest.Mock).mockImplementation(() => reply({ ...before, revision: 1,
     playlists: [{ ...pinA, pinPosition: 1 }, { ...pinB, pinPosition: 0 }, ...initial.playlists] }));
   fireEvent.dragStart(source, { dataTransfer: transfer });
-  fireEvent.dragOver(container.querySelector('[data-tree-key="playlist:a"]')!, { dataTransfer: transfer });
-  expect(container.querySelector('[data-tree-key="playlist:a"] .folder-tree-row')).toHaveAttribute("data-sidebar-drop", "before");
-  fireEvent.drop(container.querySelector('[data-tree-key="playlist:a"]')!, { dataTransfer: transfer });
+  fireEvent.dragOver(queryLayoutElement(container, '[data-tree-key="playlist:a"]')!, { dataTransfer: transfer });
+  expect(queryLayoutElement(container, '[data-tree-key="playlist:a"] .folder-tree-row')).toHaveAttribute("data-sidebar-drop", "before");
+  fireEvent.drop(queryLayoutElement(container, '[data-tree-key="playlist:a"]')!, { dataTransfer: transfer });
   await waitFor(() => expect(within(screen.getByRole("tree")).getAllByRole("link")[0]).toHaveAccessibleName("Beta"));
   expect(fetch).toHaveBeenCalledWith("/api/v1/playlist-organization", expect.objectContaining({
     method: "POST", body: JSON.stringify({ ownerId: "alice", revision: 0, operation: { kind: "pinOrder", id: "b", position: 0 } }),

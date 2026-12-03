@@ -82,9 +82,11 @@ test("stops the rest of a batch when the signed-in account changes", async () =>
   const { result, rerender } = renderHook(() => useTrackActions([a, b]));
   let pending;
   act(() => { pending = result.current.toggleFavorite(); });
-  const rejected = expect(pending).rejects.toThrow("signed-in account changed");
   mockOwner = "two"; rerender();
-  await act(async () => { resolve(); await rejected; });
+  await Promise.all([
+    expect(pending).rejects.toThrow("signed-in account changed"),
+    act(async () => { resolve(); }),
+  ]);
   expect(mockPlayer.setTrackFavorite).toHaveBeenCalledTimes(1);
 });
 test("Save for Later gives library tracks an accessible playlist and uses saved discoveries for external tracks", async () => {
@@ -139,8 +141,10 @@ test("navigation stops subsequent batch mutations even when the authenticated st
   mockPlayer.setTrackFavorite.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   const { result } = renderHook(() => useTrackActions([a, b]));
   let pending; act(() => { pending = result.current.toggleFavorite(); });
-  const rejected = expect(pending).rejects.toThrow("view or signed-in account changed");
   window.dispatchEvent(new Event("musicdeck:navigation"));
-  await act(async () => { finish(); await rejected; });
+  await Promise.all([
+    expect(pending).rejects.toThrow("view or signed-in account changed"),
+    act(async () => { finish(); }),
+  ]);
   expect(mockPlayer.setTrackFavorite).toHaveBeenCalledTimes(1);
 });

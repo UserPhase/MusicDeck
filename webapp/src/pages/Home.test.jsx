@@ -1,3 +1,4 @@
+import { adjacentLayoutElement, closestLayoutElement, directLayoutChildren, queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -110,8 +111,8 @@ test("shows all played playlists in server order before recently added albums on
   expect(links[1]).toHaveAccessibleName("Slow Mornings");
   expect(links[2]).toHaveAccessibleName("Road Trip");
   expect(links.map((link) => link.getAttribute("href"))).toEqual(["/playlist/regular-1", "/smart-playlist/smart-1", "/playlist/regular-2"]);
-  expect(links[0].querySelector("img")).toHaveAttribute("src", "/api/artwork/cover-1");
-  expect(shelf.nextElementSibling).toHaveAttribute("aria-labelledby", "recent-albums-title");
+  expect((within(links[0]).queryAllByAltText(/.*/, { selector: "img" })[0] ?? null)).toHaveAttribute("src", "/api/artwork/cover-1");
+  expect(adjacentLayoutElement(shelf, "next")).toHaveAttribute("aria-labelledby", "recent-albums-title");
 });
 
 test("hides the shelf when the mobile listener has no playlist history", async () => {
@@ -128,11 +129,11 @@ test("uses same-origin fallback covers for missing recent album and listening ar
     recentlyPlayed: [{ ...song, coverArt: null, album: "Discovery" }],
   });
   await waitForHome();
-  const albums = screen.getByRole("heading", { name: "Recently Added Albums" }).closest("section");
-  const listening = screen.getByRole("heading", { name: "Continue Listening" }).closest("section");
+  const albums = screen.getByRole("region", { name: "Recently Added Albums" });
+  const listening = screen.getByRole("region", { name: "Continue Listening" });
   const expected = "/api/metadata/album-artwork?artist=Daft+Punk&album=Discovery";
-  expect(albums.querySelector("img")).toHaveAttribute("src", expected);
-  expect(listening.querySelector("img")).toHaveAttribute("src", expected);
+  expect((within(albums).queryAllByAltText(/.*/, { selector: "img" })[0] ?? null)).toHaveAttribute("src", expected);
+  expect((within(listening).queryAllByAltText(/.*/, { selector: "img" })[0] ?? null)).toHaveAttribute("src", expected);
 });
 
 test("keeps song discovery in two ordered sections within the split layout", async () => {
@@ -141,7 +142,7 @@ test("keeps song discovery in two ordered sections within the split layout", asy
 
   const discovery = screen.getByRole("region", { name: "Track discovery" });
   expect(discovery).toHaveClass("home-discovery-split");
-  const sections = Array.from(discovery.children);
+  const sections = Array.from(directLayoutChildren(discovery));
   expect(sections).toHaveLength(2);
   expect(sections[0]).toHaveAttribute("aria-labelledby", "recent-tracks-title");
   expect(sections[1]).toHaveAttribute("aria-labelledby", "discover-tracks-title");
@@ -158,9 +159,9 @@ test("shows three tracks with covers and compact metadata in each mobile song li
   for (const name of lists) {
     const list = screen.getByRole("region", { name });
     const rows = await within(list).findAllByRole("row");
-    expect(rows.map((row) => row.querySelector(".track-title").textContent)).toEqual(tracks.slice(0, 3).map(track => track.title));
-    expect(list.querySelectorAll(".track-cover-art img")).toHaveLength(3);
-    expect(list.querySelector(".track-number-text, .track-duration, .audio-quality-badge")).toBeNull();
+    expect(rows.map((row) => queryLayoutElement(row, ".track-title").textContent)).toEqual(tracks.slice(0, 3).map(track => track.title));
+    expect(queryLayoutElements(list, ".track-cover-art img")).toHaveLength(3);
+    expect(queryLayoutElement(list, ".track-number-text, .track-duration, .audio-quality-badge")).toBeNull();
     expect(within(list).getByRole("button", { name: "More options for Song 0" })).toBeInTheDocument();
   }
   expect(within(screen.getByRole("region", { name: "Continue Listening" })).getAllByRole("row")).toHaveLength(6);
@@ -169,32 +170,32 @@ test("shows three tracks with covers and compact metadata in each mobile song li
   rerender(<MemoryRouter><Home /></MemoryRouter>);
   const recentList = screen.getByRole("region", { name: "Recently Added Songs" });
   expect(within(recentList).getAllByRole("row")).toHaveLength(6);
-  expect(recentList.querySelector(".track-number-text")).toBeInTheDocument();
-  expect(recentList.querySelector(".track-duration")).toHaveTextContent("4:01");
-  expect(recentList.querySelector(".audio-quality-badge")).toHaveTextContent("FLAC");
+  expect(queryLayoutElement(recentList, ".track-number-text")).toBeInTheDocument();
+  expect(queryLayoutElement(recentList, ".track-duration")).toHaveTextContent("4:01");
+  expect(queryLayoutElement(recentList, ".audio-quality-badge")).toHaveTextContent("FLAC");
 });
 
 test("opens artists using the same linked portrait card as Explore", async () => {
   renderHome();
   await waitForHome();
 
-  const section = screen.getByRole("heading", { name: "Discover Artists" }).closest("section");
+  const section = screen.getByRole("region", { name: "Discover Artists" });
   const link = await waitFor(() => {
-    const card = section.querySelector(".explore-artist");
+    const card = queryLayoutElement(section, ".explore-artist");
     expect(card).toHaveAttribute("href", "/artist/artist-1");
     return card;
   });
-  expect(link.querySelector(".explore-artist-image")).toBeInTheDocument();
-  expect(section.querySelector("button")).toBeNull();
+  expect(queryLayoutElement(link, ".explore-artist-image")).toBeInTheDocument();
+  expect((within(section).queryAllByRole("button", { hidden: true })[0] ?? null)).toBeNull();
 });
 
 test("plays a recently heard track from Continue Listening", async () => {
   renderHome();
   await waitForHome();
 
-  const section = screen.getByRole("heading", { name: "Continue Listening" }).closest("section");
-  expect(section.querySelector(".track-cover-art img")).toHaveAttribute("src", "/api/artwork/art-1");
-  expect(section.querySelector(".track-number-text")).toBeNull();
+  const section = screen.getByRole("region", { name: "Continue Listening" });
+  expect(queryLayoutElement(section, ".track-cover-art img")).toHaveAttribute("src", "/api/artwork/art-1");
+  expect(queryLayoutElement(section, ".track-number-text")).toBeNull();
   fireEvent.click(screen.getAllByRole("button", { name: /digital love/i })[0]);
   expect(playSong).toHaveBeenCalledWith(toUnifiedTrack(song, "home"), 0);
   fireEvent.click(screen.getAllByRole("button", { name: "More options for Digital Love" })[0]);
@@ -211,12 +212,10 @@ test("plays an album through its fetched queue", async () => {
   await screen.findAllByText("Discovery");
 
   fireEvent.click(screen.getAllByRole("button", { name: /play discovery/i })[0]);
-  await waitFor(() => {
-    expect(getAlbum).toHaveBeenCalledWith("album-1");
-    expect(playQueue).toHaveBeenCalledWith([song], 0, {
+  await waitFor(() => expect(getAlbum).toHaveBeenCalledWith("album-1"));
+  await waitFor(() => expect(playQueue).toHaveBeenCalledWith([song], 0, {
       type: "album", id: "album-1", name: "Discovery", coverArt: "art-1",
-    });
-  });
+    }));
 });
 
 test("keeps the first recording in each track grid and fills the remaining slots", async () => {
@@ -227,8 +226,8 @@ test("keeps the first recording in each track grid and fills the remaining slots
   renderHome({ recentlyPlayed: feed, recommendations: feed, recentlyAdded: feed });
   await waitFor(() => {
     for (const title of ["Continue Listening", "Recently Added Songs", "Discover Tracks", "Try Something Different"]) {
-      const section = screen.getByRole("heading", { name: title }).closest("section");
-      expect(Array.from(section.querySelectorAll(".track-title")).map((item) => item.textContent)).toEqual(
+      const section = screen.getByRole("region", { name: title });
+      expect(Array.from(queryLayoutElements(section, ".track-title")).map((item) => item.textContent)).toEqual(
         [newest, ...distinct].map((track) => track.title),
       );
     }
@@ -247,9 +246,9 @@ test("follows the current album and credited artists on mobile Home", async () =
 
   const albums = within(await screen.findByRole("region", { name: "Recently Added Albums" }));
   const pause = await albums.findByRole("button", { name: "Pause Discovery" });
-  expect(pause.closest("article")).toHaveClass("is-current");
-  expect(pause.querySelector(".track-equalizer")).toHaveClass("is-animating");
-  expect(albums.getByRole("button", { name: "Play Discovery" }).closest("article")).not.toHaveClass("is-current");
+  expect(closestLayoutElement(pause, "article")).toHaveClass("is-current");
+  expect(queryLayoutElement(pause, ".track-equalizer")).toHaveClass("is-animating");
+  expect(closestLayoutElement(albums.getByRole("button", { name: "Play Discovery" }), "article")).not.toHaveClass("is-current");
   fireEvent.click(pause);
   expect(togglePlay).toHaveBeenCalledTimes(1);
   expect(getAlbum).not.toHaveBeenCalled();
@@ -260,7 +259,7 @@ test("follows the current album and credited artists on mobile Home", async () =
     expect(primary).toHaveClass("is-current");
     expect(primary).toHaveAttribute("aria-description", "Now playing");
     expect(sameName).not.toHaveClass("is-current");
-    expect(artists.getByRole("link", { name: guest.name }).querySelector(".track-equalizer")).toHaveClass("is-animating");
+    expect(queryLayoutElement(artists.getByRole("link", { name: guest.name }), ".track-equalizer")).toHaveClass("is-animating");
   }
 
   usePlayer.mockReturnValue({ ...usePlayer(), isPlaying: false });
@@ -282,8 +281,11 @@ test("shows an empty listening state instead of recently added songs when histor
   await waitForHome();
 
   await waitFor(() => {
-    const section = screen.getByRole("heading", { name: "Continue Listening" }).closest("section");
-    expect(section.querySelectorAll(".track")).toHaveLength(0);
+    const section = screen.getByRole("region", { name: "Continue Listening" });
+    expect(queryLayoutElements(section, ".track")).toHaveLength(0);
+  });
+  await waitFor(() => {
+    const section = screen.getByRole("region", { name: "Continue Listening" });
     expect(section).toHaveTextContent("Start listening and your recent music will appear here.");
   });
 });
@@ -296,11 +298,11 @@ test("shows the last six listened songs without the album and playlist progress 
   }] });
   await waitForHome();
 
-  const section = screen.getByRole("heading", { name: "Continue Listening" }).closest("section");
-  expect(section.querySelector(".home-track-list")).toHaveClass("home-continue-grid");
-  expect(Array.from(section.querySelectorAll(".track-title")).map((title) => title.textContent)).toEqual(history.slice(0, 6).map((track) => track.title));
-  expect(section.querySelectorAll(".track-cover-art")).toHaveLength(6);
-  expect(section.querySelectorAll(".track-number-text")).toHaveLength(0);
+  const section = screen.getByRole("region", { name: "Continue Listening" });
+  expect(queryLayoutElement(section, ".home-track-list")).toHaveClass("home-continue-grid");
+  expect(Array.from(queryLayoutElements(section, ".track-title")).map((title) => title.textContent)).toEqual(history.slice(0, 6).map((track) => track.title));
+  expect(queryLayoutElements(section, ".track-cover-art")).toHaveLength(6);
+  expect(queryLayoutElements(section, ".track-number-text")).toHaveLength(0);
   expect(screen.queryByRole("heading", { name: "Resume albums and playlists" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /Resume from Track/ })).not.toBeInTheDocument();
   expect(getMediaCheckpoints).not.toHaveBeenCalled();
@@ -316,9 +318,11 @@ test("ranks local discover albums and artists from listening-based recommendatio
   });
 
   await waitFor(() => {
-    const albumSection = screen.getByRole("heading", { name: "Discover Albums" }).closest("section");
-    const artistSection = screen.getByRole("heading", { name: "Discover Artists" }).closest("section");
-    expect(albumSection.querySelector(".explore-card-name")).toHaveTextContent("Homework");
-    expect(artistSection.querySelector(".explore-artist")).toHaveTextContent("Justice");
+    const albumSection = screen.getByRole("region", { name: "Discover Albums" });
+    expect(queryLayoutElement(albumSection, ".explore-card-name")).toHaveTextContent("Homework");
+  });
+  await waitFor(() => {
+    const artistSection = screen.getByRole("region", { name: "Discover Artists" });
+    expect(queryLayoutElement(artistSection, ".explore-artist")).toHaveTextContent("Justice");
   });
 });

@@ -296,7 +296,7 @@ function AdminServerStorage() {
         <div className="admin-grid">
           <div className="admin-card">
             <span>Library</span>
-            <strong>{formatBytes(acquisitions.storageUsedBytes)}</strong>
+            <strong>{acquisitions.storageUsedBytes == null ? "Unavailable" : formatBytes(acquisitions.storageUsedBytes)}</strong>
             <small>
               <code>
                 {acquisitions.musicRoot ||
@@ -559,8 +559,8 @@ function AdminServerDownloads() {
               <small>{acquisitions.failedJobs} failed</small>
             </div>
             <div className="admin-card">
-              <span>Storage Used</span>
-              <strong>{formatBytes(acquisitions.storageUsedBytes)}</strong>
+              <span>Library Storage</span>
+              <strong>{acquisitions.storageUsedBytes == null ? "Unavailable" : formatBytes(acquisitions.storageUsedBytes)}</strong>
               <small>
                 Temp: {formatBytes(acquisitions.tempStorageUsedBytes)}
               </small>

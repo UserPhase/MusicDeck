@@ -151,50 +151,6 @@ async fn recover_background_work(state: &AppState) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use musicdeck_server::db::{DbPool, run_migrations};
-    use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn acquisition_recovery_error_does_not_prevent_playlist_recovery_or_readiness() {
-        let db = DbPool::connect_memory().await.unwrap();
-        run_migrations(&db, None).await.unwrap();
-        let state = AppState::with_database_dispatch(AppConfig::default(), db.clone(), false)
-            .await
-            .unwrap();
-        sqlx::raw_sql(
-            "DROP TABLE acquisition_jobs;
-             INSERT INTO import_jobs (id, user_id, status, manifest_json, created_at, updated_at)
-             VALUES ('broken', 'test-user', 'PROCESSING', 'invalid JSON', '2026-01-01', '2026-01-01');",
-        )
-        .execute(db.inner())
-        .await
-        .unwrap();
-
-        recover_background_work(&state).await;
-
-        let status: String =
-            sqlx::query_scalar("SELECT status FROM import_jobs WHERE id = 'broken'")
-                .fetch_one(db.inner())
-                .await
-                .unwrap();
-        assert_eq!(status, "FAILED");
-        let request = Request::get("/api/health").body(Body::empty()).unwrap();
-        assert_eq!(
-            create_router(state)
-                .oneshot(request)
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-    }
-}
-
 /// Awaits OS termination signals (`SIGINT` on all platforms and `SIGTERM` on Unix)
 /// to trigger a cooperative, zero-dropped-request drain in [`axum::serve`].
 ///
@@ -236,5 +192,49 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use musicdeck_server::db::{DbPool, run_migrations};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn acquisition_recovery_error_does_not_prevent_playlist_recovery_or_readiness() {
+        let db = DbPool::connect_memory().await.unwrap();
+        run_migrations(&db, None).await.unwrap();
+        let state = AppState::with_database_dispatch(AppConfig::default(), db.clone(), false)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE acquisition_jobs;
+             INSERT INTO import_jobs (id, user_id, status, manifest_json, created_at, updated_at)
+             VALUES ('broken', 'test-user', 'PROCESSING', 'invalid JSON', '2026-01-01', '2026-01-01');",
+        )
+        .execute(db.inner())
+        .await
+        .unwrap();
+
+        recover_background_work(&state).await;
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM import_jobs WHERE id = 'broken'")
+                .fetch_one(db.inner())
+                .await
+                .unwrap();
+        assert_eq!(status, "FAILED");
+        let request = Request::get("/api/health").body(Body::empty()).unwrap();
+        assert_eq!(
+            create_router(state)
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
     }
 }

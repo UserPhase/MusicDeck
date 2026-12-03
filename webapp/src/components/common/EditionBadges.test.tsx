@@ -1,3 +1,4 @@
+import { queryLayoutElements } from "../../test-utils/domLayout";
 import { render, screen } from "@testing-library/react";
 import { EditionBadges } from "./EditionBadges";
 
@@ -30,6 +31,6 @@ test.each([
   const { container: row } = render(<EditionBadges formatOnly item={{ id: 3, title: "Song (Remastered)", metadata: {
     audioMetadata: { codec, container, bitrateKbps: 320, bitDepth: 24, sampleRateHz: 96000 },
   } }} />);
-  expect(row.querySelectorAll(".audio-quality-badge")).toHaveLength(1);
+  expect(queryLayoutElements(row, ".audio-quality-badge")).toHaveLength(1);
   expect(screen.getByText(label!)).toHaveClass("audio-quality-badge");
 });

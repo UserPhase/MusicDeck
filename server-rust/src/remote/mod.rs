@@ -340,6 +340,9 @@ pub struct TransferQueueEntry {
     pub album: String,
     /// Track duration in seconds (`0..=604800`).
     pub duration: f64,
+    /// Playlist that supplied this occurrence, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_id: Option<String>,
     /// Optional album playback correlation ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album_playback_id: Option<String>,
@@ -424,6 +427,7 @@ impl TransferSnapshot {
         for entry in &self.queue_state.entries {
             if entry.occurrence_id.is_empty()
                 || entry.occurrence_id.len() > 160
+                || entry.playlist_id.as_ref().is_some_and(|id| id.is_empty() || id.chars().count() > 1024)
                 || !seen.insert(entry.occurrence_id.as_str())
             {
                 return false;
@@ -448,6 +452,9 @@ pub enum RemoteClientMessage {
         /// Persistent queue identity for clients that follow account queue changes.
         #[serde(default)]
         queue_device_id: Option<String>,
+        /// Opts into playlist invalidation frames.
+        #[serde(default)]
+        playlist_updates: bool,
         /// Human-readable device name (`1..=80` trimmed chars).
         device_name: String,
         /// Device form factor.
@@ -598,6 +605,7 @@ struct ConnectedClient {
     session_id: String,
     device_id: Option<String>,
     queue_device_id: Option<String>,
+    playlist_updates: bool,
     device_name: String,
     device_type: RemoteDeviceType,
     can_receive: bool,
@@ -737,6 +745,7 @@ impl RemoteControlHub {
                 session_id: session_id.to_owned(),
                 device_id: None,
                 queue_device_id: None,
+                playlist_updates: false,
                 device_name: String::new(),
                 device_type: RemoteDeviceType::Web,
                 can_receive: false,
@@ -836,6 +845,7 @@ impl RemoteControlHub {
             RemoteClientMessage::Register {
                 device_id,
                 queue_device_id,
+                playlist_updates,
                 device_name,
                 device_type,
                 can_receive,
@@ -974,6 +984,7 @@ impl RemoteControlHub {
                 if let Some(client) = guard.clients.get_mut(conn_id) {
                     client.device_id = Some(device_id);
                     client.queue_device_id = queue_device_id;
+                    client.playlist_updates = playlist_updates;
                     client.device_name = clean_name;
                     client.device_type = device_type;
                     client.can_receive = can_receive;
@@ -2321,6 +2332,21 @@ impl RemoteControlHub {
         }
     }
 
+    /// Invalidates playlist views on subscribed devices for this account.
+    pub(crate) fn playlists_changed(&self, user_id: &str) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for client in guard
+            .clients
+            .values()
+            .filter(|client| client.user_id == user_id && client.playlist_updates)
+        {
+            let _ = client.tx.try_send(json!({ "type": "PLAYLISTS_CHANGED" }));
+        }
+    }
+
     fn valid_live_queue(queue: &TransferQueueState) -> bool {
         if queue.entries.len() > 5000
             || (!queue.entries.is_empty() && queue.index >= queue.entries.len())
@@ -2334,6 +2360,7 @@ impl RemoteControlHub {
                 && ids.insert(&entry.occurrence_id)
                 && !entry.track_id.is_empty()
                 && entry.track_id.len() <= 1024
+                && entry.playlist_id.as_ref().is_none_or(|id| !id.is_empty() && id.chars().count() <= 1024)
                 && (0.0..=604_800.0).contains(&entry.duration)
         })
     }
@@ -2426,6 +2453,7 @@ impl RemoteControlHub {
                 json!({
                     "type": "INITIAL_STATE", "state": playback, "server_time": now,
                     "queue": playback.queue.as_deref(),
+                    "playlistQueueSources": true,
                     "controlTimeoutMs": supports_watchdog.then_some(25_000),
                     "playbackLeaseMs": guard.clients.get(conn_id).is_some_and(|client| client.playback_lease)
                         .then_some(PLAYBACK_LEASE_MS),
@@ -2814,7 +2842,7 @@ mod tests {
         };
         let queue = json!({
             "entries": [
-                { "occurrenceId": "entry", "trackId": "one", "title": "Song", "artist": "", "album": "", "duration": 60.0 },
+                { "occurrenceId": "entry", "trackId": "one", "title": "Song", "artist": "", "album": "", "duration": 60.0, "playlistId": "playlist-1" },
                 { "occurrenceId": "next", "trackId": "two", "title": "Song", "artist": "", "album": "", "duration": 60.0, "unshuffledIndex": 1 },
             ],
             "index": 0, "repeatOne": false, "loopPlaylistId": "playlist-1", "shuffle": true, "shuffleMode": "standard",

@@ -181,6 +181,114 @@ async fn json_response(response: Response) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
+async fn committed_playlist_changes_notify_subscribed_clients_on_the_same_account() {
+    let (db, state, session) = playback_state(false).await;
+    let hub = state.remote_hub();
+    let register = |user: &str, device: &str, playlist_updates: bool| {
+        let (id, mut receiver) = hub.connect_client(user, "fixture-session", 0).unwrap();
+        let message = serde_json::from_value(json!({
+            "type": "REGISTER", "device_id": device, "device_type": "computer",
+            "device_name": device, "can_receive": false, "playlist_updates": playlist_updates,
+            "state": { "position_ms": 0, "duration_ms": 0, "playing": false, "volume": 1 }
+        }))
+        .unwrap();
+        hub.handle_message(&id, message);
+        while receiver.try_recv().is_ok() {}
+        receiver
+    };
+    let mut desktop = register("listener", "desktop", true);
+    let mut web = register("listener", "web", true);
+    let mut legacy = register("listener", "legacy", false);
+    let mut other = register("other", "other", true);
+    let (_, mut unregistered) = hub.connect_client("listener", "unregistered", 0).unwrap();
+    for receiver in [&mut desktop, &mut web] {
+        while receiver.try_recv().is_ok() {}
+    }
+    while legacy.try_recv().is_ok() {}
+
+    let (status, created) = json_response(
+        request(
+            &state,
+            &session,
+            "POST",
+            "/api/playlists",
+            Some(&json!({"name": "Original"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["playlist"]["id"].as_str().unwrap();
+    let path = format!("/api/playlists/{id}");
+    let commands = format!("/api/v1/playlists/{id}/commands");
+    let reorder = format!("/api/v1/playlists/{id}/reorder");
+
+    let assert_notified = |desktop: &mut tokio::sync::mpsc::Receiver<Value>,
+                           web: &mut tokio::sync::mpsc::Receiver<Value>| {
+        for receiver in [desktop, web] {
+            assert_eq!(
+                receiver.try_recv().unwrap(),
+                json!({"type": "PLAYLISTS_CHANGED"})
+            );
+            assert!(receiver.try_recv().is_err());
+        }
+    };
+    assert_notified(&mut desktop, &mut web);
+
+    let response = request(
+        &state,
+        &session,
+        "POST",
+        &commands,
+        Some(&json!({
+            "ownerId": "listener", "revision": created["playlist"]["editRevision"],
+            "edit": {"kind": "details", "name": "Renamed"}
+        })),
+    )
+    .await;
+    let (status, updated) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["playlist"]["name"], "Renamed");
+    assert_notified(&mut desktop, &mut web);
+
+    sqlx::query(
+        "INSERT INTO playlist_items (id, playlist_id, position, connection_id, provider_track_id, created_at)
+         VALUES ('first', ?, 0, 'fixture', 'track-one', '2026-01-01'),
+                ('second', ?, 1, 'fixture', 'track-two', '2026-01-01')",
+    )
+    .bind(id)
+    .bind(id)
+    .execute(db.inner())
+    .await
+    .unwrap();
+    let response = request(
+        &state,
+        &session,
+        "POST",
+        &reorder,
+        Some(&json!({
+            "itemIds": ["second", "first"], "expectedItemIds": ["first", "second"]
+        })),
+    )
+    .await;
+    let (status, reordered) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{reordered}");
+    assert_eq!(reordered["playlist"]["itemIds"], json!(["second", "first"]));
+    assert_notified(&mut desktop, &mut web);
+
+    let response = request(&state, &session, "DELETE", &path, None).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_notified(&mut desktop, &mut web);
+    let response = request(&state, &session, "DELETE", &path, None).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(desktop.try_recv().is_err());
+    assert!(web.try_recv().is_err());
+    assert!(legacy.try_recv().is_err());
+    assert!(other.try_recv().is_err());
+    assert!(unregistered.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn large_playlist_load_preserves_occurrences_and_playable_ids() {
     let (db, state, session) = playback_state(true).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,3 +1,4 @@
+import { layoutParent } from "../test-utils/domLayout";
 import { fireEvent, render, screen } from "@testing-library/react";
 import AlbumDeleteButton from "./AlbumDeleteButton";
 import { useServerDeletion } from "../context/ServerDeletionContext";
@@ -11,7 +12,7 @@ test("album options use the glass portal without changing server deletion action
   render(<AlbumDeleteButton album={album} />);
   fireEvent.click(screen.getByRole("button", { name: "More options for Album" }));
   const menu = screen.getByRole("menu");
-  expect(menu.parentElement).toBe(document.body);
+  expect(layoutParent(menu)).toBe(document.body);
   expect(menu).toHaveClass("glass-dropdown");
   fireEvent.click(screen.getByRole("menuitem", { name: /Delete from Server/ }));
   expect(openAlbum).toHaveBeenCalledWith(album);

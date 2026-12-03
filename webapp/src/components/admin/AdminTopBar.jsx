@@ -10,6 +10,7 @@ import {
   handleDesktopTitlebarMouseDown,
 } from "../../services/desktop/desktopRuntime";
 import UserAvatar from "../UserAvatar";
+import BrandMark from "../BrandMark";
 
 
 function AdminTopBar() {
@@ -24,8 +25,9 @@ function AdminTopBar() {
       onMouseDownCapture={handleDesktopTitlebarMouseDown}
       onDoubleClickCapture={handleDesktopTitlebarDoubleClick}
     >
-      <Link to="/admin" className="admin-topbar-brand">
-        {appName} <span>Admin</span>
+      <Link to="/admin" className="admin-topbar-brand brand-heading">
+        <BrandMark />
+        <span className="brand-name">{appName} <span className="admin-brand-caption">Admin</span></span>
       </Link>
 
       <div className="admin-topbar-profile" style={{ display: "flex", alignItems: "center", gap: "10px" }}>

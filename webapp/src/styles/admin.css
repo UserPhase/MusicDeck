@@ -23,7 +23,7 @@
 
 .admin-topbar { position: fixed; z-index: 20; top: var(--frame); left: var(--frame); right: var(--frame); height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; background: transparent; }
 .admin-topbar-brand { color: var(--text); font-size: 20px; font-weight: var(--weight-bold); text-decoration: none; }
-.admin-topbar-brand span { color: var(--accent-text); }
+.admin-topbar-brand .admin-brand-caption { color: var(--accent-text); }
 .admin-topbar-profile { position: relative; }
 .admin-profile-button { display: inline-flex; align-items: center; gap: 8px; border: 0; background: transparent; color: var(--text); cursor: pointer; }
 .admin-avatar, .admin-user-avatar { display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; background: var(--accent); color: var(--background); font-weight: var(--weight-bold); }

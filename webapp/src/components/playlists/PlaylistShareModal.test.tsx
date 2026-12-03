@@ -52,7 +52,10 @@ test("account changes abort and discard in-flight sharing data", async () => {
 test("dialog traps keyboard focus, closes with Escape and restores the trigger", async () => {
   const close = jest.fn(), trigger = document.createElement("button"); document.body.appendChild(trigger); trigger.focus();
   const view = show(close); const dialog = await screen.findByRole("dialog", { name: "Share Household" });
-  const buttons = within(dialog).getAllByRole("button"); buttons[0].focus(); fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
-  expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  const done = await within(dialog).findByRole("button", { name: "Done" });
+  const closeButton = within(dialog).getByRole("button", { name: "Close playlist sharing" });
+  closeButton.focus();
+  fireEvent.keyDown(closeButton, { key: "Tab", shiftKey: true });
+  expect(done).toHaveFocus();
   fireEvent.keyDown(document, { key: "Escape" }); expect(close).toHaveBeenCalledTimes(1); view.unmount(); expect(trigger).toHaveFocus(); trigger.remove();
 });

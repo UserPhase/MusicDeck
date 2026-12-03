@@ -1,3 +1,4 @@
+import { layoutParent } from "../../test-utils/domLayout";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import AdminTopBar from "./AdminTopBar";
@@ -12,10 +13,11 @@ test("admin profile actions render in a glass portal and support keyboard dismis
   const trigger = screen.getByRole("button", { name: /Profile/ });
   fireEvent.click(trigger);
   const menu = screen.getByRole("menu");
-  expect(menu.parentElement).toBe(document.body);
+  expect(layoutParent(menu)).toBe(document.body);
   expect(menu).toHaveClass("glass-dropdown", "admin-profile-menu");
-  expect(screen.getByRole("menuitem", { name: "Profile" })).toHaveFocus();
-  fireEvent.keyDown(document.activeElement, { key: "End" });
+  const profile = screen.getByRole("menuitem", { name: "Profile" });
+  expect(profile).toHaveFocus();
+  fireEvent.keyDown(profile, { key: "End" });
   expect(screen.getByRole("menuitem", { name: "Log out" })).toHaveFocus();
   fireEvent.click(screen.getByRole("menuitem", { name: "Log out" }));
   expect(signOut).toHaveBeenCalledTimes(1);

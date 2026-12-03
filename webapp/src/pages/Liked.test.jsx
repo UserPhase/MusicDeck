@@ -1,3 +1,4 @@
+import { closestLayoutElement } from "../test-utils/domLayout";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -61,9 +62,9 @@ test("uses the playlist hero and action layout while preserving liked-songs play
   renderLiked();
 
   const title = await screen.findByRole("heading", { name: "Liked Songs" });
-  expect(title.closest(".playlist-page-info")).toBeInTheDocument();
-  expect(title.closest(".playlist-header")).toHaveClass("playlist-header");
-  expect(title.closest(".liked-page")).toHaveClass("detail-hero-gradient");
+  expect(closestLayoutElement(title, ".playlist-page-info")).toBeInTheDocument();
+  expect(closestLayoutElement(title, ".playlist-header")).toHaveClass("playlist-header");
+  expect(closestLayoutElement(title, ".liked-page")).toHaveClass("detail-hero-gradient");
 
   fireEvent.click(screen.getByRole("button", { name: "Toggle shuffle" }));
   expect(toggleShuffle).toHaveBeenCalledTimes(1);

@@ -1,4 +1,5 @@
-import { act, render, screen } from "@testing-library/react";
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
+import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Explore from "../pages/Explore";
 import ExternalAlbumCard from "./ExternalAlbumCard";
@@ -19,7 +20,8 @@ jest.mock("../services/externalDiscovery", () => ({
 }));
 
 test("Local-Only Explore replaces its remote shelves without starting discovery requests", async () => {
-  await act(async () => { render(<MemoryRouter><Explore /></MemoryRouter>); });
+  render(<MemoryRouter><Explore /></MemoryRouter>);
+  await flushReactUpdates();
   expect(screen.getByRole("status")).toHaveTextContent("Local-Only Mode Enabled. Outbound metadata services are offline.");
   expect(screen.getByRole("link", { name: "Browse your local albums" })).toHaveAttribute("href", "/albums");
   expect(getExplore).not.toHaveBeenCalled();
@@ -32,9 +34,10 @@ test("external album controls cannot play previews or import while disabled", as
   const create = jest.fn();
   const onPlay = jest.fn();
   const actions = createExternalActions({ create, list: async () => [], get: jest.fn(), isOnline: () => true });
-  await act(async () => { render(<MemoryRouter><ExternalAlbumCard
+  render(<MemoryRouter><ExternalAlbumCard
     album={{ id: "external_deezer_album_7", title: "Night Drive", artist: "Neon", provider: "deezer", external: true }}
-    actions={actions} onPlay={onPlay} /></MemoryRouter>); });
+    actions={actions} onPlay={onPlay} /></MemoryRouter>);
+  await flushReactUpdates();
   expect(screen.queryByRole("button", { name: /Add to Library|Play Night Drive/i })).not.toBeInTheDocument();
   expect(create).not.toHaveBeenCalled();
   expect(onPlay).not.toHaveBeenCalled();

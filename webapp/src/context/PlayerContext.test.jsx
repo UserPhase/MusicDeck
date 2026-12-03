@@ -1,8 +1,8 @@
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import "fake-indexeddb/auto";
 import { clearLocalQueue, readLocalQueue, writeLocalQueue } from "../services/storage/QueueDatabase";
 import { queueSyncClient } from "../services/QueueSyncClient";
 import { rememberDownloadOwner } from "../services/storage/offlineIdentity";
-global.structuredClone = require("vm").runInThisContext("structuredClone");
 import {
   act,
   fireEvent,
@@ -48,6 +48,7 @@ import {
   getListeningTrack,
   request,
 } from "../api/musicdeck";
+global.structuredClone = require("vm").runInThisContext("structuredClone");
 
 
 jest.mock("../api/musicdeck", () => ({
@@ -177,6 +178,7 @@ function PlayerHarness() {
     playSongFromSource,
     playContext,
     playQueue,
+    queueTracks,
     resumeMedia,
     moveQueueItem,
     nextSong,
@@ -197,6 +199,7 @@ function PlayerHarness() {
     previewDurationSeconds,
     playbackUnavailable,
     currentSong,
+    activePlaylistId,
     isPlaying,
     playbackMessage,
     currentTime,
@@ -276,6 +279,10 @@ function PlayerHarness() {
       <button onClick={() => playQueue(songs, 0, { type: "playlist", id: "test-playlist", name: "Test playlist", coverArt: null })}>
         playlist-from-start
       </button>
+      <button onClick={() => playQueue(songs, 0, { type: "playlist", id: "another-playlist", name: "Another playlist", coverArt: null })}>
+        another-playlist
+      </button>
+      <button onClick={() => queueTracks([songs[0]])}>queue-standalone</button>
       <button onClick={() => resumeMedia(songs, 1, { type: "album", id: "long-album", name: "Long Album", coverArt: null }, 102.125)}>
         resume-collection
       </button>
@@ -374,6 +381,7 @@ function PlayerHarness() {
       <div data-testid="current-song">
         {currentSong?.id || "none"}
       </div>
+      <div data-testid="active-playlist">{activePlaylistId ?? "none"}</div>
       <div data-testid="is-playing">
         {String(isPlaying)}
       </div>
@@ -797,16 +805,16 @@ test("rehydrates the queue and progress without starting audio until Play", asyn
   expect(screen.getByTestId("volume")).toHaveTextContent("0.35");
   expect(screen.getByTestId("current-time")).toHaveTextContent("42");
   expect(screen.getByTestId("is-playing")).toHaveTextContent("false");
-  expect(container.querySelector("audio")).not.toHaveAttribute("src");
+  expect(audioDecks(container)[0]).not.toHaveAttribute("src");
   expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
   expect(getStreamUrl).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole("button", { name: "toggle-play" }));
   await waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1));
-  expect(container.querySelector("audio")).toHaveAttribute("src", "/stream/song-2");
-  Object.defineProperty(container.querySelector("audio"), "duration", { configurable: true, value: 180 });
-  fireEvent.loadedMetadata(container.querySelector("audio"));
-  expect(container.querySelector("audio").currentTime).toBeCloseTo(42);
+  expect(audioDecks(container)[0]).toHaveAttribute("src", "/stream/song-2");
+  Object.defineProperty(audioDecks(container)[0], "duration", { configurable: true, value: 180 });
+  fireEvent.loadedMetadata(audioDecks(container)[0]);
+  expect(audioDecks(container)[0].currentTime).toBeCloseTo(42);
 });
 
 test("shows the latest account queue automatically and starts it only when Play is pressed", async () => {
@@ -889,7 +897,7 @@ test("resumes a previously playing track after restoring its media position", as
     volume: 0.35, currentTime: 42.75, wasPlaying: true,
   })));
   const { container } = renderPlayer();
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
 
   await waitFor(() => expect(audio).toHaveAttribute("src", "/stream/song-2"));
   expect(audio.volume).toBeCloseTo(0.35 ** (Math.log2(10) / 2));
@@ -915,10 +923,11 @@ test("resumes a saved browser queue without waiting for the device list", async 
   };
   const remote = jest.spyOn(remoteSessionModule, "useRemoteSession").mockReturnValue(connection);
   const { container, rerenderPlayer } = renderPlayer();
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   await waitFor(() => expect(audio).toHaveAttribute("src", "/stream/song-2"));
   Object.defineProperty(audio, "duration", { configurable: true, value: 180 });
-  await act(async () => { fireEvent.loadedMetadata(audio); });
+  fireEvent.loadedMetadata(audio);
+  await flushReactUpdates();
   expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
   expect(audio.currentTime).toBeCloseTo(42.75);
 
@@ -941,7 +950,7 @@ test.each(["click", "keydown"])("retries browser-blocked restore on the first %s
     volume: 0.35, currentTime: 42, wasPlaying: true,
   })));
   const { container } = renderPlayer();
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   await waitFor(() => expect(audio).toHaveAttribute("src", "/stream/song-2"));
   const blocked = Object.assign(new Error("Autoplay blocked"), { name: "NotAllowedError" });
   HTMLMediaElement.prototype.play
@@ -971,7 +980,7 @@ test("does not resume a stale blocked track after the user selects another song"
     volume: 1, currentTime: 42, wasPlaying: true,
   })));
   const { container } = renderPlayer();
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   await waitFor(() => expect(audio).toHaveAttribute("src", "/stream/song-2"));
   HTMLMediaElement.prototype.play.mockRejectedValueOnce(Object.assign(new Error("Blocked"), { name: "NotAllowedError" }));
   Object.defineProperty(audio, "duration", { configurable: true, value: 180 });
@@ -989,10 +998,10 @@ test("does not resume a stale blocked track after the user selects another song"
 test("persists a paused playback state instead of auto-resuming it", async () => {
   const { container } = renderPlayer();
   fireEvent.click(screen.getByRole("button", { name: "direct" }));
-  await waitFor(() => expect(container.querySelector("audio")).toHaveAttribute("src", "/stream/song-1"));
-  fireEvent.play(container.querySelector("audio"));
+  await waitFor(() => expect(audioDecks(container)[0]).toHaveAttribute("src", "/stream/song-1"));
+  fireEvent.play(audioDecks(container)[0]);
   await waitFor(async () => expect((await savedQueue()).wasPlaying).toBe(true));
-  fireEvent.pause(container.querySelector("audio"));
+  fireEvent.pause(audioDecks(container)[0]);
   await waitFor(async () => expect((await savedQueue()).wasPlaying).toBe(false));
 });
 
@@ -1000,7 +1009,7 @@ test("saves the audio element's precise position when the page unloads", async (
   const { container } = renderPlayer();
   await playerReady();
   fireEvent.click(screen.getByRole("button", { name: "direct" }));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   await waitFor(() => expect(audio).toHaveAttribute("src", "/stream/song-1"));
   fireEvent.play(audio);
   audio.currentTime = 42.75;
@@ -1062,12 +1071,10 @@ test("direct playback creates a single-song queue and replaces an old queue", as
 
   fireEvent.click(screen.getByText("direct"));
 
-  await waitFor(() => {
-    expect(screen.getByTestId("queue")).toHaveTextContent(
+  await waitFor(() => expect(screen.getByTestId("queue")).toHaveTextContent(
       "song-1"
-    );
-    expect(screen.getByTestId("queue-index")).toHaveTextContent("0");
-  });
+    ));
+  await waitFor(() => expect(screen.getByTestId("queue-index")).toHaveTextContent("0"));
 });
 
 test("requests analysis for an unscanned library track when silence trimming is enabled", async () => {
@@ -1196,10 +1203,8 @@ test("reports play rejection and media errors for the current track", async () =
   HTMLMediaElement.prototype.play.mockRejectedValueOnce(new Error("network unavailable"));
   fireEvent.click(screen.getByText("direct"));
 
-  await waitFor(() => {
-    expect(screen.getByTestId("unavailable")).toHaveTextContent("true");
-    expect(screen.getByTestId("playback-message")).toHaveTextContent("This track could not be played.");
-  });
+  await waitFor(() => expect(screen.getByTestId("unavailable")).toHaveTextContent("true"));
+  await waitFor(() => expect(screen.getByTestId("playback-message")).toHaveTextContent("This track could not be played."));
   expect(screen.getByTestId("is-playing")).toHaveTextContent("false");
 
   // Network errors reconnect (see the recovery tests); undecodable media is reported.
@@ -1299,7 +1304,7 @@ test("duplicate ended events advance the queue only once", async () => {
   });
 
   recordListeningEvent.mockClear();
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   fireEvent.ended(audio);
   fireEvent.ended(audio);
 
@@ -1324,7 +1329,8 @@ test("records cumulative actual listening time rather than a seeked position", a
   const audio = activeAudio(container);
   Object.defineProperty(audio, "duration", { configurable: true, value: 180 });
   Object.defineProperty(audio, "currentTime", { configurable: true, writable: true, value: 90 });
-  await act(async () => { fireEvent.timeUpdate(audio); });
+  fireEvent.timeUpdate(audio);
+  await flushReactUpdates();
   expect(recordListeningEvent).not.toHaveBeenCalled();
   clock.mockReturnValue(start + 30_000);
   audio.currentTime = 120;
@@ -1356,7 +1362,7 @@ test("long tracks use 30 actual seconds rather than four minutes of playback pos
   await playerReady();
   fireEvent.click(screen.getByText("direct"));
   await waitFor(() => expect(screen.getByTestId("is-playing")).toHaveTextContent("true"));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   Object.defineProperty(audio, "duration", { configurable: true, value: 1000 });
   Object.defineProperty(audio, "currentTime", { configurable: true, writable: true, value: 0 });
   expect(recordListeningEvent).not.toHaveBeenCalled();
@@ -1374,7 +1380,7 @@ test("explicit previous-button restarts create a new listening session", async (
   await playerReady();
   fireEvent.click(screen.getByText("direct"));
   await waitFor(() => expect(screen.getByTestId("is-playing")).toHaveTextContent("true"));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   Object.defineProperty(audio, "duration", { configurable: true, value: 180 });
   Object.defineProperty(audio, "currentTime", { configurable: true, writable: true, value: 0 });
   const start = Date.now();
@@ -1447,7 +1453,7 @@ test("looped endings replay the active track while manual next still advances", 
 
   fireEvent.click(screen.getByText("loop"));
   fireEvent.click(screen.getByText("loop"));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   Object.defineProperty(audio, "currentTime", {
     configurable: true,
     writable: true,
@@ -1487,7 +1493,7 @@ test("a depleted queue stops without fetching random tracks when autoplay is dis
 
   fireEvent.click(screen.getByText("disable-autoplay"));
   getAutoplayTracks.mockClear();
-  fireEvent.ended(container.querySelector("audio"));
+  fireEvent.ended(audioDecks(container)[0]);
 
   await waitFor(() => {
     expect(screen.getByTestId("current-song")).toHaveTextContent("none");
@@ -1772,11 +1778,39 @@ test("context playback starts at the clicked track and queues only the remaining
 
   fireEvent.click(screen.getByText("context-second"));
 
-  await waitFor(() => {
-    expect(screen.getByTestId("queue")).toHaveTextContent("song-2,song-3");
-    expect(screen.getByTestId("queue-index")).toHaveTextContent("0");
-    expect(getStreamUrl).toHaveBeenCalledWith("song-2", null, "original");
-  });
+  await waitFor(() => expect(screen.getByTestId("queue")).toHaveTextContent("song-2,song-3"));
+  await waitFor(() => expect(screen.getByTestId("queue-index")).toHaveTextContent("0"));
+  await waitFor(() => expect(getStreamUrl).toHaveBeenCalledWith("song-2", null, "original"));
+});
+
+test("the source playlist follows normal and shuffled playback and clears when the queue reaches a standalone track", async () => {
+  renderPlayer();
+  await playerReady();
+  const activePlaylist = screen.getByTestId("active-playlist");
+  fireEvent.click(screen.getByText("playlist-from-start"));
+  expect(activePlaylist).toHaveTextContent("test-playlist");
+  expect(screen.getByTestId("current-song")).toHaveTextContent("song-1");
+
+  const random = jest.spyOn(Math, "random").mockReturnValue(0);
+  try {
+    fireEvent.click(screen.getByText("shuffle"));
+    expect(activePlaylist).toHaveTextContent("test-playlist");
+    fireEvent.click(screen.getByText("another-playlist"));
+    expect(activePlaylist).toHaveTextContent("another-playlist");
+    expect(screen.getByTestId("current-song")).not.toHaveTextContent(/^song-1$/);
+  } finally { random.mockRestore(); }
+
+  fireEvent.click(screen.getByText("playlist-from-last"));
+  fireEvent.click(screen.getByText("queue-standalone"));
+  expect(activePlaylist).toHaveTextContent("test-playlist");
+  fireEvent.click(screen.getByText("next"));
+  await waitFor(() => expect(screen.getByTestId("current-song")).toHaveTextContent("song-1"));
+  expect(activePlaylist).toHaveTextContent("none");
+
+  fireEvent.click(screen.getByText("filtered-playlist"));
+  expect(activePlaylist).toHaveTextContent("test-playlist");
+  fireEvent.click(screen.getByText("album-start"));
+  expect(activePlaylist).toHaveTextContent("none");
 });
 
 
@@ -1787,10 +1821,8 @@ test("context playback shuffles only tracks after the clicked track", async () =
   fireEvent.click(screen.getByText("shuffle"));
   fireEvent.click(screen.getByText("context-first"));
 
-  await waitFor(() => {
-    expect(screen.getByTestId("queue")).toHaveTextContent("song-1,song-3,song-2");
-    expect(screen.getByTestId("queue-index")).toHaveTextContent("0");
-  });
+  await waitFor(() => expect(screen.getByTestId("queue")).toHaveTextContent("song-1,song-3,song-2"));
+  await waitFor(() => expect(screen.getByTestId("queue-index")).toHaveTextContent("0"));
 
   random.mockRestore();
 });
@@ -1940,9 +1972,9 @@ test("ReplayGain adjusts the newly loaded track volume when enabled", async () =
     expect(screen.getByTestId("current-song")).toHaveTextContent("replay-gain-song");
   });
 
-  await waitFor(() => expect(container.querySelector("audio").volume).toBeCloseTo(10 ** (-6 / 20)));
+  await waitFor(() => expect(audioDecks(container)[0].volume).toBeCloseTo(10 ** (-6 / 20)));
   fireEvent.click(screen.getByText("volume-half"));
-  expect(container.querySelector("audio").volume).toBeCloseTo(10 ** (-16 / 20));
+  expect(audioDecks(container)[0].volume).toBeCloseTo(10 ** (-16 / 20));
 });
 
 const normalizedUrl = (digit = "a") => `/api/playback/normalized/${digit.repeat(64)}`;
@@ -1952,9 +1984,9 @@ test("changing target smoothly adjusts measured audio without changing source or
   songs[0].loudness = { integratedLufs: -10, truePeakDb: -1 };
   try {
     const { container } = renderPlayer({ normalize: true });
-    await act(async () => {});
+    await flushReactUpdates();
     fireEvent.click(screen.getByText("direct"));
-    const audio = container.querySelector("audio");
+    const audio = audioDecks(container)[0];
     expect(audio.volume).toBeCloseTo(10 ** (-6 / 20));
     audio.currentTime = 42;
     fireEvent.click(screen.getByText("target-18"));
@@ -1976,14 +2008,14 @@ test("ignores an old target's pending result after a new target is selected", as
   await playerReady();
   jest.useFakeTimers();
   try {
-    await act(async () => {});
+    await flushReactUpdates();
     const pending = new Map();
     prepareNormalizedPlayback.mockImplementation((_id, _source, _preview, _signal, _quality, target) => new Promise(resolve => pending.set(target, resolve)));
     fireEvent.click(screen.getByText("direct"));
     fireEvent.click(screen.getByText("target-18"));
     await act(async () => pending.get(-18)({ status: "measured", gainDb: -8, integratedLufs: -10, truePeakDb: -1 }));
     await act(async () => jest.advanceTimersByTime(17000));
-    const audio = container.querySelector("audio");
+    const audio = audioDecks(container)[0];
     expect(audio.volume).toBeCloseTo(10 ** (-8 / 20));
     await act(async () => pending.get(-16)({ status: "measured", gainDb: -6, integratedLufs: -10, truePeakDb: -1 }));
     await act(async () => jest.advanceTimersByTime(5000));
@@ -1998,7 +2030,7 @@ test("starts immediately and applies late measured gain without replacing or res
   let finish;
   prepareNormalizedPlayback.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   fireEvent.click(screen.getByText("direct"));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   expect(audio).toHaveAttribute("src", "/stream/song-1");
   expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
@@ -2018,7 +2050,7 @@ test("pausing remains effective when background preparation finishes", async () 
   let finish;
   prepareNormalizedPlayback.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   fireEvent.click(screen.getByText("direct"));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   await waitFor(() => expect(screen.getByTestId("is-playing")).toHaveTextContent("true"));
   fireEvent.click(screen.getByText("toggle-play"));
   fireEvent.pause(audio);
@@ -2034,8 +2066,9 @@ test("polls processing jobs and applies measurements while audio continues playi
     const { container } = renderPlayer({ normalize: true });
     prepareNormalizedPlayback.mockResolvedValueOnce({ status: "processing", gainDb: -3 })
       .mockResolvedValue({ status: "ready", gainDb: -6, streamUrl: normalizedUrl() });
-    await act(async () => fireEvent.click(screen.getByText("direct")));
-    const audio = container.querySelector("audio");
+    fireEvent.click(screen.getByText("direct"));
+    await flushReactUpdates();
+    const audio = audioDecks(container)[0];
     expect(audio.volume).toBeCloseTo(1);
     audio.currentTime = 25;
     await act(async () => jest.advanceTimersByTime(1500));
@@ -2053,7 +2086,8 @@ test("a gateway error from optional loudness normalization leaves audio playing"
   const { container } = renderPlayer({ normalize: true });
   let fail;
   prepareNormalizedPlayback.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
-  await act(async () => fireEvent.click(screen.getByText("direct")));
+  fireEvent.click(screen.getByText("direct"));
+  await flushReactUpdates();
   const audio = activeAudio(container);
   audio.currentTime = 25;
   await act(async () => fail(Object.assign(new Error("Gateway error"), { status: 502 })));
@@ -2076,7 +2110,7 @@ test("uses Web Audio for smooth boosts while keeping the volume slider and sourc
     prepareNormalizedPlayback.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     activation.hasBeenActive = true;
     fireEvent.click(screen.getByText("direct"));
-    const audio = container.querySelector("audio");
+    const audio = audioDecks(container)[0];
     expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
     audio.currentTime = 17;
     await act(async () => finish({ status: "ready", streamUrl: normalizedUrl(), gainDb: 6 }));
@@ -2123,7 +2157,7 @@ test("previews start through the same-origin streaming proxy and retain their du
   const { container } = renderPlayer({ normalize: true });
   prepareNormalizedPlayback.mockResolvedValue({ status: "ready", streamUrl: normalizedUrl(), gainDb: -3 });
   fireEvent.click(screen.getByText("catalog-with-preview"));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   expect(audio).toHaveAttribute("src", `/api/playback/preview?url=${encodeURIComponent(catalogSongWithPreview.previewUrl)}`);
   expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
   expect(prepareNormalizedPlayback).toHaveBeenCalledWith(catalogSongWithPreview.id, null, catalogSongWithPreview.previewUrl, expect.anything(), "original", -16);
@@ -2159,7 +2193,7 @@ test("import-analyzed tracks start at the measured gain and skip repeat preparat
   try {
     const { container } = renderPlayer({ normalize: true });
     fireEvent.click(screen.getByText("direct"));
-    const audio = container.querySelector("audio");
+    const audio = audioDecks(container)[0];
     expect(audio).toHaveAttribute("src", "/stream/song-1");
     expect(audio.volume).toBeCloseTo(10 ** (-6 / 20));
     expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
@@ -2199,7 +2233,7 @@ test("retargeting a prepared track holds its position and leaves prior tracks ou
       : { status: "unavailable" }));
     await playerReady();
     fireEvent.click(screen.getByText("album-start"));
-    await act(async () => {});
+    await flushReactUpdates();
     fireEvent.click(screen.getByText("next"));
     await waitFor(() => expect(activeAudio(container)).toHaveAttribute("src", url));
     const { audio, loads } = streamingDeck(container);
@@ -2226,7 +2260,7 @@ test("an expired normalized stream falls back at the same position and applies o
       : { status: "unavailable" }));
     await playerReady();
     fireEvent.click(screen.getByText("album-start"));
-    await act(async () => {});
+    await flushReactUpdates();
     fireEvent.click(screen.getByText("next"));
     await waitFor(() => expect(activeAudio(container)).toHaveAttribute("src", normalizedUrl("b")));
     const { audio, loads } = streamingDeck(container);
@@ -2238,7 +2272,8 @@ test("an expired normalized stream falls back at the same position and applies o
 
     expect(loads).toEqual([expect.stringMatching(/\/stream\/song-2$/)]);
     audio.currentTime = 0;
-    await act(async () => fireEvent.loadedMetadata(audio));
+    fireEvent.loadedMetadata(audio);
+    await flushReactUpdates();
     expect(audio.currentTime).toBe(24);
     expect(screen.getByTestId("current-song")).toHaveTextContent("song-2");
     await act(async () => jest.advanceTimersByTime(16000));
@@ -2267,7 +2302,7 @@ test("starting an album never waits for optional autoplay recommendations", asyn
   getAutoplayTracks.mockImplementationOnce(() => new Promise((resolve) => { finishRefill = resolve; }));
   fireEvent.click(screen.getByText("album-start"));
   await waitFor(() => expect(finishRefill).toBeDefined());
-  expect(container.querySelector("audio")).toHaveAttribute("src", "/stream/song-1");
+  expect(audioDecks(container)[0]).toHaveAttribute("src", "/stream/song-1");
   expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
   await act(async () => finishRefill([]));
 });
@@ -2304,7 +2339,7 @@ test("restored playback resumes at its saved position without waiting for analys
   })));
   const { container } = renderPlayer({ normalize: true });
   prepareNormalizedPlayback.mockImplementation(() => new Promise(() => {}));
-  const audio = container.querySelector("audio");
+  const audio = audioDecks(container)[0];
   await waitFor(() => expect(audio).toHaveAttribute("src", "/stream/song-2"));
   Object.defineProperty(audio, "duration", { configurable: true, value: 180 });
   fireEvent.loadedMetadata(audio);
@@ -2318,7 +2353,7 @@ test("analysis failures do not interrupt or restart playback", async () => {
   prepareNormalizedPlayback.mockRejectedValue(new Error("Offline"));
   fireEvent.click(screen.getByText("direct"));
   await waitFor(() => expect(screen.getByTestId("is-playing")).toHaveTextContent("true"));
-  expect(container.querySelector("audio")).toHaveAttribute("src", "/stream/song-1");
+  expect(audioDecks(container)[0]).toHaveAttribute("src", "/stream/song-1");
   expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
   expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
 });
@@ -2328,8 +2363,8 @@ test("disabling normalization on a paused song keeps its position and never unpa
   const { container } = renderPlayer({ normalize: true });
   prepareNormalizedPlayback.mockResolvedValue({ status: "ready", streamUrl: normalizedUrl(), gainDb: -4 });
   fireEvent.click(screen.getByText("direct"));
-  const audio = container.querySelector("audio");
-  await act(async () => {});
+  const audio = audioDecks(container)[0];
+  await flushReactUpdates();
   await act(async () => jest.advanceTimersByTime(9000));
   expect(audio.volume).toBeCloseTo(10 ** (-4 / 20));
   audio.currentTime = 24;
@@ -2496,7 +2531,8 @@ test("crossfade starts the next queued track on the idle deck and hands it off",
     const incoming = idleAudio(container, outgoing);
     startDeckPlaying(outgoing, 100, 97);
 
-    await act(async () => fireEvent.timeUpdate(outgoing));
+    fireEvent.timeUpdate(outgoing);
+    await flushReactUpdates();
     expect(getStreamUrl).toHaveBeenCalledWith("song-2", null, "original");
     expect(incoming).toHaveAttribute("src", "/stream/song-2");
     expect(screen.getByTestId("current-song")).toHaveTextContent("song-1");
@@ -2546,12 +2582,13 @@ test.each([false, true])("crossfade with silence trimming %s sends one completio
     fireEvent.loadedMetadata(outgoing);
     fireEvent.playing(outgoing);
     fireEvent.timeUpdate(outgoing);
-    if (trim) await waitFor(() => expect(getSilenceAnalysis).toHaveBeenCalledWith("song-2", expect.any(Object)));
+    await waitFor(() => expect(getSilenceAnalysis.mock.calls.filter(([id]) => id === "song-2"))
+      .toEqual(trim ? expect.arrayContaining([["song-2", expect.any(Object)]]) : []));
 
     await act(async () => {
       jest.advanceTimersByTime(31_000);
       outgoing.currentTime = trim ? 157.2 : 177;
-      fireEvent.timeUpdate(outgoing);
+      outgoing.dispatchEvent(new Event("timeupdate"));
     });
     expect(incoming).toHaveAttribute("src", expect.stringMatching(/^\/api\/tracks\/song-3\/stream\?inspectionId=/));
     expect(screen.getByTestId("queue-index")).toHaveTextContent("1");
@@ -2560,10 +2597,10 @@ test.each([false, true])("crossfade with silence trimming %s sends one completio
     await act(async () => {
       if (trim) {
         outgoing.currentTime = 160.2;
-        fireEvent.timeUpdate(outgoing);
+        outgoing.dispatchEvent(new Event("timeupdate"));
       }
-      fireEvent.ended(outgoing);
-      fireEvent.ended(outgoing);
+      outgoing.dispatchEvent(new Event("ended"));
+      outgoing.dispatchEvent(new Event("ended"));
       jest.advanceTimersByTime(3500);
     });
     expect(screen.getByTestId("current-song")).toHaveTextContent("song-3");
@@ -2598,7 +2635,8 @@ test("reordering during crossfade keeps current progress and cancels the stale i
     const outgoing = activeAudio(container);
     const incoming = idleAudio(container, outgoing);
     startDeckPlaying(outgoing, 100, 97);
-    await act(async () => fireEvent.timeUpdate(outgoing));
+    fireEvent.timeUpdate(outgoing);
+    await flushReactUpdates();
     await act(async () => jest.advanceTimersByTime(1500));
     expect(incoming).toHaveAttribute("src", "/stream/song-2");
     const plays = HTMLMediaElement.prototype.play.mock.calls.length;
@@ -2655,7 +2693,8 @@ test("transition mode none never overlaps tracks even with a saved crossfade dur
     const outgoing = activeAudio(container);
     const incoming = idleAudio(container, outgoing);
     startDeckPlaying(outgoing, 100, 97);
-    await act(async () => fireEvent.timeUpdate(outgoing));
+    fireEvent.timeUpdate(outgoing);
+    await flushReactUpdates();
     // "none" never overlaps tracks, regardless of the saved crossfade duration.
     expect(incoming).not.toHaveAttribute("src");
     expect(outgoing.volume).toBe(1);
@@ -2669,12 +2708,10 @@ test("playlist queues honor their start index", async () => {
 
   fireEvent.click(screen.getByText("playlist"));
 
-  await waitFor(() => {
-    expect(screen.getByTestId("queue")).toHaveTextContent(
+  await waitFor(() => expect(screen.getByTestId("queue")).toHaveTextContent(
       "playlist-1,playlist-2"
-    );
-    expect(screen.getByTestId("queue-index")).toHaveTextContent("1");
-  });
+    ));
+  await waitFor(() => expect(screen.getByTestId("queue-index")).toHaveTextContent("1"));
 });
 
 
@@ -2684,10 +2721,8 @@ test("empty queues are ignored safely", async () => {
   fireEvent.click(screen.getByText("empty"));
   fireEvent.click(screen.getByText("next"));
 
-  await waitFor(() => {
-    expect(screen.getByTestId("queue")).toHaveTextContent("");
-    expect(screen.getByTestId("queue-index")).toHaveTextContent("-1");
-  });
+  await waitFor(() => expect(screen.getByTestId("queue")).toHaveTextContent(""));
+  await waitFor(() => expect(screen.getByTestId("queue-index")).toHaveTextContent("-1"));
 });
 
 
@@ -2814,10 +2849,10 @@ function streamingDeck(container, { position = 95, readyState = 2 } = {}) {
 }
 
 async function startAlbum() {
-  const rendered = renderPlayer();
+  const view = renderPlayer();
   fireEvent.click(screen.getByText("album-start"));
   await waitFor(() => expect(screen.getByTestId("is-playing")).toHaveTextContent("true"));
-  return rendered;
+  return view;
 }
 
 test("reconnects a stalled stream at the saved position without changing the queue", async () => {
@@ -2845,11 +2880,12 @@ test("reconnects a stalled stream at the saved position without changing the que
     expect(screen.getByTestId("current-time")).toHaveTextContent("95");
 
     // Recovery completes once the resumed play() settles.
-    await act(async () => fireEvent.loadedMetadata(audio));
+    fireEvent.loadedMetadata(audio);
+    await flushReactUpdates();
     expect(audio.currentTime).toBe(95);
     expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(plays + 1);
 
-    act(() => fireEvent.playing(audio));
+    fireEvent.playing(audio);
     expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
     expect(screen.getByTestId("unavailable")).toHaveTextContent("false");
     expect(screen.getByTestId("current-song")).toHaveTextContent("song-1");
@@ -2867,12 +2903,11 @@ test("reconnects a stalled stream at the saved position without changing the que
     expect(loads).toHaveLength(2);
     setSeekable(audio, false);
     audio.currentTime = 0;
-    await act(async () => {
-      fireEvent.loadedMetadata(audio);
-      fireEvent.canPlay(audio);
-    });
+    fireEvent.loadedMetadata(audio);
+    fireEvent.canPlay(audio);
+    await flushReactUpdates();
     expect(audio.currentTime).toBe(0);
-    act(() => fireEvent.playing(audio));
+    fireEvent.playing(audio);
     expect(screen.getByTestId("playback-message")).toHaveTextContent("restarted");
     expect(screen.getByTestId("queue-index")).toHaveTextContent("0");
   } finally {
@@ -2891,15 +2926,16 @@ test.each([false, true])("reloads the same URL and then a fresh stream with insp
   const original = audio.src;
   const originalId = new URL(original, window.location.origin).searchParams.get("inspectionId");
   expect(originalId).toBeTruthy();
-  if (inspect) await waitFor(() => expect(inspectAudioStream).toHaveBeenCalledWith("song-1", originalId, expect.any(AbortSignal)));
+  await waitFor(() => expect(inspectAudioStream.mock.calls)
+    .toEqual(inspect ? expect.arrayContaining([["song-1", originalId, expect.any(AbortSignal)]]) : []));
 
   jest.useFakeTimers();
   try {
-    act(() => fireEvent.waiting(audio));
+    fireEvent.waiting(audio);
     act(() => jest.advanceTimersByTime(3500));
     expect(loads).toEqual([original]);
 
-    act(() => fireEvent.error(audio));
+    fireEvent.error(audio);
     act(() => jest.advanceTimersByTime(1000));
     expect(loads).toHaveLength(2);
     const fresh = new URL(loads[1], window.location.origin);
@@ -2910,11 +2946,11 @@ test.each([false, true])("reloads the same URL and then a fresh stream with insp
     expect(fresh.searchParams.get("inspect")).toBe(inspect ? null : "false");
 
     audio.currentTime = 0;
-    await act(async () => fireEvent.loadedMetadata(audio));
+    fireEvent.loadedMetadata(audio);
+    await flushReactUpdates();
     expect(audio.currentTime).toBe(95);
     expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
-    if (inspect) expect(inspectAudioStream).toHaveBeenLastCalledWith("song-1", freshId, expect.any(AbortSignal));
-    else expect(inspectAudioStream).not.toHaveBeenCalled();
+    expect(inspectAudioStream.mock.lastCall).toEqual(inspect ? ["song-1", freshId, expect.any(AbortSignal)] : undefined);
   } finally {
     view.unmount();
     jest.useRealTimers();
@@ -2928,7 +2964,7 @@ test("retries network errors with backoff, then keeps the position for a manual 
 
   jest.useFakeTimers();
   try {
-    act(() => fireEvent.error(audio));
+    fireEvent.error(audio);
     expect(loads).toHaveLength(1);
     expect(screen.getByTestId("playback-message")).toHaveTextContent("Reconnecting");
     expect(screen.getByTestId("unavailable")).toHaveTextContent("false");
@@ -2937,14 +2973,14 @@ test("retries network errors with backoff, then keeps the position for a manual 
     Object.defineProperty(audio, "error", { configurable: true, value: { code: 4 } });
     for (const backoff of [1000, 2000, 4000, 8000]) {
       const attempts = loads.length;
-      act(() => fireEvent.error(audio));
+      fireEvent.error(audio);
       act(() => jest.advanceTimersByTime(backoff - 1));
       expect(loads).toHaveLength(attempts);
       act(() => jest.advanceTimersByTime(1));
       expect(loads).toHaveLength(attempts + 1);
     }
 
-    act(() => fireEvent.error(audio));
+    fireEvent.error(audio);
     expect(loads).toHaveLength(5);
     expect(screen.getByTestId("playback-message")).toHaveTextContent("Lost connection");
     expect(screen.getByTestId("unavailable")).toHaveTextContent("true");
@@ -2960,7 +2996,7 @@ test("retries network errors with backoff, then keeps the position for a manual 
   fireEvent.click(screen.getByText("toggle-play"));
   await waitFor(() => expect(loads).toHaveLength(6));
   audio.currentTime = 0;
-  act(() => fireEvent.loadedMetadata(audio));
+  fireEvent.loadedMetadata(audio);
   expect(audio.currentTime).toBe(95);
   expect(screen.getByTestId("current-song")).toHaveTextContent("song-1");
   expect(screen.getByTestId("queue-index")).toHaveTextContent("0");
@@ -3015,7 +3051,7 @@ test("pausing during a reconnect restores the position without resuming audio", 
     expect(screen.getByTestId("is-playing")).toHaveTextContent("false");
 
     audio.currentTime = 0;
-    act(() => fireEvent.loadedMetadata(audio));
+    fireEvent.loadedMetadata(audio);
     expect(audio.currentTime).toBe(95);
     expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(plays);
     expect(screen.getByTestId("playback-message")).toBeEmptyDOMElement();
@@ -3045,7 +3081,9 @@ test("remote preparation restores duplicate queue occurrences paused, waits for 
     const snapshot = { trackId: "song-1", exactPositionMs: 123456.789, playing: true, volume: .4,
       queueState: { entries: ["first", "repeat", "third"].map((occurrenceId, index) => ({
         occurrenceId, trackId: index === 2 ? "song-2" : "song-1", title: "Live set", artist: "DJ", album: "Mix", duration: 600,
-        resume: { type: "playlist", mediaId: "mix", title: "Mix", trackIndex: index + 3, trackCount: 9, occurrenceId: `playlist-${index}` },
+        ...(index === 0 ? { playlistId: "mix" } : index === 1 ? {
+          resume: { type: "playlist", mediaId: "mix", title: "Mix", trackIndex: index + 3, trackCount: 9, occurrenceId: `playlist-${index}` },
+        } : {}),
       })), index: 1, repeatOne: true, shuffle: true, shuffleMode: "smart", shuffleSeed: 42, albumAware: true,
         context: { type: "playlist", id: "mix", name: "Mix", coverArt: null } } };
     let complete = false;
@@ -3072,6 +3110,10 @@ test("remote preparation restores duplicate queue occurrences paused, waits for 
     expect(new Set(captured.queueState.entries.map((entry) => entry.occurrenceId)).size).toBe(3);
     expect(captured.queueState).toMatchObject({ index: 1, repeatOne: true, shuffle: true, shuffleMode: "smart", shuffleSeed: 42, albumAware: true });
     expect(captured.queueState.entries[1].resume).toEqual(snapshot.queueState.entries[1].resume);
+    expect(captured.queueState.entries[0].playlistId).toBe("mix");
+    expect(captured.queueState.entries[2].playlistId).toBeUndefined();
+    expect(captured.queueState.entries[2].resume).toBeUndefined();
+    expect(screen.getByTestId("active-playlist")).toHaveTextContent("mix");
     expect(captured.playing).toBe(false);
     HTMLMediaElement.prototype.play.mockImplementation(function () {
       Object.defineProperty(this, "paused", { configurable: true, value: false });
@@ -3179,8 +3221,10 @@ test("remote now-playing and transport controls reflect the selected device with
     const commandsSent = command.mock.calls.length;
     playback = { ...active, track: active.current_track, is_playing: true, revision: 2, queue: {
       ...checkpoint, repeatAll: true, shuffle: true, loopPlaylistId: "test-playlist",
+      context: { type: "playlist", id: "test-playlist", name: "Test playlist", coverArt: null },
       entries: [active.current_track, songs[1], songs[0]].map((track, index) => ({
         occurrenceId: `live-${index}`, trackId: track.id, title: track.title,
+        ...(index === 0 ? { playlistId: "test-playlist" } : {}),
       })),
     } };
     view.rerenderPlayer();
@@ -3188,6 +3232,13 @@ test("remote now-playing and transport controls reflect the selected device with
     expect(screen.getByTestId("queue").textContent).toBe("remote-song,song-2,song-1");
     expect(screen.getByTestId("repeat-mode")).toHaveTextContent("all");
     expect(screen.getByTestId("shuffle-enabled")).toHaveTextContent("true");
+    expect(screen.getByTestId("active-playlist")).toHaveTextContent("test-playlist");
+    const playlistPlayback = playback;
+    playback = { ...playlistPlayback, revision: 3, track: songs[1], queue: { ...playlistPlayback.queue, index: 1 } };
+    view.rerenderPlayer();
+    expect(screen.getByTestId("active-playlist")).toHaveTextContent("none");
+    playback = { ...playlistPlayback, revision: 4 };
+    view.rerenderPlayer();
     expect(command).toHaveBeenCalledTimes(commandsSent);
     const loopPlaylist = screen.getByRole("button", { name: "loop-only-playlist" });
     expect(loopPlaylist).toHaveAttribute("aria-pressed", "true");
@@ -3232,9 +3283,10 @@ test("disconnecting a remote command that is waiting for a local load leaves tha
     const paused = HTMLMediaElement.prototype.pause.mock.calls.length;
     const controller = new AbortController();
     const operation = adapter.command({ type: "SEEK", position_ms: 10000 }, controller.signal);
-    const cancelled = expect(operation).rejects.toThrow("cancelled");
-    await act(async () => { controller.abort(); });
-    await cancelled;
+    await Promise.all([
+      expect(operation).rejects.toThrow("cancelled"),
+      act(async () => { controller.abort(); }),
+    ]);
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledTimes(paused);
     expect(activeAudio(view.container)).toHaveAttribute("src", "/stream/song-1");
     await act(async () => { finishPlay(); });
@@ -3416,6 +3468,7 @@ test("starts at the chosen filtered and sorted playlist occurrence and rejects s
     expect(queue.entries.map(row => row.trackId)).toEqual(["same", "same"]);
     expect(new Set(queue.entries.map(row => row.occurrenceId)).size).toBe(2);
     expect(queue.context).toMatchObject({ id: playlist.id, type: "collection", playlistLoopId: playlist.id });
+    expect(queue.entries.map(row => row.playlistId)).toEqual([playlist.id, playlist.id]);
 
     getPlaylist.mockResolvedValueOnce({ ...playlist, entry: [entry[2], entry[1], entry[0], entry[3]] });
     await act(async () => { await expect(adapter.command(command)).rejects.toThrow(/playlist order changed/i); });

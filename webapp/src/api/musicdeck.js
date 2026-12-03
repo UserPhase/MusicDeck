@@ -1041,7 +1041,7 @@ export async function searchNavidrome(query, options = {}) {
 }
 
 export async function getPlaylists() {
-  const data = await request("/api/playlists");
+  const data = await request("/api/playlists", { cache: "no-store" });
   return (data.playlists || []).map(toPlaylist);
 }
 

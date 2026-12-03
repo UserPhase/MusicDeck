@@ -1,3 +1,4 @@
+import { queryLayoutElement } from "../../test-utils/domLayout";
 import { CastManager, loadCastSdk, supportsCast } from "./CastManager";
 import type { CastSdk, CastSession, CastMedia, CastContext, CastApi } from "./CastManager";
 import type { PlayableTrack } from "../audio/types";
@@ -229,14 +230,14 @@ test("unsupported browsers fail clearly without adding an external script", asyn
   Object.defineProperty(window, "isSecureContext", { configurable: true, value: false });
   expect(supportsCast()).toBe(false);
   await expect(loadCastSdk()).rejects.toThrow("supported Chromium browser");
-  expect(document.querySelector('script[src*="cast_sender"]')).toBeNull();
+  expect(queryLayoutElement(document, 'script[src*="cast_sender"]')).toBeNull();
 });
 
 test("Local-Only denies SDK initialization before a script or Google request can be created", async () => {
   setBrowserPrivacy({ localOnly: true, enforcedByEnvironment: false, allowMetadata: true, allowArtwork: true, allowImports: true,
     effective: { external: false, metadata: false, artwork: false, imports: false } });
   await expect(loadCastSdk()).rejects.toThrow("privacy policy");
-  expect(document.querySelector('script[src*="cast_sender"]')).toBeNull();
+  expect(queryLayoutElement(document, 'script[src*="cast_sender"]')).toBeNull();
 });
 
 test("the real CastManager feeds receiver completion into the existing queue store without starting local audio", async () => {
@@ -245,24 +246,24 @@ test("the real CastManager feeds receiver completion into the existing queue sto
   const localLoad = jest.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   const { manager, getMedia, updateMedia } = setup();
   const engine = new PlaybackEngine({ audioContext: null, transitionMode: "crossfade" });
-  const queue = renderHook(() => useQueueStore<PlayableTrack & { id: string }>(engine, {
+  const view = renderHook(() => useQueueStore<PlayableTrack & { id: string }>(engine, {
     toPlayable: (entry) => ({ ...entry.track, key: entry.entryId }),
   }));
   try {
     await manager.connect();
     await engine.setRemoteOutput(manager);
-    act(() => { queue.result.current.setQueue([track("a"), track("b")], 0, { autoplay: true }); });
+    act(() => { view.result.current.setQueue([track("a"), track("b")], 0, { autoplay: true }); });
     await waitFor(() => expect(getMedia().media.contentId).toContain("token=a"));
-    const firstOccurrence = queue.result.current.state.entries[0].entryId;
+    const firstOccurrence = view.result.current.state.entries[0].entryId;
     getMedia().playerState = "IDLE"; getMedia().idleReason = "FINISHED";
     await act(async () => { updateMedia(false); });
     await waitFor(() => expect(getMedia().media.contentId).toContain("token=b"));
-    expect(queue.result.current.state.currentIndex).toBe(1);
+    expect(view.result.current.state.currentIndex).toBe(1);
     expect(engine.getSnapshot().key).not.toBe(firstOccurrence);
     expect(engine.getSnapshot().mode).toBe("off");
     expect(localPlay).not.toHaveBeenCalled();
   } finally {
-    queue.unmount(); engine.destroy(); await manager.destroy();
+    view.unmount(); engine.destroy(); await manager.destroy();
     localPlay.mockRestore(); localPause.mockRestore(); localLoad.mockRestore();
   }
 });

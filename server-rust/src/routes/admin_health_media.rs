@@ -36,6 +36,8 @@ use crate::auth::RequireAdmin;
 use crate::catalog::CatalogService;
 use crate::error::ServerError;
 
+use super::health::music_root_writable;
+
 fn media_path_error_response(err: MediaPathError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
     (
@@ -478,15 +480,23 @@ async fn get_admin_acquisitions_summary_handler(
         .count();
 
     let config = state.config();
+    let music_root = Path::new(&config.music_root);
     let staging_root = canonical_staging_root(
         Path::new(&config.acquisition_tmp_dir),
-        Path::new(&config.music_root),
+        music_root,
     )
     .await?;
-    let bytes = if let Some(root) = staging_root {
-        staging_usage(&root, false).await.map_err(staging_error)?.1
+    let staging_bytes = if let Some(root) = staging_root {
+        directory_usage(&root, false).await.map_err(staging_error)?.1
     } else {
         0
+    };
+    let library_bytes = match music_library_bytes(music_root).await {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            tracing::warn!(error = %err, "Could not calculate music library size");
+            None
+        }
     };
 
     Ok((
@@ -497,9 +507,9 @@ async fn get_admin_acquisitions_summary_handler(
             "completedJobs": completed_jobs,
             "failedJobs": failed_jobs,
             "totalJobs": recent_jobs.len(),
-            "storageUsedBytes": bytes,
-            "tempStorageUsedBytes": bytes,
-            "musicRoot": state.config().music_root,
+            "storageUsedBytes": library_bytes,
+            "tempStorageUsedBytes": staging_bytes,
+            "musicRoot": config.music_root,
             "downloadDirectory": config.acquisition_tmp_dir,
             "maxConcurrentDownloads": 1,
             "autoScanLibrary": true,
@@ -580,7 +590,15 @@ async fn canonical_staging_root(
     Ok(Some(root))
 }
 
-fn staging_link(metadata: &std::fs::Metadata) -> bool {
+async fn music_library_bytes(root: &Path) -> std::io::Result<u64> {
+    match tokio::fs::canonicalize(root).await {
+        Ok(root) => Ok(directory_usage(&root, false).await?.1),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_filesystem_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -625,8 +643,8 @@ async fn cleanup_staging_usage(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        if metadata.is_dir() && !staging_link(&metadata) {
-            let (removed, reclaimed) = staging_usage(&path, true).await?;
+        if metadata.is_dir() && !is_filesystem_link(&metadata) {
+            let (removed, reclaimed) = directory_usage(&path, true).await?;
             files = files.saturating_add(removed);
             bytes = bytes.saturating_add(reclaimed);
         }
@@ -634,7 +652,7 @@ async fn cleanup_staging_usage(
     Ok((files, bytes))
 }
 
-async fn staging_usage(root: &Path, remove: bool) -> std::io::Result<(u64, u64)> {
+async fn directory_usage(root: &Path, remove: bool) -> std::io::Result<(u64, u64)> {
     let mut pending = vec![root.to_path_buf()];
     let mut dirs = Vec::new();
     let (mut files, mut bytes) = (0_u64, 0_u64);
@@ -661,7 +679,7 @@ async fn staging_usage(root: &Path, remove: bool) -> std::io::Result<(u64, u64)>
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err),
             };
-            if staging_link(&metadata) {
+            if is_filesystem_link(&metadata) {
                 continue;
             }
             if metadata.is_dir() {
@@ -699,9 +717,8 @@ async fn get_downloader_diagnostics_handler(State(state): State<AppState>, _admi
     let adapter = SpotDLDownloaderAdapter::new().with_saved_settings(state.db()).await;
     adapter.tool_paths().map_err(|err| ServerError::ServiceUnavailable(err.to_owned()))?;
     let music_root = state.config().music_root.clone();
-    let storage = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(music_root).is_ok());
     let (diag, runtime, writable) = tokio::join!(adapter.detect_binaries(), adapter.probe_runtime(),
-        tokio::time::timeout(std::time::Duration::from_secs(5), storage));
+        tokio::time::timeout(std::time::Duration::from_secs(5), music_root_writable(music_root)));
     let (conversion, python_dependencies, javascript_runtime) = runtime;
     let navidrome_configured = state.providers().get_primary().is_ok_and(|backend| backend.provider_type == "navidrome");
     let downloaders: Vec<Value> = vec![json!({
@@ -710,7 +727,7 @@ async fn get_downloader_diagnostics_handler(State(state): State<AppState>, _admi
         "diagnostics": diag,
         "checks": {
             "audioConversion": conversion, "pythonDependencies": python_dependencies,
-            "javascriptRuntime": javascript_runtime, "musicRootWritable": matches!(writable, Ok(Ok(true))),
+            "javascriptRuntime": javascript_runtime, "musicRootWritable": matches!(writable, Ok(true)),
             "navidromeConfigured": navidrome_configured,
         },
     })];
@@ -718,8 +735,64 @@ async fn get_downloader_diagnostics_handler(State(state): State<AppState>, _admi
 }
 
 #[cfg(test)]
-mod staging_tests {
+mod storage_tests {
     use super::*;
+    use crate::{AppConfig, auth::{SessionUser, UserRole}};
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn summary_reports_current_library_bytes_separately_from_staging() {
+        let storage = tempfile::tempdir().unwrap();
+        let music = storage.path().join("music");
+        let staging = storage.path().join("staging");
+        let album = music.join("Artist/Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        let original = album.join("Song.m4a");
+        std::fs::write(&original, [0; 31]).unwrap();
+        std::fs::write(album.join("cover.jpg"), [0; 17]).unwrap();
+        std::fs::write(album.join("Owned.flac"), [0; 97]).unwrap();
+        std::fs::write(staging.join("partial.webm"), [0; 23]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&staging, music.join("outside")).unwrap();
+
+        let state = AppState::new(AppConfig {
+            music_root: music.to_string_lossy().into_owned(),
+            acquisition_tmp_dir: staging.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        });
+        let admin = RequireAdmin {
+            user: SessionUser {
+                id: "admin".into(),
+                username: "admin".into(),
+                display_name: "Admin".into(),
+                role: UserRole::Admin,
+                avatar_ref: None,
+                avatar_url: None,
+                disabled: false,
+                is_master_admin: true,
+                external_search_enabled: false,
+                external_playback_enabled: false,
+                last_login_at: None,
+                last_playback_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            session_id: "fixture".into(),
+        };
+        let verify_size = async |expected| {
+            let response = get_admin_acquisitions_summary_handler(State(state.clone()), admin.clone()).await.unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let summary: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(summary["storageUsedBytes"], json!(expected));
+            assert_eq!(summary["tempStorageUsedBytes"], json!(23));
+        };
+        verify_size(145).await;
+        std::fs::remove_file(original).unwrap();
+        verify_size(114).await;
+        std::fs::write(album.join("Song.opus"), [0; 41]).unwrap();
+        verify_size(155).await;
+    }
 
     #[tokio::test]
     async fn staging_counts_and_cleanup_keep_active_inputs_and_skip_links() {
@@ -747,7 +820,7 @@ mod staging_tests {
         std::os::unix::fs::symlink(music.path(), root.join("spimp_finished").join("outside"))
             .unwrap();
 
-        assert_eq!(staging_usage(&root, false).await.unwrap().1, 153);
+        assert_eq!(directory_usage(&root, false).await.unwrap().1, 153);
         let completed = HashSet::from(["spimp_finished".to_owned(), "ordinary-folder".to_owned()]);
         assert_eq!(
             cleanup_staging_usage(&root, &completed).await.unwrap(),
@@ -757,7 +830,7 @@ mod staging_tests {
             cleanup_staging_usage(&root, &completed).await.unwrap(),
             (0, 0)
         );
-        assert_eq!(staging_usage(&root, false).await.unwrap().1, 133);
+        assert_eq!(directory_usage(&root, false).await.unwrap().1, 133);
         assert_eq!(tokio::fs::read(outside_file).await.unwrap(), [1, 2, 3]);
         assert!(
             canonical_staging_root(music.path(), music.path())

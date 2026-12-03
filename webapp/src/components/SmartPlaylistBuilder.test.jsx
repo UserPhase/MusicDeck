@@ -1,6 +1,7 @@
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import SmartPlaylistBuilder from "./SmartPlaylistBuilder";
-import { createSmartPlaylist, previewSmartPlaylist, saveMixPlaylist, updateSmartPlaylist, findSmartPlaylistSeeds } from "../api/musicdeck";
+import { createSmartPlaylist, previewSmartPlaylist, saveMixPlaylist, findSmartPlaylistSeeds } from "../api/musicdeck";
 
 jest.mock("../api/musicdeck", () => ({ createSmartPlaylist: jest.fn(), previewSmartPlaylist: jest.fn(), saveMixPlaylist: jest.fn(), updateSmartPlaylist: jest.fn(), findSmartPlaylistSeeds: jest.fn() }));
 const sample = { total: 18, available: 18, selectionToken: "a".repeat(64), tracks: [{ id: "one", title: "Night Drive", artist: "Neon", album: "After Hours" }], warning: null, refreshedAt: "2026-10-27T00:00:00Z" };
@@ -25,7 +26,7 @@ test("the 80s preset previews an inclusive year range and saves a fixed regular 
     { field: "era_year", operator: "greater_than", value: 1979 }, { field: "era_year", operator: "less_than", value: 1990 },
   ] }, expect.any(AbortSignal), expect.objectContaining({ size: 50, order: "variety" }));
   expect(screen.getByRole("checkbox", { name: /Keep this mix updated/ })).not.toBeChecked();
-  fireEvent.click(screen.getByRole("button", { name: "Save playlist" })); await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Save playlist" })); await flushReactUpdates();
   expect(saveMixPlaylist).toHaveBeenCalledWith(expect.objectContaining({ name: "80s party", selectionToken: sample.selectionToken }));
   expect(createSmartPlaylist).not.toHaveBeenCalled();
   expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ id: "mdpl_mix" }), "playlist");
@@ -34,7 +35,7 @@ test("the 80s preset previews an inclusive year range and saves a fixed regular 
 test("size and keep-updated are explicit and persist when saving a smart playlist", async () => {
   render(<SmartPlaylistBuilder />); era(); change("Playlist size", "25");
   fireEvent.click(screen.getByRole("checkbox", { name: /Keep this mix updated/ })); await tick();
-  fireEvent.click(screen.getByRole("button", { name: "Save smart playlist" })); await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Save smart playlist" })); await flushReactUpdates();
   expect(createSmartPlaylist).toHaveBeenCalledWith(expect.objectContaining({ options: expect.objectContaining({ size: 25, order: "variety" }) }));
   expect(saveMixPlaylist).not.toHaveBeenCalled();
 });

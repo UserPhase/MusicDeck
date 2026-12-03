@@ -23,6 +23,10 @@
 .folder-tree-symbol .nav-icon-playlist-placeholder { display: grid; width: 40px; height: 40px; place-items: center; border-radius: 4px; background: var(--card-hover); }
 .folder-playlist-name, .folder-playlist-meta > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-playlist-name { font-size: 13px; font-weight: 600; }
+.folder-playlist-title { display: flex; align-items: center; gap: var(--space-1); }
+.folder-playlist-title .folder-playlist-name { min-width: 0; }
+.sidebar-playlist-indicator { display: flex; flex: none; }
+.is-playback-source :is(.folder-playlist-name, .nav-label, .playlist-search-match) { color: var(--accent-text); }
 .folder-playlist-meta { display: flex; align-items: center; gap: var(--space-1); margin-top: var(--space-1); font-size: 11px; color: var(--text-muted); }
 .folder-playlist-meta svg { flex: none; color: var(--accent-text, var(--accent)); }
 .folder-toggle { display: flex; align-items: center; flex: 1; min-width: 0; gap: var(--space-2); background: none; border: 0; color: var(--text, #ddd); padding: var(--space-2) 0; font: inherit; cursor: pointer; text-align: left; }

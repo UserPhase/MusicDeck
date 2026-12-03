@@ -1,3 +1,4 @@
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import LoudnessScanControl from "./LoudnessScanControl";
 import { getLoudnessScan, startLoudnessScan } from "../api/musicdeck";
@@ -11,7 +12,7 @@ test("keeps tracking an existing scan when normalization is disabled without all
   try {
     getLoudnessScan.mockResolvedValue(running);
     render(<LoudnessScanControl disabled />);
-    await act(async () => {});
+    await flushReactUpdates();
     expect(screen.getByRole("button", { name: "Scanning..." })).toBeDisabled();
     expect(screen.getByText(/Normalization is off for your account/)).toBeInTheDocument();
     getLoudnessScan.mockResolvedValue({ ...running, status: "completed", completedTracks: 12 });
@@ -29,10 +30,10 @@ test("starts a background scan, disables duplicate starts and polls to completio
   try {
     startLoudnessScan.mockResolvedValue(running);
     render(<LoudnessScanControl />);
-    await act(async () => {});
+    await flushReactUpdates();
     getLoudnessScan.mockResolvedValue(running);
     fireEvent.click(screen.getByRole("button", { name: "Scan all tracks" }));
-    await act(async () => {});
+    await flushReactUpdates();
     expect(startLoudnessScan).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Scanning..." })).toBeDisabled();
     expect(screen.getByRole("progressbar")).toHaveAttribute("value", "3");

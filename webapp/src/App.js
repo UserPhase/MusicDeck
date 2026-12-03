@@ -16,6 +16,8 @@ import {
 } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { artistOverviewQueryClient } from "./api/artistOverviewQuery";
+import { refreshPlaylistsOnFocus } from "./services/playlists/playlistInvalidation";
+import DesktopPlaybackBridge from "./components/desktop/DesktopPlaybackBridge";
 import {
   getUserSettings,
   USER_SETTINGS_CHANGED_EVENT,
@@ -68,7 +70,6 @@ import DesktopUpdateBanner from "./components/desktop/DesktopUpdateBanner";
 import {
   isDesktopRuntime,
   subscribeDesktopRuntimeEvents,
-  syncDesktopPlaybackState,
 } from "./services/desktop/desktopRuntime";
 
 const AdminTopBar = lazy(() => import("./components/admin/AdminTopBar"));
@@ -129,12 +130,11 @@ function AdminLayout() {
 
 function AuthenticatedApp() {
   const downloadSync = useAutoDownloadSync(true);
+  useEffect(refreshPlaylistsOnFocus, []);
   const location = useLocation();
   const {
     activeSidebar,
     setActiveSidebar,
-    currentSong,
-    isPlaying,
     togglePlay,
     nextSong,
     previousSong,
@@ -253,27 +253,9 @@ function AuthenticatedApp() {
     onOpenPalette: () => setIsCommandPaletteOpen(true),
   });
 
-  useEffect(() => {
-    void syncDesktopPlaybackState({
-      title: currentSong?.title || null,
-      artist: currentSong?.artist || null,
-      isPlaying: Boolean(currentSong && isPlaying),
-    });
-  }, [currentSong, isPlaying]);
-
-  useEffect(() => {
-    return subscribeDesktopRuntimeEvents({
-      onMediaControl: (action) => {
-        if (action === "toggle-play") togglePlay?.();
-        else if (action === "next") nextSong?.();
-        else if (action === "previous") previousSong?.();
-        else if (action === "mute") toggleMute();
-      },
-    });
-  }, [nextSong, previousSong, toggleMute, togglePlay]);
-
   return (
     <>
+      {isDesktopRuntime() && <DesktopPlaybackBridge onMute={toggleMute} />}
       {!isAdminRoute && <AmbientBackground />}
       <PartyHostBridge />
       <CustomCssStyle />
@@ -367,12 +349,15 @@ function AppContent() {
 
   if (!isAuthenticated) {
     return (
-      <Routes>
-        <Route path="/login" element={<Login />} />
-        <Route path="/playlist-share" element={<Login redirectTo="/playlist-share" />} />
-        <Route path="/downloads" element={<><DownloadsView /><Player /></>} />
-        <Route path="*" element={<Navigate to={navigator.onLine === false ? "/downloads" : "/login"} replace />} />
-      </Routes>
+      <>
+        {isDesktopRuntime() && <DesktopPlaybackBridge />}
+        <Routes>
+          <Route path="/login" element={<Login />} />
+          <Route path="/playlist-share" element={<Login redirectTo="/playlist-share" />} />
+          <Route path="/downloads" element={<><DownloadsView /><Player /></>} />
+          <Route path="*" element={<Navigate to={navigator.onLine === false ? "/downloads" : "/login"} replace />} />
+        </Routes>
+      </>
     );
   }
 

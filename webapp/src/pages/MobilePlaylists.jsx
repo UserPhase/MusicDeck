@@ -33,11 +33,14 @@ function usePlaylistRanks(sort) {
         if (!signal.aborted) setOrder({ sort, error: "Could not load this playlist order." });
       }
     }
-    const event = sort === "recent" ? LISTENING_ACTIVITY_CHANGED_EVENT : "playlistOrganizationChanged";
+    const events = ["playlistsChanged", sort === "recent" ? LISTENING_ACTIVITY_CHANGED_EVENT : "playlistOrganizationChanged"];
     setOrder(null);
     void load();
-    window.addEventListener(event, load);
-    return () => { pending?.abort(); window.removeEventListener(event, load); };
+    for (const event of events) window.addEventListener(event, load);
+    return () => {
+      pending?.abort();
+      for (const event of events) window.removeEventListener(event, load);
+    };
   }, [sort]);
   return order?.sort === sort ? order : null;
 }

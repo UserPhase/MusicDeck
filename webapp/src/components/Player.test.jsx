@@ -1,3 +1,4 @@
+import { closestLayoutElement, queryLayoutElement } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -191,17 +192,17 @@ test("audio quality sits beside the song title and devices sit beside Queue with
   const { container } = render(<MemoryRouter><RemoteSessionContext.Provider value={null}><CastContext.Provider value={cast}>
     <Player />
   </CastContext.Provider></RemoteSessionContext.Provider></MemoryRouter>);
-  const right = container.querySelector(".player-right");
+  const right = queryLayoutElement(container, ".player-right");
   expect(right).toContainElement(screen.getByRole("button", { name: "Open queue sidebar" }));
   const controls = within(screen.getByRole("group", { name: "Playback devices" }));
   expect(right).toContainElement(controls.getByRole("button", { name: "Choose playback device" }));
-  expect(container.querySelector(".now-title")).toContainElement(screen.getByRole("button", { name: /Audio quality/ }));
+  expect(queryLayoutElement(container, ".now-title")).toContainElement(screen.getByRole("button", { name: /Audio quality/ }));
   expect(right).not.toContainElement(screen.getByRole("button", { name: /Audio quality/ }));
-  expect(container.querySelector(".now-title")).not.toContainElement(screen.getByRole("button", { name: "Choose playback device" }));
+  expect(queryLayoutElement(container, ".now-title")).not.toContainElement(screen.getByRole("button", { name: "Choose playback device" }));
   expect(screen.queryByRole("button", { name: "Cast to a speaker" })).not.toBeInTheDocument();
   fireEvent.click(controls.getByRole("button", { name: "Choose playback device" }));
   const dialog = screen.getByRole("dialog", { name: "Choose where it plays." });
-  expect(dialog.closest(".remote-device-backdrop")).toBeInTheDocument();
+  expect(closestLayoutElement(dialog, ".remote-device-backdrop")).toBeInTheDocument();
   expect(within(dialog).getByRole("button", { name: "Cast to a speaker" })).toBeInTheDocument();
   expect(cast.connect).not.toHaveBeenCalled();
 });
@@ -214,7 +215,7 @@ test("the mobile player exposes the device picker beside Now Playing", () => {
     <Player mobile />
   </CastContext.Provider></MemoryRouter>);
   const picker = screen.getByRole("button", { name: "Choose playback device" });
-  expect(container.querySelector(".player-audio-tools-mobile")).toContainElement(picker);
+  expect(queryLayoutElement(container, ".player-audio-tools-mobile")).toContainElement(picker);
   fireEvent.click(picker);
   expect(screen.getByRole("dialog", { name: "Choose where it plays." })).toBeInTheDocument();
 });

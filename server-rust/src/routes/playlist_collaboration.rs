@@ -319,7 +319,10 @@ async fn post_organization_operation_handler(
     };
 
     match org.organize(&auth.user, body.revision, body.operation).await {
-        Ok(tree) => with_no_store(Json(tree).into_response()),
+        Ok(tree) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            with_no_store(Json(tree).into_response())
+        }
         Err(err) => map_org_error(err),
     }
 }
@@ -397,6 +400,7 @@ async fn execute_playlist_command_handler(
         .await
     {
         Ok(result) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
             let hydrated = playlists.get(&playlist_id, &auth.user).await.ok().flatten();
             with_no_store(
                 Json(json!({
@@ -453,6 +457,7 @@ async fn reverse_playlist_command_handler(
         .await
     {
         Ok(result) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
             let playlist_id = result
                 .command
                 .as_ref()
@@ -616,7 +621,10 @@ async fn put_playlist_sharing_handler(
         )
         .await
     {
-        Ok(snap) => with_no_store(Json(snap).into_response()),
+        Ok(snap) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            with_no_store(Json(snap).into_response())
+        }
         Err(err) => map_collab_error(err),
     }
 }
@@ -718,6 +726,7 @@ async fn resolve_share_link_handler(
 
     match collab.resolve_link(&auth.user, &body.token).await {
         Ok(playlist_id) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
             with_no_store(Json(json!({ "playlistId": playlist_id })).into_response())
         }
         Err(err) => map_collab_error(err),
@@ -760,6 +769,7 @@ async fn collaborative_edit_tracks_handler(
         .await
     {
         Ok(result) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
             let hydrated = playlists.get(&playlist_id, &auth.user).await.ok().flatten();
             with_no_store(
                 Json(json!({

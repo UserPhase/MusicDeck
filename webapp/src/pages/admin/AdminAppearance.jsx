@@ -16,6 +16,7 @@ import {
   splitBrandName,
   useBranding,
 } from "../../context/BrandingContext";
+import BrandMark from "../../components/BrandMark";
 
 // Mirrors the server-side limit in config-routes.ts.
 const APP_NAME_MAX_LENGTH = 40;
@@ -119,9 +120,10 @@ function AdminAppearanceBranding() {
         <div className="admin-brand-preview" aria-hidden="true">
           <span className="admin-brand-preview-label">Preview</span>
           <span className="logo admin-brand-preview-mark">
-            {splitBrandName(trimmed || DEFAULT_APP_NAME).map((part, index) => (
+            <BrandMark />
+            <span className="brand-name">{splitBrandName(trimmed || DEFAULT_APP_NAME).map((part, index) => (
               index === 0 ? part : part && <span key="accent">{part}</span>
-            ))}
+            ))}</span>
           </span>
         </div>
 

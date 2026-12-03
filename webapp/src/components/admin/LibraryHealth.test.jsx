@@ -1,3 +1,5 @@
+import { adjacentLayoutElement } from "../../test-utils/domLayout";
+import { flushReactUpdates } from "../../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import LibraryHealth from "./LibraryHealth";
@@ -44,7 +46,7 @@ test("renders the latest report with summary, issues and repair actions", async 
   render(<LibraryHealth />);
 
   expect(await screen.findByRole("heading", { name: "Library health check" })).toBeInTheDocument();
-  expect(screen.getByText("Orphaned track records").nextSibling).toHaveTextContent("3");
+  expect(adjacentLayoutElement(screen.getByText("Orphaned track records"), "next")).toHaveTextContent("3");
   expect(screen.getByRole("table", { name: "Library issues" })).toHaveTextContent("No Cover");
   expect(screen.getByText("Orphaned record")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Re-scan Artwork" })).toBeEnabled();
@@ -61,7 +63,7 @@ test("starts a first check automatically and polls progress until it completes",
   startAdminHealthScan.mockResolvedValue({ started: true, status: status({ state: "running", phase: "listing", processed: 0, total: 0, report: null }) });
 
   render(<LibraryHealth />);
-  await act(async () => {});
+  await flushReactUpdates();
   expect(startAdminHealthScan).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("progressbar", { name: "Health check progress" })).toHaveAttribute("aria-valuenow", "0");
 
@@ -82,7 +84,7 @@ test("keeps polling with a clear warning when the connection drops", async () =>
     .mockResolvedValueOnce(status());
 
   render(<LibraryHealth />);
-  await act(async () => {});
+  await flushReactUpdates();
   await act(async () => { jest.advanceTimersByTime(1000); });
   expect(screen.getByText(/Can't reach MusicDeck.*continues on the server/)).toBeInTheDocument();
 
@@ -112,12 +114,13 @@ test("prune needs confirmation, then reports what was removed", async () => {
   pruneOrphanedTracks.mockResolvedValue({ started: true, status: status({ id: "health-2", state: "running", phase: "listing" }) });
 
   render(<LibraryHealth />);
-  await act(async () => {});
+  await flushReactUpdates();
   fireEvent.click(screen.getByRole("button", { name: "Prune Orphaned Tracks (3)" }));
   expect(pruneOrphanedTracks).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   fireEvent.click(screen.getByRole("button", { name: "Prune Orphaned Tracks (3)" }));
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Confirm prune" })); });
+  fireEvent.click(screen.getByRole("button", { name: "Confirm prune" }));
+  await flushReactUpdates();
   expect(pruneOrphanedTracks).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("progressbar")).toBeInTheDocument();
 

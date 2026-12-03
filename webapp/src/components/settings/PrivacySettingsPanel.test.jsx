@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { flushReactUpdates } from "../../test-utils/flushReactUpdates";
+import { fireEvent, render, screen } from "@testing-library/react";
 import PrivacySettingsPanel from "./PrivacySettingsPanel";
 
 let mockRole = "admin";
@@ -14,7 +15,8 @@ afterEach(() => jest.restoreAllMocks());
 test("saves the complete policy without optimistically changing a switch", async () => {
   render(<PrivacySettingsPanel />);
   const control = screen.getByRole("checkbox", { name: "Enable Local-Only Mode" });
-  await act(async () => { fireEvent.click(control); });
+  fireEvent.click(control);
+  await flushReactUpdates();
   expect(mockPrivacy.save).toHaveBeenCalledWith({ localOnly: true, allowMetadata: true, allowImports: true, allowArtwork: true });
   expect(control).not.toBeChecked();
   expect(screen.getByRole("status")).toHaveTextContent("Server privacy policy saved");
@@ -43,7 +45,8 @@ test("a failed save reports the error rather than a success message", async () =
   jest.spyOn(console, "error").mockImplementation(() => {});
   mockPrivacy.save.mockRejectedValue(new Error("Permission denied"));
   render(<PrivacySettingsPanel />);
-  await act(async () => { fireEvent.click(screen.getByRole("checkbox", { name: "Enable Local-Only Mode" })); });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Enable Local-Only Mode" }));
+  await flushReactUpdates();
   expect(screen.getByRole("alert")).toHaveTextContent("Permission denied");
   expect(screen.queryByText(/Server privacy policy saved/)).not.toBeInTheDocument();
 });

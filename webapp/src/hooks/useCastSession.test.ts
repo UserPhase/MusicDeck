@@ -14,9 +14,9 @@ function setup(allowed = true) {
   const release = jest.spyOn(engine, "releaseRemoteOutput").mockResolvedValue();
   const connect = jest.spyOn(CastManager.prototype, "connect").mockResolvedValue();
   const disconnect = jest.spyOn(CastManager.prototype, "disconnect").mockResolvedValue();
-  const result = renderHook(({ owner, policy }: { owner: string | null; policy: boolean }) => useCastSession(engine, owner, policy),
+  const view = renderHook(({ owner, policy }: { owner: string | null; policy: boolean }) => useCastSession(engine, owner, policy),
     { initialProps: { owner: "user", policy: allowed } });
-  return { engine, attach, release, connect, disconnect, ...result };
+  return { engine, attach, release, connect, disconnect, ...view };
 }
 test("connecting attaches the remote engine output, and stopping restores only a paused local deck", async () => {
   const current = setup();

@@ -33,7 +33,7 @@ export function subscribeVisualActivity(listener: () => void): () => void {
 /** Refresh promptly on return, with an optional slower cadence for background work. */
 export function startVisualPolling(
   refresh: () => void,
-  intervalMs: number,
+  intervalMs: number | undefined,
   { immediate = true, refreshOnWindowFocus = false, backgroundIntervalMs }: {
     immediate?: boolean;
     refreshOnWindowFocus?: boolean;

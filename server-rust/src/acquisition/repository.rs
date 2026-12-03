@@ -728,6 +728,7 @@ pub struct SpotifyPlaylistImportService {
     db: Option<DbPool>,
     jobs: Arc<RwLock<HashMap<String, ImportJob>>>,
     library: Option<AcquisitionLibrary>,
+    remote_hub: Option<crate::remote::RemoteControlHub>,
 }
 
 impl std::fmt::Debug for SpotifyPlaylistImportService {
@@ -744,6 +745,7 @@ impl SpotifyPlaylistImportService {
             db,
             jobs: Arc::new(RwLock::new(HashMap::new())),
             library: None,
+            remote_hub: None,
         }
     }
 
@@ -754,6 +756,11 @@ impl SpotifyPlaylistImportService {
         providers: BackendRegistry,
     ) -> Self {
         self.library = Some(AcquisitionLibrary { config, providers });
+        self
+    }
+
+    pub(crate) fn with_remote_hub(mut self, hub: crate::remote::RemoteControlHub) -> Self {
+        self.remote_hub = Some(hub);
         self
     }
 
@@ -1587,7 +1594,11 @@ impl SpotifyPlaylistImportService {
                     })
                     .await;
                 self.complete_playlist_intent(repo, record, context, provider)
-                    .await
+                    .await?;
+                if let Some(hub) = &self.remote_hub {
+                    hub.playlists_changed(&record.job.user_id);
+                }
+                Ok(())
             },
         )
         .await

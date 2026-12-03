@@ -440,6 +440,7 @@ async fn snapshot_smart_playlist_handler(
         _ => created,
     };
 
+    state.remote_hub().playlists_changed(&auth.user.id);
     (
         StatusCode::CREATED,
         Json(json!({
@@ -515,7 +516,10 @@ async fn create_smart_playlist_handler(
     }
 
     match load_owned_definition(db, &id, &auth.user.id).await {
-        Ok(Some(def)) => (StatusCode::CREATED, Json(json!({ "playlist": def }))).into_response(),
+        Ok(Some(def)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            (StatusCode::CREATED, Json(json!({ "playlist": def }))).into_response()
+        }
         Ok(None) => map_smart_error(SmartPlaylistError::NotFound),
         Err(err) => map_smart_error(err),
     }
@@ -608,7 +612,10 @@ async fn update_smart_playlist_handler(
     }
 
     match load_owned_definition(db, &id, &auth.user.id).await {
-        Ok(Some(def)) => Json(json!({ "playlist": def })).into_response(),
+        Ok(Some(def)) => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            Json(json!({ "playlist": def })).into_response()
+        }
         Ok(None) => map_smart_error(SmartPlaylistError::NotFound),
         Err(err) => map_smart_error(err),
     }
@@ -630,7 +637,10 @@ async fn delete_smart_playlist_handler(
         .execute(db.inner())
         .await
     {
-        Ok(res) if res.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(res) if res.rows_affected() > 0 => {
+            state.remote_hub().playlists_changed(&auth.user.id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(_) => map_smart_error(SmartPlaylistError::NotFound),
         Err(err) => map_smart_error(SmartPlaylistError::Sqlx(err)),
     }

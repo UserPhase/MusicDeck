@@ -1,3 +1,4 @@
+import { adjacentLayoutElement, closestLayoutElement, queryLayoutElement } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
@@ -565,11 +566,11 @@ test("keeps mobile playlist controls, search and virtual row labels compact", as
   expect(within(grid).queryByRole("columnheader")).not.toBeInTheDocument();
   expect(within(grid).queryByText("1:39")).not.toBeInTheDocument();
   expect(within(grid).getByRole("button", { name: "More options for First" })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Share playlist" }).querySelector("svg")).toBeInTheDocument();
+  expect(queryLayoutElement(screen.getByRole("button", { name: "Share playlist" }), "svg")).toBeInTheDocument();
 
   const search = screen.getByRole("button", { name: "Search this playlist" });
-  const tools = search.closest(".playlist-track-tools");
-  expect(tools.nextElementSibling).toBe(grid);
+  const tools = closestLayoutElement(search, ".playlist-track-tools");
+  expect(adjacentLayoutElement(tools, "next")).toBe(grid);
   expect(within(tools).getByRole("button", { name: "Sort tracks: Custom order" })).toBeInTheDocument();
   fireEvent.click(search);
   fireEvent.change(screen.getByRole("searchbox", { name: "Search this playlist" }), { target: { value: "First" } });

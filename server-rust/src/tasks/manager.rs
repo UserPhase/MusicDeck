@@ -1620,7 +1620,6 @@ impl TaskManager {
     }
 
     /// Cancels a non-terminal task, triggering its [`CancellationToken`].
-
     pub async fn cancel(&self, id: &str) -> Result<Task, TaskError> {
         let pool = self.db.as_ref().ok_or(TaskError::NotFound)?;
         let mut tx = pool

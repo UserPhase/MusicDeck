@@ -1,3 +1,4 @@
+import { queryLayoutElement } from "../test-utils/domLayout";
 import {
   fireEvent,
   render,
@@ -78,7 +79,7 @@ test("falls back to the placeholder without artwork or on a failed load", () => 
   );
 
   expect(
-    container.querySelector(".playlist-cover-icon")
+    queryLayoutElement(container, ".playlist-cover-icon")
   ).toBeInTheDocument();
 
   rerender(
@@ -90,6 +91,6 @@ test("falls back to the placeholder without artwork or on a failed load", () => 
   fireEvent.error(screen.getByAltText("Broken cover"));
 
   expect(
-    container.querySelector(".playlist-cover-icon")
+    queryLayoutElement(container, ".playlist-cover-icon")
   ).toBeInTheDocument();
 });

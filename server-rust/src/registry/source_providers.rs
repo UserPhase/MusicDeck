@@ -1061,7 +1061,7 @@ impl SourceProviderRegistry {
             .read()
             .ok()
             .and_then(|g| g.iter().find(|p| p.id() == stored.provider_id).cloned())
-            .ok_or_else(|| SourceUnavailableError::default())?;
+            .ok_or_else(SourceUnavailableError::default)?;
 
         let mut internal_source = stored.source;
         internal_source.id = stored.provider_source_id;

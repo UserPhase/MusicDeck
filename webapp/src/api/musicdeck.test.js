@@ -262,9 +262,9 @@ test("stalled playback-report requests abort after 15 seconds without leaking ti
     options.signal.addEventListener("abort", () => reject(new DOMException("Timed out", "AbortError")));
   }));
   try {
-    const assertion = expect(reportPlaybackSession({ finished: false })).rejects.toMatchObject({ name: "AbortError" });
+    const request = reportPlaybackSession({ finished: false });
     jest.advanceTimersByTime(15_000);
-    await assertion;
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
     expect(jest.getTimerCount()).toBe(0);
   } finally {
     jest.useRealTimers();

@@ -1399,7 +1399,7 @@ struct PlaylistSuggestion {
 }
 
 fn pick_playlist_suggestions(mut candidates: Vec<PlaylistSuggestion>, limit: usize) -> Vec<Value> {
-    candidates.sort_by(|a, b| b.score.cmp(&a.score));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.score));
     let mut selected = Vec::new();
     let mut seen_keys = HashSet::new();
     let mut seen_isrcs = HashSet::new();

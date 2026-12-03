@@ -20,25 +20,25 @@ test("persists query, tag filters, page and sort atomically per account and rout
 });
 
 test("functional filter updates survive remount and notify subscribers without losing other fields", () => {
-  const hook = renderHook(() => useViewStateValue("/view-filter-test", "filters", { favoritesOnly: false }));
-  act(() => hook.result.current[1]((value) => ({ ...value, favoritesOnly: true })));
-  hook.unmount();
-  const remount = renderHook(() => useViewStateValue("/view-filter-test", "filters", { favoritesOnly: false }));
-  expect(remount.result.current[0]).toEqual({ favoritesOnly: true });
+  const view = renderHook(() => useViewStateValue("/view-filter-test", "filters", { favoritesOnly: false }));
+  act(() => view.result.current[1]((value) => ({ ...value, favoritesOnly: true })));
+  view.unmount();
+  const { result } = renderHook(() => useViewStateValue("/view-filter-test", "filters", { favoritesOnly: false }));
+  expect(result.current[0]).toEqual({ favoritesOnly: true });
 });
 
 test("cross-tab updates are validated and storage failures are explicitly logged", () => {
-  const hook = renderHook(() => useViewStateStore("view-tab-test", "/explore"));
+  const view = renderHook(() => useViewStateStore("view-tab-test", "/explore"));
   act(() => window.dispatchEvent(new StorageEvent("storage", {
     key: "musicdeck:view-state:v1:view-tab-test", newValue: JSON.stringify({ "/explore": { scrollPosition: 2123, filters: { tags: ["Ambient", "Live"] } } }),
   })));
-  expect(hook.result.current.scrollPosition).toBe(2123);
-  expect(hook.result.current.filters).toEqual({ tags: ["Ambient", "Live"] });
+  expect(view.result.current.scrollPosition).toBe(2123);
+  expect(view.result.current.filters).toEqual({ tags: ["Ambient", "Live"] });
   const log = jest.spyOn(console, "error").mockImplementation(() => {});
   act(() => window.dispatchEvent(new StorageEvent("storage", {
     key: "musicdeck:view-state:v1:view-tab-test", newValue: JSON.stringify({ "/explore": { scrollPosition: -4 } }),
   })));
-  expect(hook.result.current.scrollPosition).toBe(2123);
+  expect(view.result.current.scrollPosition).toBe(2123);
   expect(log).toHaveBeenCalledWith("Could not synchronize browsing state:", expect.any(Error));
   log.mockRestore();
 });

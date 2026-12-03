@@ -50,7 +50,7 @@ export function queueStorageError(error: unknown): string {
 export function sanitizeQueueTrack(input: { id: string | number }): PersistedQueueTrack {
   const value = input as { id: string | number; [key: string]: unknown };
   const track: PersistedQueueTrack = { id: String(value.id) };
-  for (const field of ["title", "artist", "album", "artistId", "albumId", "coverArt", "provider", "albumPlaybackId", "playlistItemId", "tastePlaylistId"])
+  for (const field of ["title", "artist", "album", "artistId", "albumId", "coverArt", "provider", "albumPlaybackId", "playlistItemId", "tastePlaylistId", "sourcePlaylistId"])
     if (typeof value[field] === "string") track[field] = (value[field] as string).slice(0, 1000);
   const credits = normalizeArtistCredits(value.artistCredits);
   if (credits.length) track.artistCredits = credits.map(({ id, name }) => ({

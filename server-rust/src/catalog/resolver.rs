@@ -569,7 +569,7 @@ impl SourceResolver {
                 continue;
             }
             let metadata = if device_download {
-                self.download_source_audio(&source, &provider).await
+                self.download_source_audio(source, provider).await
             } else { None };
             let bitrate = if device_download {
                 device_bitrate_cap(key.max_bit_rate, metadata.as_ref())

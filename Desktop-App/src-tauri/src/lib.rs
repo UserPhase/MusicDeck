@@ -1,5 +1,7 @@
 pub mod config;
 pub mod proxy;
+#[cfg(target_os = "windows")]
+mod taskbar;
 mod updater;
 
 use config::{candidate_server_urls, load_config, DesktopConfig, DesktopConnection};
@@ -91,10 +93,14 @@ struct PublicConfigPayload {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn emit_media_control(app: &AppHandle, action: &str) {
+    let _ = app.emit("desktop://media-control", serde_json::json!({ "action": action }));
 }
 
 #[tauri::command]
@@ -414,6 +420,8 @@ fn desktop_update_playback(app: AppHandle, status: PlaybackStatusPayload) -> Res
 
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_title(&window_title);
+        #[cfg(target_os = "windows")]
+        taskbar::update_playback(&window, status.is_playing);
     }
 
     if let Some(tray) = app.tray_by_id("main-tray") {
@@ -471,6 +479,11 @@ fn desktop_window_action(app: AppHandle, action: String) -> Result<(), String> {
 }
 
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
+    let tray_id = "main-tray";
+    if app.tray_by_id(tray_id).is_some() {
+        return Ok(());
+    }
+
     let show_item = MenuItem::with_id(app, "show", "Open MusicDeck", true, None::<&str>)?;
     let separator_top = PredefinedMenuItem::separator(app)?;
     let play_pause_item =
@@ -511,19 +524,17 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
 
-    let mut builder = TrayIconBuilder::with_id("main-tray")
+    let builder = TrayIconBuilder::with_id(tray_id)
         .menu(&menu)
         .tooltip("MusicDeck")
+        .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => {
                 show_main_window(app);
             }
             "toggle-play" | "next" | "previous" => {
-                let _ = app.emit(
-                    "desktop://media-control",
-                    serde_json::json!({ "action": event.id().as_ref() }),
-                );
+                emit_media_control(app, event.id().as_ref());
             }
             "server-settings" => {
                 show_main_window(app);
@@ -552,10 +563,6 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
-
     builder.build(app)?;
     Ok(())
 }
@@ -563,6 +570,9 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -596,10 +606,14 @@ pub fn run() {
 
             setup_system_tray(app.handle())?;
 
-            if start_minimized {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
+            #[cfg(target_os = "windows")]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = taskbar::attach(&window) {
+                    eprintln!("Could not install Windows taskbar controls: {error}");
                 }
+            }
+            if !start_minimized {
+                show_main_window(app.handle());
             }
 
             Ok(())

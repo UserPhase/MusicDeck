@@ -160,6 +160,7 @@ export interface PlayerContextValue {
   likedSongIds: Set<string>;
   isCurrentSongLiked: boolean;
   playbackContext: PlaybackContextInfo | null;
+  activePlaylistId: string | null;
   isPreview: boolean;
   isShuffleEnabled: boolean;
   shuffleMode: ShuffleMode;
@@ -431,6 +432,18 @@ function randomValues(count: number): number[] {
 function sameSongId(a: Song | null | undefined, b: Song | null | undefined): boolean {
   return a?.id != null && b?.id != null && String(a.id) === String(b.id);
 }
+
+function sourcePlaylistIdFor(track: Song | null | undefined): string | null {
+  if (track?.autoplayGenerated) return null;
+  const id = track?.sourcePlaylistId ?? track?.tastePlaylistId;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+function remotePlaylistIdFor(entry: RemotePlaybackSnapshot["queueState"]["entries"][number] | undefined) {
+  const resume = entry?.resume;
+  return entry?.playlistId ?? (isMediaResumeContext(resume) && resume.type === "playlist" ? resume.mediaId : null);
+}
+
 function playlistIdFor(context: PlaybackContextInfo | null, track?: Song): string | null {
   if (context?.type === "playlist") return context.id ? String(context.id) : null;
   if (context?.type === "collection" && context.id && context.playlistLoopId === String(context.id)) return String(context.id);
@@ -455,7 +468,7 @@ function mediaTracks(tracks: Song[], context: PlaybackContextInfo | null): Song[
   const playlistId = playlistIdFor(context);
   return tracks.map((track, trackIndex) => ({
     ...track,
-    ...(playlistId ? { tastePlaylistId: playlistId } : {}),
+    ...(playlistId ? { tastePlaylistId: playlistId, sourcePlaylistId: undefined } : {}),
     mediaResume: context?.id && (context.type === "album" || context.type === "playlist") && isLibraryPlayable(track) ? {
       type: context.type, mediaId: String(context.id), title: context.name,
       trackIndex, trackCount: tracks.length, occurrenceId: typeof track.playlistItemId === "string" ? track.playlistItemId : null,
@@ -2688,16 +2701,21 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     // Keep the current occurrence in the published window even for very large queues.
     const offset = Math.max(0, currentIndex - 4999);
     return {
-      entries: entries.slice(offset, offset + 5000).map((item) => ({ occurrenceId: item.entryId, trackId: String(item.track.id),
+      entries: entries.slice(offset, offset + 5000).map((item) => {
+        const playlistId = sourcePlaylistIdFor(item.track);
+        const resume = isMediaResumeContext(item.track.mediaResume) ? item.track.mediaResume : undefined;
+        return { occurrenceId: item.entryId, trackId: String(item.track.id),
           title: String(item.track.title || "").slice(0, 500), artist: String(item.track.artist || item.track.artistName || "").slice(0, 500), album: String(item.track.album || item.track.albumName || "").slice(0, 500),
           duration: songDurationHint(item.track) || 0,
+          ...(playlistId && !(resume?.type === "playlist" && resume.mediaId === playlistId) ? { playlistId: playlistId.slice(0, 1000) } : {}),
           ...(item.unshuffledIndex === undefined ? {} : { unshuffledIndex: item.unshuffledIndex }),
           ...(item.track.albumPlaybackId ? { albumPlaybackId: String(item.track.albumPlaybackId), albumTrackIndex: Number(item.track.albumTrackIndex) || 0 } : {}),
-          ...(isMediaResumeContext(item.track.mediaResume) ? { resume: {
-            type: item.track.mediaResume.type, mediaId: item.track.mediaResume.mediaId, title: item.track.mediaResume.title,
-            trackIndex: item.track.mediaResume.trackIndex, trackCount: item.track.mediaResume.trackCount, occurrenceId: item.track.mediaResume.occurrenceId,
+          ...(resume ? { resume: {
+            type: resume.type, mediaId: resume.mediaId, title: resume.title,
+            trackIndex: resume.trackIndex, trackCount: resume.trackCount, occurrenceId: resume.occurrenceId,
           } } : {}),
-        })),
+        };
+      }),
       index: Math.max(0, currentIndex - offset), repeatOne: queueState.repeatOne, shuffle: isShuffleEnabled,
       ...(queueState.repeatAll ? { repeatAll: true } : {}),
       ...(loopPlaylistId ? { loopPlaylistId } : {}),
@@ -2873,7 +2891,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         ...(index === queue.index ? selected : { id: item.trackId, title: item.title, artist: item.artist, album: item.album,
           duration: item.duration, source: { kind: "library", count: 1 }, availability: { libraryAvailable: true } }),
         id: item.trackId, remoteOccurrenceId: item.occurrenceId, albumPlaybackId: item.albumPlaybackId, albumTrackIndex: item.albumTrackIndex,
-        mediaResume: item.resume || (queue.context && (queue.context.type === "album" || queue.context.type === "playlist") ? {
+        sourcePlaylistId: remotePlaylistIdFor(item) ?? undefined,
+        mediaResume: item.resume || (queue.context?.type === "album" ? {
           type: queue.context.type, mediaId: queue.context.id, title: queue.context.name, trackIndex: index, trackCount: queue.entries.length,
           occurrenceId: null,
         } : undefined),
@@ -3044,6 +3063,9 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   const liveSong = liveTracks?.[liveQueueState?.index ?? -1];
   const accountSong = accountTracks?.[accountIndex] ?? liveSong;
   const remoteOccurrence = liveQueueState ? liveSong : accountSong;
+  const activePlaylistId = !remotePlayer ? sourcePlaylistIdFor(accountQueue ? accountSong : currentSong)
+    : !sameSongId(remoteOccurrence, remoteTrack) ? null
+    : liveQueueState ? remotePlaylistIdFor(liveQueueState.entries[liveQueueState.index]) : sourcePlaylistIdFor(accountSong);
   const pausedAccountQueue = remotePlayer ? null : accountQueue;
   const displayedLoopPlaylist = remotePlayer
     ? (liveQueueState ? liveQueueState.loopPlaylistId : accountQueue?.checkpoint.loopPlaylistId) ?? null
@@ -3126,6 +3148,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     likedSongIds,
     isCurrentSongLiked: remoteTrack ? likedSongIds.has(remoteTrack.id) : accountSong ? likedSongIds.has(String(accountSong.id)) : Boolean(currentSong && likedSongIds.has(String(currentSong.id))),
     playbackContext: liveQueueState ? liveQueueState.context : accountQueue ? accountQueue.checkpoint.context : remotePlayer ? null : playbackContext,
+    activePlaylistId,
     isAlbumAware: liveQueueState?.albumAware ?? accountQueue?.checkpoint.albumAware ?? isAlbumAware,
     changeAlbumAware,
     isPreview: !remotePlayer && isPreview,
@@ -3226,7 +3249,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     <PlayerContext.Provider value={value}>
       <PlayerItemStateProvider
         value={{
-          currentSong: value.currentSong, isPlaying: value.isPlaying, likedSongIds, downloadQuality,
+          currentSong: value.currentSong, isPlaying: value.isPlaying, activePlaylistId, likedSongIds, downloadQuality,
           togglePlay: value.togglePlay, toggleLikeSong, playContext, playLibraryTracks, playSongFromSource,
         }}
       >

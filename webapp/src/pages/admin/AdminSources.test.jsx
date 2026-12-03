@@ -2,14 +2,11 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import AdminSources from "./AdminSources";
 import {
-  getAdminBackendConnections,
-  getAdminPlugins,
   getAdminSearchProviders,
   getAdminSourceProviders,
   testAdminSearchProvider,
   testAdminSourceProvider,
   updateAdminSearchProvider,
-  updateAdminSourceProvider,
 } from "../../api/musicdeck";
 
 

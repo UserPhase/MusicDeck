@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import AdminServer from "./AdminServer";
 import {
+  getAdminAcquisitions,
   getAdminHealth,
   getAdminLibraryScanStatus,
   getServerSettings,
@@ -44,9 +45,9 @@ function settingsWith(schedule) {
   ];
 }
 
-function renderPage() {
+function renderPage(path = "/admin/server") {
   return render(
-    <MemoryRouter initialEntries={["/admin/server"]}>
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/admin/server/*" element={<AdminServer />} />
       </Routes>
@@ -72,6 +73,22 @@ beforeEach(() => {
 afterEach(() => {
   jest.useRealTimers();
 });
+
+test.each([[3 * 1024 * 1024, "3.0 MB"], [null, "Unavailable"]])(
+  "shows library bytes (%s) independently from acquisition staging",
+  async (libraryBytes, libraryLabel) => {
+    getAdminAcquisitions.mockResolvedValueOnce({
+      musicRoot: "/music",
+      storageUsedBytes: libraryBytes,
+      tempStorageUsedBytes: 1024 * 1024,
+    });
+    renderPage("/admin/server/storage");
+
+    expect(await screen.findByText(libraryLabel)).toBeInTheDocument();
+    expect(screen.getByText("1.0 MB")).toBeInTheDocument();
+    expect(screen.getByText("/music")).toBeInTheDocument();
+  }
+);
 
 test("shows a weekly schedule and saves edits as cron", async () => {
   getServerSettings.mockResolvedValue(settingsWith("0 3 * * 0"));

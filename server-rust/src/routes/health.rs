@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::AppState;
 
 const DATABASE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MUSIC_STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Canonical service identifier returned by `GET /api/health`.
 pub const SERVICE_NAME: &str = "musicdeck-server";
@@ -87,7 +88,7 @@ pub struct HealthStatus {
     pub timestamp: String,
     /// Database subsystem connectivity report.
     pub database: DatabaseHealth,
-    /// Optional capabilities that failed their container startup checks.
+    /// Optional capabilities that failed a health probe or a container startup check.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_capabilities: Vec<String>,
     /// Process and buffer memory metrics.
@@ -124,14 +125,16 @@ pub async fn health_check(State(state): State<AppState>) -> Response {
         String::from("memory")
     };
 
-    let degraded_capabilities = [
-        ("MUSICDECK_DOWNLOADER_HEALTH", "downloader"),
-        ("MUSICDECK_MUSIC_STORAGE_HEALTH", "musicStorage"),
-    ]
-    .into_iter()
-    .filter(|(key, _)| std::env::var(key).as_deref() == Ok("degraded"))
-    .map(|(_, name)| name.to_owned())
-    .collect::<Vec<_>>();
+    let mut degraded_capabilities = Vec::new();
+    if std::env::var("MUSICDECK_DOWNLOADER_HEALTH").as_deref() == Ok("degraded") {
+        degraded_capabilities.push(String::from("downloader"));
+    }
+    if !matches!(
+        tokio::time::timeout(MUSIC_STORAGE_PROBE_TIMEOUT, music_root_writable(config.music_root.clone())).await,
+        Ok(true)
+    ) {
+        degraded_capabilities.push(String::from("musicStorage"));
+    }
     let (http_status, status) = if !db_healthy {
         (StatusCode::SERVICE_UNAVAILABLE, ServiceHealthState::Unhealthy)
     } else if config.setup_required || !degraded_capabilities.is_empty() {
@@ -169,6 +172,12 @@ pub async fn health_check(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+pub(super) async fn music_root_writable(root: String) -> bool {
+    tokio::task::spawn_blocking(move || tempfile::tempfile_in(root).is_ok())
+        .await
+        .unwrap_or(false)
+}
+
 /// Reads the current process RSS from `/proc/self/statm` on Linux containers,
 /// returning `0` on non-Linux hosts without requiring `unsafe` FFI calls.
 #[must_use]
@@ -196,6 +205,35 @@ mod tests {
     use http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn music_storage_health_tracks_the_effective_runtime_path() {
+        let music = tempfile::tempdir().unwrap();
+        let mut config = AppConfig {
+            music_root: music.path().to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(config.clone());
+        let router = create_router(state.clone());
+        let health = || async {
+            let request = Request::get("/api/health").body(axum::body::Body::empty()).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<HealthStatus>(&body).unwrap()
+        };
+        let degraded = |health: HealthStatus| health.degraded_capabilities.iter().any(|name| name == "musicStorage");
+
+        assert!(!degraded(health().await));
+        let override_path = music.path().join("configured-library");
+        config.music_root = override_path.to_string_lossy().into_owned();
+        state.update_config(config);
+        assert!(degraded(health().await));
+
+        std::fs::create_dir(&override_path).unwrap();
+        assert!(!degraded(health().await));
+        assert_eq!(std::fs::read_dir(override_path).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn readiness_recovers_when_the_sqlite_pool_has_capacity_again() {

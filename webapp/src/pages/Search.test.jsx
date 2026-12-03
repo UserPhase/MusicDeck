@@ -1,3 +1,4 @@
+import { directLayoutChildren, layoutParent, queryLayoutElement } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -138,7 +139,7 @@ test("mobile previews lead to full categories without refetching or trimming the
       .toEqual(["Songs", "Albums", "Artists"]);
     expect(within(screen.getByRole("table", { name: "Search tracks" })).getAllByRole("row")).toHaveLength(3);
     expect(within(screen.getByRole("region", { name: "Albums" })).getAllByRole("link")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("row", { name: "Song 2 by Artist" }).querySelector(".track-artist"));
+    fireEvent.click(within(screen.getByRole("row", { name: "Song 2 by Artist" })).getByText("Artist", { selector: ".track-artist" }));
     expect(mockPlayContext).toHaveBeenCalledWith(track, 1, expect.objectContaining({ type: "search", id: "love" }));
 
     const requestCount = searchNavidrome.mock.calls.length;
@@ -170,18 +171,18 @@ test("mobile artist results show portraits and initials in both the preview and 
     const region = within(await screen.findByRole("region", { name: "Artists" }));
     expect(region.getAllByRole("link")).toHaveLength(2);
     const queen = region.getByRole("link", { name: "Queen", exact: true });
-    expect(queen.parentElement).toHaveClass("artist-grid");
+    expect(layoutParent(queen)).toHaveClass("artist-grid");
     expect(queen).toHaveAttribute("href", "/artist/ext%3Adeezer%3A7");
-    expect(queen.firstElementChild).toHaveClass("artist-cover");
-    expect(queen.lastElementChild).toHaveClass("artist-name");
-    await waitFor(() => expect(queen.querySelector("img")).toHaveAttribute("src", "/api/artwork/external/extart_queen"));
+    expect((directLayoutChildren(queen).at(0) ?? null)).toHaveClass("artist-cover");
+    expect((directLayoutChildren(queen).at(-1) ?? null)).toHaveClass("artist-name");
+    await waitFor(() => expect((within(queen).queryAllByAltText(/.*/, { selector: "img" })[0] ?? null)).toHaveAttribute("src", "/api/artwork/external/extart_queen"));
     const otherQueen = region.getByRole("link", { name: "Queen(Ares)", exact: true });
-    expect(otherQueen.querySelector(".artist-avatar-fallback")).toBeInTheDocument();
-    expect(otherQueen.querySelector("img")).not.toBeInTheDocument();
+    expect(queryLayoutElement(otherQueen, ".artist-avatar-fallback")).toBeInTheDocument();
+    expect((within(otherQueen).queryAllByAltText(/.*/, { selector: "img" })[0] ?? null)).not.toBeInTheDocument();
 
     fireEvent.click(region.getByRole("button", { name: "See all artists" }));
     expect(region.getAllByRole("link")).toHaveLength(3);
-    expect(region.getByRole("link", { name: "Another Artist" }).parentElement).toHaveClass("artist-grid");
+    expect(layoutParent(region.getByRole("link", { name: "Another Artist" }))).toHaveClass("artist-grid");
   } finally {
     useMediaQuery.mockReturnValue(false);
   }
@@ -208,10 +209,10 @@ test("renders songs, albums, artists, playlists, and availability from universal
   expect(screen.getAllByLabelText("Availability: Partially available").length).toBeGreaterThan(0);
   expect(screen.getByLabelText("Availability: 2 sources")).toBeInTheDocument();
   expect(screen.getByText(/some music is temporarily unavailable/i)).toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "Songs" }).closest("section")).toHaveClass("search-group-songs");
-  expect(screen.getByRole("heading", { name: "Albums" }).closest("section")).toHaveClass("search-group-albums");
-  expect(screen.getByRole("heading", { name: "Artists" }).closest("section")).toHaveClass("search-group-artists");
-  expect(screen.getByRole("heading", { name: "Playlists" }).closest("section")).toHaveClass("search-group-playlists");
+  expect(screen.getByRole("region", { name: "Songs" })).toHaveClass("search-group-songs");
+  expect(screen.getByRole("region", { name: "Albums" })).toHaveClass("search-group-albums");
+  expect(screen.getByRole("region", { name: "Artists" })).toHaveClass("search-group-artists");
+  expect(screen.getByRole("region", { name: "Playlists" })).toHaveClass("search-group-playlists");
 });
 
 test("uses shared loading and error states", async () => {
@@ -267,7 +268,7 @@ test("renders external results without provider-specific UI and disables unavail
   expect(screen.queryByText("Available externally")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Play preview of External Song" })).toBeEnabled();
   const tracks = within(screen.getByRole("table", { name: "Search tracks" }));
-  const albums = within(screen.getByRole("heading", { name: "Albums" }).closest("section"));
+  const albums = within(screen.getByRole("region", { name: "Albums" }));
   expect(tracks.getByRole("link", { name: "Artist" })).toHaveAttribute("href", "/artist/ext%3Aitunes%3A2");
   expect(tracks.getByRole("link", { name: "Album" })).toHaveAttribute("href", "/album/external_itunes_album_3");
   expect(albums.getByRole("link", { name: "Album" })).toHaveAttribute("href", "/album/external_itunes_album_3");
@@ -296,10 +297,8 @@ test("starts track radio from the existing track menu", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /more options for digital love/i }));
   fireEvent.click(screen.getByRole("menuitem", { name: /start radio/i }));
 
-  await waitFor(() => {
-    expect(startRadio).toHaveBeenCalledWith(expect.objectContaining({ type: "track", id: "md_track_1" }));
-    expect(mockPlayQueue).toHaveBeenCalledWith([expect.objectContaining({ title: "Something About Us" })], 0);
-  });
+  await waitFor(() => expect(startRadio).toHaveBeenCalledWith(expect.objectContaining({ type: "track", id: "md_track_1" })));
+  await waitFor(() => expect(mockPlayQueue).toHaveBeenCalledWith([expect.objectContaining({ title: "Something About Us" })], 0));
 });
 
 test("renders merged library results with a neutral external-source hint", async () => {

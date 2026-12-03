@@ -1,3 +1,4 @@
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import SmartPlaylistBuilder from "./LegacySmartPlaylistBuilder";
 import { createSmartPlaylist, previewSmartPlaylist, updateSmartPlaylist, findSmartPlaylistSeeds } from "../api/musicdeck";
@@ -72,7 +73,7 @@ test("builds nested AND/OR groups, numeric/date controls, and previews the exact
   expect(screen.getByText("Night Drive")).toBeInTheDocument();
   expect(screen.getByRole("status")).toHaveTextContent("1 matching track");
   fireEvent.click(screen.getByRole("button", { name: "Create smart playlist" }));
-  await act(async () => {});
+  await flushReactUpdates();
   expect(createSmartPlaylist).toHaveBeenCalledWith({ name: "Night collection", rules });
   expect(saved).toHaveBeenCalledWith(expect.objectContaining({ id: "smart-1" }));
 });
@@ -141,14 +142,14 @@ test("saving failures retain edits; after creating, subsequent saves update rath
   render(<SmartPlaylistBuilder />);
   fill();
   fireEvent.click(screen.getByRole("button", { name: "Create smart playlist" }));
-  await act(async () => {});
+  await flushReactUpdates();
   expect(screen.getByRole("alert")).toHaveTextContent("Can't reach MusicDeck");
   expect(screen.getByLabelText("Value 1.1")).toHaveValue("Synthwave");
   fireEvent.click(screen.getByRole("button", { name: "Create smart playlist" }));
-  await act(async () => {});
+  await flushReactUpdates();
   change("Playlist name", "Updated collection");
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-  await act(async () => {});
+  await flushReactUpdates();
   expect(createSmartPlaylist).toHaveBeenCalledTimes(2);
   expect(updateSmartPlaylist).toHaveBeenCalledWith("smart-1", expect.objectContaining({ name: "Updated collection" }));
 });

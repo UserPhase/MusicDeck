@@ -26,13 +26,13 @@ describe("AvailabilityHint", () => {
   test("renders nothing for a normal single-source item", () => {
     const { container } = render(<AvailabilityHint availability={single} />);
 
-    expect(container.firstChild).toBeNull();
+    expect(container).toBeEmptyDOMElement();
     expect(screen.queryByLabelText(/Availability:/)).toBeNull();
   });
 
   test("renders nothing when availability is missing", () => {
     const { container } = render(<AvailabilityHint availability={null} />);
 
-    expect(container.firstChild).toBeNull();
+    expect(container).toBeEmptyDOMElement();
   });
 });

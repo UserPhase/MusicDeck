@@ -734,6 +734,50 @@ fn is_desktop_origin(origin: &str) -> bool {
     ) || (cfg!(debug_assertions) && origin == "http://localhost:3000")
 }
 
+fn bind_proxy_listener() -> Option<std::net::TcpListener> {
+    for port in 4535..=4545 {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return Some(listener);
+        }
+    }
+    std::net::TcpListener::bind("127.0.0.1:0").ok()
+}
+
+pub(crate) fn start_local_api_proxy(
+    connection: Arc<Mutex<DesktopConnection>>,
+    config_dir: PathBuf,
+    client: reqwest::Client,
+) -> Option<String> {
+    let std_listener = bind_proxy_listener()?;
+    std_listener.set_nonblocking(true).ok()?;
+    let local_addr = std_listener.local_addr().ok()?;
+    // Media elements may omit Origin. A fresh, unguessable path authenticates
+    // requests from the desktop webview without exposing the upstream cookie.
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).ok()?;
+    let path_prefix = format!("/{}", secret.map(|byte| format!("{byte:02x}")).concat());
+    let proxy_url = format!("http://{local_addr}{path_prefix}");
+
+    let shared = Arc::new(ProxySharedState {
+        connection,
+        config_dir,
+        path_prefix,
+        client,
+    });
+
+    tauri::async_runtime::spawn(async move {
+        let Ok(listener) = TcpListener::from_std(std_listener) else {
+            return;
+        };
+        while let Ok((stream, _)) = listener.accept().await {
+            let state_clone = Arc::clone(&shared);
+            tokio::spawn(handle_proxy_connection(stream, state_clone));
+        }
+    });
+
+    Some(proxy_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,48 +1102,4 @@ mod tests {
             proxy_task.await.unwrap();
         }).await.unwrap();
     }
-}
-
-fn bind_proxy_listener() -> Option<std::net::TcpListener> {
-    for port in 4535..=4545 {
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            return Some(listener);
-        }
-    }
-    std::net::TcpListener::bind("127.0.0.1:0").ok()
-}
-
-pub(crate) fn start_local_api_proxy(
-    connection: Arc<Mutex<DesktopConnection>>,
-    config_dir: PathBuf,
-    client: reqwest::Client,
-) -> Option<String> {
-    let std_listener = bind_proxy_listener()?;
-    std_listener.set_nonblocking(true).ok()?;
-    let local_addr = std_listener.local_addr().ok()?;
-    // Media elements may omit Origin. A fresh, unguessable path authenticates
-    // requests from the desktop webview without exposing the upstream cookie.
-    let mut secret = [0u8; 32];
-    getrandom::fill(&mut secret).ok()?;
-    let path_prefix = format!("/{}", secret.map(|byte| format!("{byte:02x}")).concat());
-    let proxy_url = format!("http://{local_addr}{path_prefix}");
-
-    let shared = Arc::new(ProxySharedState {
-        connection,
-        config_dir,
-        path_prefix,
-        client,
-    });
-
-    tauri::async_runtime::spawn(async move {
-        let Ok(listener) = TcpListener::from_std(std_listener) else {
-            return;
-        };
-        while let Ok((stream, _)) = listener.accept().await {
-            let state_clone = Arc::clone(&shared);
-            tokio::spawn(handle_proxy_connection(stream, state_clone));
-        }
-    });
-
-    Some(proxy_url)
 }

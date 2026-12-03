@@ -1,3 +1,4 @@
+import { layoutParent } from "../test-utils/domLayout";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -80,8 +81,8 @@ test("statistics displays actual API values and supports keyboard tab switching"
   expect(await screen.findByText("Listening time")).toBeInTheDocument();
   expect(screen.getByRole("tab", { name: "Statistics" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("tab", { name: "Statistics" })).toHaveFocus();
-  expect(within(screen.getByText("Listening time").parentElement).getByText("3 min")).toBeInTheDocument();
-  expect(within(screen.getByText("Song plays").parentElement).getByText("3")).toBeInTheDocument();
+  expect(within(layoutParent(screen.getByText("Listening time"))).getByText("3 min")).toBeInTheDocument();
+  expect(within(layoutParent(screen.getByText("Song plays"))).getByText("3")).toBeInTheDocument();
   expect(screen.getByRole("list", { name: "Listening time by hour" })).toBeInTheDocument();
   expect(screen.getByText("Thursday")).toBeInTheDocument();
 });

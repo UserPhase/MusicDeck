@@ -1,3 +1,4 @@
+import { layoutParent } from "../../test-utils/domLayout";
 import { useRef, useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import FloatingPanel from "./FloatingPanel";
@@ -20,7 +21,7 @@ test("portals glass menus outside clipped parents and retains interaction", () =
   render(<Example onSelect={onSelect} />);
   fireEvent.click(screen.getByText("Open"));
   const menu = screen.getByRole("menu");
-  expect(menu.parentElement).toBe(document.body);
+  expect(layoutParent(menu)).toBe(document.body);
   expect(screen.getByTestId("clipped-parent")).not.toContainElement(menu);
   expect(menu).toHaveClass("glass-dropdown", "glass-dropdown-portal");
   expect(menu.style.visibility).toBe("visible");

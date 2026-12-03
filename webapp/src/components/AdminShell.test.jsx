@@ -138,13 +138,13 @@ describe("Admin shell navigation", () => {
   test("the global player is rendered in both shells", async () => {
     renderApp({ route: "/" });
     expect(await screen.findByTestId("shell")).toHaveTextContent("music");
-    expect(document.querySelector("footer.player")).toBeInTheDocument();
+    expect(screen.getByRole("contentinfo")).toBeInTheDocument();
   });
 
   test("the global player is rendered inside the admin shell", async () => {
     renderApp({ route: "/admin" });
     expect(await screen.findByTestId("shell")).toHaveTextContent("admin");
-    expect(document.querySelector("footer.player")).toBeInTheDocument();
+    expect(screen.getByRole("contentinfo")).toBeInTheDocument();
   });
 
   test("non-admin users are redirected away from /admin", async () => {

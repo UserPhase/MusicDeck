@@ -787,14 +787,12 @@ describe("crossfade path", () => {
       expect(of("transitionCommit")).toEqual([]);
       expect(of("trackEnd")).toEqual([]);
       expect(audios.filter(audio => !audio.paused)).toHaveLength(1);
-      if (action === "skip") {
-        expect(outgoing.src).toBe("");
-        expect(incoming.src).toBe("/stream/c");
-      } else {
-        expect(incoming.src).toBe("");
-        expect(outgoing.volume).toBe(1);
-        expect(outgoing.currentTime).toBe(action === "seek" ? 30 : 96);
-      }
+      expect({
+        outgoingSource: outgoing.src, incomingSource: incoming.src,
+        outgoingVolume: outgoing.volume, outgoingTime: outgoing.currentTime,
+      }).toMatchObject(action === "skip"
+        ? { outgoingSource: "", incomingSource: "/stream/c" }
+        : { incomingSource: "", outgoingVolume: 1, outgoingTime: action === "seek" ? 30 : 96 });
     } finally {
       engine.destroy();
     }

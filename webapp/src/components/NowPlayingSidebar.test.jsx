@@ -1,3 +1,4 @@
+import { adjacentLayoutElement, layoutParent, queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
 import { fireEvent, render as renderWithOptions, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -104,7 +105,7 @@ test("highlights and centers timed lyrics as playback advances or scrubs", async
   expect(await screen.findByText("First line")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "First line" }));
   expect(seekToSeconds).toHaveBeenCalledWith(15.22);
-  expect(document.querySelector(".right-sidebar-lyric-line")).toHaveAttribute("aria-current", "true");
+  expect(queryLayoutElement(document, ".right-sidebar-lyric-line")).toHaveAttribute("aria-current", "true");
 
   usePlayer.mockReturnValue({ currentSong: song, currentTime: 16, queue: [] });
   rerender(<NowPlayingSidebar isOpen onClose={jest.fn()} onOpenQueue={jest.fn()} />);
@@ -132,7 +133,7 @@ test("renders plain lyrics without parsing or auto-scrolling on time updates", a
   usePlayer.mockReturnValue({ currentSong: song, currentTime: 75, queue: [] });
   rerender(<NowPlayingSidebar isOpen onClose={jest.fn()} onOpenQueue={jest.fn()} />);
   expect(scrollIntoView).not.toHaveBeenCalled();
-  expect(document.querySelector(".right-sidebar-lyric-line")).not.toBeInTheDocument();
+  expect(queryLayoutElement(document, ".right-sidebar-lyric-line")).not.toBeInTheDocument();
   Element.prototype.scrollIntoView = previous;
 });
 
@@ -162,15 +163,15 @@ test("keeps the mobile playback deck together while lyrics load and settle", asy
   render(<NowPlayingSidebar mobile isOpen onClose={jest.fn()} onOpenQueue={onOpenQueue} />);
 
   const dialog = screen.getByRole("dialog", { name: "Now Playing" });
-  const deck = dialog.querySelector(".mobile-now-playing-deck");
+  const deck = queryLayoutElement(dialog, ".mobile-now-playing-deck");
   const lyrics = within(dialog).getByRole("region", { name: "Lyrics" });
   const playbackOptions = within(deck).getByRole("group", { name: "Playback options" });
   expect(within(deck).getByText("Preview")).toBeInTheDocument();
   expect(within(deck).getByRole("button", { name: "Like song" })).toBeInTheDocument();
   expect(within(deck).getByRole("slider", { name: "Song progress" })).toBeEnabled();
-  expect(within(deck).getByRole("button", { name: "Turn on repeat" }).parentElement.nextElementSibling).toBe(playbackOptions);
-  expect(playbackOptions.nextElementSibling).toHaveTextContent("Preparing playback.");
-  expect(deck.nextElementSibling).toBe(lyrics);
+  expect(adjacentLayoutElement(layoutParent(within(deck).getByRole("button", { name: "Turn on repeat" })), "next")).toBe(playbackOptions);
+  expect(adjacentLayoutElement(playbackOptions, "next")).toHaveTextContent("Preparing playback.");
+  expect(adjacentLayoutElement(deck, "next")).toBe(lyrics);
   expect(within(lyrics).getByRole("status")).toHaveTextContent(/Finding lyrics/);
 
   finishLyrics(null);
@@ -190,13 +191,13 @@ test("mobile lyrics show a short preview and share playback controls with the fu
   render(<NowPlayingSidebar mobile isOpen onClose={jest.fn()} onOpenQueue={jest.fn()} />);
   const card = screen.getByRole("region", { name: "Lyrics" });
   await within(card).findByText("Line 3");
-  expect(card.querySelectorAll(".lyrics-preview-line")).toHaveLength(3);
-  expect(card.querySelector(".lyrics-scroll")).toBeNull();
+  expect(queryLayoutElements(card, ".lyrics-preview-line")).toHaveLength(3);
+  expect(queryLayoutElement(card, ".lyrics-scroll")).toBeNull();
 
   fireEvent.click(within(card).getByRole("button", { name: "Full screen" }));
   const reader = screen.getByRole("dialog", { name: "Lyrics track" });
-  expect(reader.querySelectorAll(".lyrics-scroll")).toHaveLength(1);
-  expect(reader.querySelectorAll(".right-sidebar-lyric-line")).toHaveLength(10);
+  expect(queryLayoutElements(reader, ".lyrics-scroll")).toHaveLength(1);
+  expect(queryLayoutElements(reader, ".right-sidebar-lyric-line")).toHaveLength(10);
   const controls = within(reader).getByRole("group", { name: "Lyrics playback" });
   fireEvent.click(within(controls).getByRole("button", { name: "Pause" }));
   fireEvent.change(within(controls).getByRole("slider", { name: "Song progress" }), { target: { value: "73" } });

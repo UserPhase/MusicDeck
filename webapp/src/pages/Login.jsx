@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import BrandMark from "../components/BrandMark";
 import DesktopWindowControls from "../components/desktop/DesktopWindowControls";
 import {
   ANDROID_CONNECTION_URL,
@@ -101,6 +102,7 @@ function Login({ redirectTo } = {}) {
         className="login-form"
         onSubmit={handleSubmit}
       >
+        <BrandMark size={56} />
         <h1>Welcome back</h1>
 
         <p>

@@ -1,3 +1,5 @@
+import { queryLayoutElement } from "../test-utils/domLayout";
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import ActivityCenter from "./ActivityCenter";
@@ -51,7 +53,7 @@ function setup(tasks = []) {
   act(() => FakeSource.current.emit("ready", { tasks, metrics }));
   return { store, ...view };
 }
-const flush = async () => { await act(async () => {}); act(() => jest.advanceTimersByTime(100)); };
+const flush = async () => { await flushReactUpdates(); act(() => jest.advanceTimersByTime(100)); };
 
 test("shows live resource metrics, separate job sections, row progress and reconnect status", () => {
   setup([task("live", "PROCESSING"), task("pending", "QUEUED"), task("done", "FINISHED")]);
@@ -102,7 +104,7 @@ test("filters history, expands redacted process traces and clears only confirmed
   fireEvent.click(failed.getByRole("button", { name: "View diagnostics" }));
   await flush();
   expect(failed.getByLabelText("Diagnostics for broken")).toHaveTextContent("[stderr] password=[REDACTED] <script>not HTML</script>");
-  expect(document.querySelector("script")).toBeNull();
+  expect(queryLayoutElement(document, "script")).toBeNull();
   window.confirm.mockReturnValueOnce(false);
   fireEvent.click(screen.getByRole("button", { name: "Clear history" }));
   expect(clearTaskHistory).not.toHaveBeenCalled();

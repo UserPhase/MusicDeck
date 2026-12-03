@@ -41,9 +41,9 @@ afterEach(() => {
 async function receive(ws: FakeSocket, message: object) { await act(async () => { ws.message(message); }); }
 
 function renderHook<Result, Props>(callback: (props: Props) => Result, options?: RenderHookOptions<Props>) {
-  const rendered = renderTestHook(callback, options);
+  const view = renderTestHook(callback, options);
   act(() => { jest.advanceTimersByTime(0); });
-  return rendered;
+  return view;
 }
 
 test("opens a single socket when Strict Mode replays the startup effect", () => {
@@ -54,6 +54,37 @@ test("opens a single socket when Strict Mode replays the startup effect", () => 
   expect(FakeSocket.instances).toHaveLength(0);
   act(() => { jest.advanceTimersByTime(0); });
   expect(FakeSocket.instances).toHaveLength(1);
+});
+
+test("playlist notifications and reconnect refresh the views without issuing playback commands", async () => {
+  const player = adapter();
+  const changed = jest.fn();
+  window.addEventListener("playlistsChanged", changed);
+  try {
+    const { result } = renderHook(() => useRemoteSession("user", player));
+    const ws = FakeSocket.instances[0];
+    act(() => ws.open());
+    expect(ws.sent[0]).toMatchObject({ type: "REGISTER", playlist_updates: true });
+    await receive(ws, { type: "DEVICES", devices: [] });
+    const sent = ws.sent.length;
+    await receive(ws, { type: "PLAYLISTS_CHANGED" });
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(ws.sent).toHaveLength(sent);
+    expect(result.current.status).toBe("connected");
+
+    act(() => {
+      ws.close(1006);
+      window.dispatchEvent(new Event("online"));
+    });
+    const replacement = FakeSocket.instances[1];
+    act(() => replacement.open());
+    await receive(replacement, { type: "DEVICES", devices: [] });
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(player.command).not.toHaveBeenCalled();
+    expect(player.pause).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener("playlistsChanged", changed);
+  }
 });
 
 test("an abandoned startup upgrade closes after opening without registering the old account", () => {
@@ -313,6 +344,24 @@ test("source keeps playing until PAUSE_FOR_TRANSFER and captures before pausing"
   expect(player.command).toHaveBeenCalledWith({ type: "PLAY" }, expect.any(AbortSignal));
 });
 
+test.each([true, false])("sends playlist attribution only when the server supports it (%s)", async (supported) => {
+  const entries = snapshot.queueState.entries.map(entry => ({ ...entry, playlistId: "mix" }));
+  const queueState = { ...snapshot.queueState, entries };
+  const player = { ...adapter(), capture: () => ({ ...snapshot, queueState }), queue: () => queueState };
+  const { result } = renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0];
+  act(() => ws.open());
+  const now = Date.now();
+  await receive(ws, { type: "INITIAL_STATE", server_time: now, playlistQueueSources: supported || undefined, state: {
+    device_id: result.current.deviceId, track: initial.current_track, position_ms: 0, duration_ms: 600000,
+    volume: .6, updated_at: now, is_playing: false, revision: 1,
+  } });
+  await receive(ws, { type: "REQUEST_SNAPSHOT", transferId: "transfer" });
+  const expectedQueue = supported ? queueState : snapshot.queueState;
+  expect(ws.sent).toContainEqual({ type: "SNAPSHOT", transferId: "transfer", snapshot: { ...snapshot, queueState: expectedQueue } });
+  expect(ws.sent).toContainEqual(expect.objectContaining({ type: "STATE", queue: expectedQueue }));
+});
+
 test("resumes a paused handoff source after the same lease rejoins and the hub confirms rollback", async () => {
   const player = adapter();
   const { result } = renderHook(() => useRemoteSession("user", player));
@@ -503,9 +552,8 @@ test("rejoins the same owner after a socket error and pauses on authoritative ta
   expect(player.pause).not.toHaveBeenCalled();
   let command!: Promise<void>;
   act(() => { command = result.current.command({ type: "PLAY" }); });
-  const rejected = expect(command).rejects.toThrow("disconnected");
   act(() => first.onerror?.());
-  await rejected;
+  await expect(command).rejects.toThrow("disconnected");
   expect(player.pause).not.toHaveBeenCalled();
 
   act(() => jest.advanceTimersByTime(800));
@@ -670,14 +718,15 @@ test("an account switch discards an old audio permission grant and old command c
   const oldCommand = result.current.command;
   let enabling!: Promise<void>;
   act(() => { enabling = result.current.enable(); });
-  const rejected = expect(enabling).rejects.toThrow("account changed");
 
   rerender({ user: "new" });
   act(() => jest.advanceTimersByTime(0));
   const next = FakeSocket.instances[1];
   act(() => next.open());
-  await act(async () => authorize());
-  await rejected;
+  await Promise.all([
+    expect(enabling).rejects.toThrow("account changed"),
+    act(async () => authorize()),
+  ]);
   await expect(oldCommand({ type: "PAUSE" })).rejects.toThrow("account changed");
   expect(result.current.enabled).toBe(false);
   expect(next.sent.some(frame => frame.can_receive === true || frame.type === "COMMAND")).toBe(false);

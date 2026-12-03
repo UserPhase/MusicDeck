@@ -357,6 +357,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::zombie_processes, reason = "The exit fixture leaves a live descendant for the runner to clean up")]
     fn process_fixture() {
         let Ok(mode) = std::env::var(MODE) else {
             return;

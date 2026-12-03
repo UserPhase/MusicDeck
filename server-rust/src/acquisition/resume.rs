@@ -803,7 +803,7 @@ where
                     end,
                     |mut update| {
                         update.expected = Some(expected);
-                        update.downloaded = done + update.downloaded;
+                        update.downloaded += done;
                         report(update)
                     },
                 )

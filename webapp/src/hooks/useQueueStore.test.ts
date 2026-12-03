@@ -354,8 +354,9 @@ describe("queueReducer", () => {
     const engineStates = ["playing", "paused", "buffering", "stalled", "error", "idle"] as const;
     let state = createQueueState<Track>();
     for (let step = 0; step < 3000; step += 1) {
-      const key = () => (state.entries.length && random() < 0.7
-        ? pick(state.entries).entryId
+      const { entries } = state;
+      const key = () => (entries.length && random() < 0.7
+        ? pick(entries).entryId
         : `q${Math.floor(random() * 50)}`);
       const actions: QueueAction<Track>[] = [
         { type: "SET_QUEUE", tracks: songs(...Array.from({ length: Math.floor(random() * 6) }, () => pick(["a", "b", "c", "d", "e"]))) },

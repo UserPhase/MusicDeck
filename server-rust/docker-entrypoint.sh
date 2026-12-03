@@ -4,7 +4,7 @@ umask 077
 
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
-MUSIC_ROOT="${MUSICDECK_MUSIC_ROOT:-/music}"
+export MUSICDECK_MUSIC_ROOT="${MUSICDECK_MUSIC_ROOT:-/music}"
 
 # Standalone containers and other Compose services need a container-facing
 # listener. Rust still honours an explicit bind address or host override.
@@ -77,20 +77,6 @@ if ! timeout -k 1s 5s gosu musicdeck spotdl --version > /dev/null \
   || ! timeout -k 1s 5s gosu musicdeck ffprobe -version > /dev/null; then
   echo "Degraded downloader capability: check spotDL, yt-dlp/EJS, ytmusicapi, Mutagen, Deno, FFmpeg and ffprobe." >&2
   export MUSICDECK_DOWNLOADER_HEALTH=degraded
-fi
-
-if ! gosu musicdeck test -d "$MUSIC_ROOT" || ! gosu musicdeck test -w "$MUSIC_ROOT"; then
-  export MUSICDECK_MUSIC_STORAGE_HEALTH=degraded
-  owner="$(stat -c '%u:%g' "$MUSIC_ROOT" 2>/dev/null || echo unknown)"
-  mode="$(stat -c '%a' "$MUSIC_ROOT" 2>/dev/null || echo unknown)"
-  cat >&2 <<EOF
-Degraded music storage capability: MusicDeck cannot write to $MUSIC_ROOT.
-Container identity: $PUID:$PGID
-Music directory:   owner=$owner mode=$mode
-
-Set PUID and PGID in .env to the owner of MUSIC_ROOT, or update the host
-directory permissions. See README.md section "Music folder permissions".
-EOF
 fi
 
 # The server opens, migrates, and seeds SQLite itself before serving requests.

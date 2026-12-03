@@ -1,3 +1,4 @@
+import { closestLayoutElement } from "../test-utils/domLayout";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 
@@ -36,7 +37,7 @@ test("exposes the three transition modes as one labelled radio group", () => {
   renderSettings();
   const group = screen.getByRole("group", { name: "Track transitions" });
   const radios = within(group).getAllByRole("radio");
-  expect(radios.map((radio) => radio.closest("label").textContent)).toEqual(["Off", "Gapless", "Crossfade"]);
+  expect(radios.map((radio) => closestLayoutElement(radio, "label").textContent)).toEqual(["Off", "Gapless", "Crossfade"]);
   radios.forEach((radio) => expect(group).toContainElement(radio));
   expect(screen.getByRole("radio", { name: "Gapless" })).toBeChecked();
   expect(group).toHaveAccessibleDescription(/without silence between tracks/i);

@@ -516,7 +516,8 @@ pub mod state {
                     .with_library(inner.runtime_config.clone(), inner.providers.clone())
                     .with_catalog_snapshots(inner.catalog_snapshots.clone());
                 let spotify_imports = SpotifyPlaylistImportService::new(Some(db.clone()))
-                    .with_library(inner.runtime_config.clone(), inner.providers.clone());
+                    .with_library(inner.runtime_config.clone(), inner.providers.clone())
+                    .with_remote_hub(inner.remote_hub.clone());
                 let spotdl_runner: Arc<dyn crate::tasks::TaskDefinition> = Arc::new(
                     SpotdlRunner::with_services(
                         Some(db.clone()),
@@ -1341,10 +1342,15 @@ mod tests {
 
     #[tokio::test]
     async fn production_cors_uses_configured_http_origins() {
-        let mut config = AppConfig::default();
-        config.is_production = true;
-        config.network.public_url = "https://music.example.test".into();
-        config.network.cors_origin = "https://controller.example.test:8443".into();
+        let mut config = AppConfig {
+            is_production: true,
+            network: config::NetworkConfig {
+                public_url: "https://music.example.test".into(),
+                cors_origin: "https://controller.example.test:8443".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         for cors in [config.network.cors_origin.clone(), "*".into()] {
             config.network.cors_origin = cors.clone();
             let router = create_router(AppState::new(config.clone()));

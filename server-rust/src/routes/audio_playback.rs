@@ -398,7 +398,7 @@ async fn post_playback_normalize_handler(
                 None,
             );
             if let Some(measurement) = loudness
-                .cached_measurement(&identity, "false", f64::from(target))
+                .reuse_cached_measurement(&identity, "false", f64::from(target))
                 .await
             {
                 return Ok(Json(measured_payload("measured", Some(measurement))).into_response());
@@ -446,7 +446,7 @@ async fn post_playback_normalize_handler(
     };
     let key = request.key();
     let cached = loudness
-        .cached_measurement(&identity, access.tag(), f64::from(target))
+        .reuse_cached_measurement(&identity, access.tag(), f64::from(target))
         .await;
     match service.artifact(&key).await {
         Ok(Some(artifact)) => {
@@ -666,18 +666,20 @@ mod tests {
             .unwrap();
         let revision = library.get_content_revision(&track).await.unwrap();
         let identity = playback_identity(&track, revision.as_deref(), None, None, None);
+        let cache_key = crate::audio::loudness_measurement_key(&identity, "false");
+        let initial_expiry = chrono::Utc::now().timestamp_millis() + 60_000;
         let measurement = json!({
             "input_i":"-23", "input_tp":"-2", "input_lra":"4", "input_thresh":"-29",
             "target_offset":"0", "output_i":"-16", "output_tp":"-2",
         });
         sqlx::query("INSERT INTO playback_loudness_measurements (cache_key, measurement_json, expires_at) VALUES (?, ?, ?)")
-            .bind(crate::audio::loudness_measurement_key(&identity, "false"))
+            .bind(&cache_key)
             .bind(measurement.to_string())
-            .bind(chrono::Utc::now().timestamp_millis() + 60_000)
+            .bind(initial_expiry)
             .execute(db.inner())
             .await
             .unwrap();
-        let state = AppState::with_database(crate::config::AppConfig::default(), db)
+        let state = AppState::with_database(crate::config::AppConfig::default(), db.clone())
             .await
             .unwrap();
         state
@@ -725,6 +727,7 @@ mod tests {
                     .unwrap(),
             )
         };
+        let before_reuse = chrono::Utc::now().timestamp_millis();
         let measured = post(json!({ "trackId": track, "background": true }))
             .await
             .unwrap();
@@ -733,6 +736,15 @@ mod tests {
                 .unwrap();
         assert_eq!(measured["status"], "measured");
         assert_eq!(measured["gainDb"], 1.0);
+        let (stored_measurement, renewed_expiry): (String, i64) = sqlx::query_as(
+            "SELECT measurement_json, expires_at FROM playback_loudness_measurements WHERE cache_key = ?",
+        )
+        .bind(&cache_key)
+        .fetch_one(db.inner())
+        .await
+        .unwrap();
+        assert_eq!(stored_measurement, measurement.to_string());
+        assert!(renewed_expiry >= before_reuse + crate::audio::LOUDNESS_CACHE_TTL_MS);
         let processing = post(json!({ "trackId": track, "source": "fixture", "background": true }))
             .await
             .unwrap();

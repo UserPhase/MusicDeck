@@ -38,8 +38,9 @@ test("opens an accessible signal-chain inspector, traps focus, closes on Escape 
   expect(screen.getByText("8,000 kbps")).toBeInTheDocument();
   expect(screen.getByText(/not encoded bitrate/)).toBeInTheDocument();
   fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
-  expect(screen.getByRole("button", { name: "Apply to current track" })).toHaveFocus();
-  fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+  const apply = screen.getByRole("button", { name: "Apply to current track" });
+  expect(apply).toHaveFocus();
+  fireEvent.keyDown(apply, { key: "Tab" });
   expect(close).toHaveFocus();
   fireEvent.keyDown(close, { key: "Escape" });
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

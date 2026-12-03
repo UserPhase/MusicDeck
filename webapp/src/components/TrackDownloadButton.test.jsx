@@ -1,4 +1,5 @@
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
+import { render, screen, fireEvent, act } from "@testing-library/react";
 import TrackDownloadButton from "./TrackDownloadButton";
 import { createAcquisition, getAcquisition } from "../api/musicdeck";
 
@@ -38,7 +39,7 @@ describe("TrackDownloadButton", () => {
 
   test("returns null if song prop is missing", () => {
     const { container } = render(<TrackDownloadButton song={null} />);
-    expect(container.firstChild).toBeNull();
+    expect(container).toBeEmptyDOMElement();
   });
 
   test("shows a static checkmark (not a clickable download button) when already available in the library", () => {
@@ -71,9 +72,8 @@ describe("TrackDownloadButton", () => {
 
     const button = screen.getByRole("button", { name: "Download Bohemian Rhapsody with spotDL" });
     
-    await act(async () => {
-      fireEvent.click(button);
-    });
+    fireEvent.click(button);
+    await flushReactUpdates();
 
     expect(createAcquisition).toHaveBeenCalledWith({
       result: {
@@ -106,9 +106,8 @@ describe("TrackDownloadButton", () => {
 
     const button = screen.getByRole("button", { name: "Download Bohemian Rhapsody with spotDL" });
     
-    await act(async () => {
-      fireEvent.click(button);
-    });
+    fireEvent.click(button);
+    await flushReactUpdates();
 
     expect(parentClickHandler).not.toHaveBeenCalled();
   });
@@ -136,9 +135,8 @@ describe("TrackDownloadButton", () => {
 
     const button = screen.getByRole("button", { name: "Download Bohemian Rhapsody with spotDL" });
     
-    await act(async () => {
-      fireEvent.click(button);
-    });
+    fireEvent.click(button);
+    await flushReactUpdates();
 
     expect(screen.getByRole("button", { name: /Downloading Bohemian Rhapsody/i })).toBeDisabled();
 
@@ -164,18 +162,16 @@ describe("TrackDownloadButton", () => {
 
     const button = screen.getByRole("button", { name: "Download Bohemian Rhapsody with spotDL" });
     
-    await act(async () => {
-      fireEvent.click(button);
-    });
+    fireEvent.click(button);
+    await flushReactUpdates();
 
     expect(screen.getByRole("button", { name: "Download failed for Bohemian Rhapsody. Click to retry." })).toBeInTheDocument();
 
     // Now retry and succeed
     createAcquisition.mockResolvedValueOnce({ status: "completed" });
 
-    await act(async () => {
-      fireEvent.click(button);
-    });
+    fireEvent.click(button);
+    await flushReactUpdates();
 
     expect(screen.getByRole("button", { name: "Bohemian Rhapsody downloaded to library" })).toBeInTheDocument();
   });
@@ -186,7 +182,8 @@ describe("TrackDownloadButton", () => {
       .mockResolvedValueOnce({ status: "downloading", stage: "conversion", progress: { percent: 30 } })
       .mockResolvedValueOnce({ status: "completed" });
     render(<TrackDownloadButton song={mockSong} />);
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /with spotDL/ })); });
+    fireEvent.click(screen.getByRole("button", { name: /with spotDL/ }));
+    await flushReactUpdates();
     await act(async () => { jest.advanceTimersByTime(1000); });
     expect(screen.getByRole("button", { name: /Reconnecting to check the download for Bohemian Rhapsody/ })).toBeDisabled();
     await act(async () => { jest.advanceTimersByTime(1000); });

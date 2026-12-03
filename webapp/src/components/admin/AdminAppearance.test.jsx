@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { within, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import AdminAppearance from "../../pages/admin/AdminAppearance";
@@ -130,7 +130,7 @@ describe("Appearance navigation and branding", () => {
     renderAppearance("/admin/appearance");
 
     const nav = screen.getByRole("navigation", { name: /appearance sections/i });
-    const tabs = Array.from(nav.querySelectorAll("a")).map((link) => link.textContent);
+    const tabs = within(nav).getAllByRole("link").map((link) => link.textContent);
     expect(tabs).toEqual(["Overview", "Branding", "Custom CSS"]);
     expect(screen.queryByRole("link", { name: /^themes$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^layout$/i })).not.toBeInTheDocument();

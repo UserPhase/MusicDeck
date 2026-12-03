@@ -1,3 +1,4 @@
+import { flushReactUpdates } from "../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import SilenceScanControl from "./SilenceScanControl";
 import { getSilenceScan, startSilenceScan } from "../api/musicdeck";
@@ -13,12 +14,12 @@ test("starts with the selected silence settings and shows progress beside the cu
   try {
     startSilenceScan.mockResolvedValue(running);
     render(<SilenceScanControl {...parameters}><button>Re-analyze current track</button></SilenceScanControl>);
-    await act(async () => {});
+    await flushReactUpdates();
     const group = screen.getByRole("group", { name: "Library silence scan" });
     expect(group).toContainElement(screen.getByRole("button", { name: "Re-analyze current track" }));
     getSilenceScan.mockResolvedValue(running);
     fireEvent.click(screen.getByRole("button", { name: "Analyze all tracks" }));
-    await act(async () => {});
+    await flushReactUpdates();
     expect(startSilenceScan).toHaveBeenCalledWith(parameters);
     expect(screen.getByRole("button", { name: "Analyzing library..." })).toBeDisabled();
     expect(screen.getByRole("progressbar", { name: "Library silence scan" })).toHaveAttribute("value", "3");

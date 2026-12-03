@@ -1,3 +1,4 @@
+import { closestLayoutElement, queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
 import { act, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -459,7 +460,7 @@ test("artist page waits for ID-scoped tracks, uses an artist portrait, and rende
 
   expect(await screen.findByRole("heading", { name: "Queen" })).toBeInTheDocument();
   expect(screen.getByText("1 album · 12 songs in library")).toBeInTheDocument();
-  await waitFor(() => expect(document.querySelector(".artist-page-cover img"))
+  await waitFor(() => expect(queryLayoutElement(document, ".artist-page-cover img"))
     .toHaveAttribute("src", "/api/artwork/external/verified-queen"));
   expect(screen.getByRole("link", { name: /Queen Album/ })).toHaveAttribute("href", "/album/queen-album");
   expect(screen.queryByText("Other Album")).not.toBeInTheDocument();
@@ -487,9 +488,9 @@ test("artist page keeps a centered empty-track state without borrowing album cov
   );
 
   expect(await screen.findByRole("heading", { name: "Quiet Artist" })).toBeInTheDocument();
-  expect(document.querySelector(".artist-page-cover img")).not.toBeInTheDocument();
-  expect(document.querySelector(".artist-page-cover svg text")).toHaveTextContent("QA");
-  expect(screen.getByText("No tracks yet.").closest(".artist-tracks-empty")).toBeInTheDocument();
+  expect(queryLayoutElement(document, ".artist-page-cover img")).not.toBeInTheDocument();
+  expect(queryLayoutElement(document, ".artist-page-cover svg text")).toHaveTextContent("QA");
+  expect(queryLayoutElement(document, ".artist-tracks-empty")).toHaveTextContent("No tracks yet.");
   expect(screen.getByText("0 albums · 0 songs in library")).toBeInTheDocument();
 });
 
@@ -540,7 +541,7 @@ test("artist page shows keyless catalog albums and popular tracks without inflat
   );
 
   expect(await screen.findByRole("heading", { name: "Queen" })).toBeInTheDocument();
-  await waitFor(() => expect(document.querySelector(".artist-page-cover img"))
+  await waitFor(() => expect(queryLayoutElement(document, ".artist-page-cover img"))
     .toHaveAttribute("src", "/api/artwork/external/portrait-token"));
   expect(screen.getByText("1 album · 1 song in library")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /Another Queen Album/ })).toHaveAttribute("href", "/artist/queen-id/album/external_deezer_album_42");
@@ -580,7 +581,7 @@ test("artist page shows local music before slower external enrichment finishes",
   expect(await screen.findByRole("heading", { name: "Queen" })).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /Local Album/ })).toBeInTheDocument();
   expect(screen.getByText("1 album · 1 song in library")).toBeInTheDocument();
-  expect((await screen.findByText("Finding more releases…")).closest('[role="status"]')).toBeInTheDocument();
+  expect(closestLayoutElement(await screen.findByText("Finding more releases…"), '[role="status"]')).toBeInTheDocument();
   expect(screen.queryByText("External Album")).not.toBeInTheDocument();
   expect(getArtistOverview).toHaveBeenCalledWith("queen-id", { scope: "local" });
 
@@ -631,14 +632,14 @@ test("renders personalized Explore songs alongside Deezer charts", async () => {
     "Discover Albums",
   ];
   expect(await screen.findByRole("button", { name: "Play Recommended Song" })).toBeInTheDocument();
-  expect([...document.querySelectorAll(".explore-page section h2")].map((heading) => heading.textContent)).toEqual(headings);
-  const artists = screen.getByRole("heading", { name: "Artists Popular Externally" }).closest("section");
+  expect([...queryLayoutElements(document, ".explore-page section h2")].map((heading) => heading.textContent)).toEqual(headings);
+  const artists = screen.getByRole("region", { name: "Artists Popular Externally" });
   expect(within(artists).getByRole("link", { name: "Chart Artist" })).toBeInTheDocument();
-  expect(artists.querySelector(".artist-avatar-fallback text")).toHaveTextContent("CA");
+  expect(queryLayoutElement(artists, ".artist-avatar-fallback text")).toHaveTextContent("CA");
   // External chart artists supply their own photo, which fades in over the initials.
-  await waitFor(() => expect(artists.querySelector("img.artist-avatar-photo")).toHaveAttribute("src", chartArtistArtwork));
-  const albums = screen.getByRole("heading", { name: "Albums Popular Externally" }).closest("section");
-  expect(albums.querySelector("img")).toHaveAttribute("src", chartArtwork);
+  await waitFor(() => expect(queryLayoutElement(artists, "img.artist-avatar-photo")).toHaveAttribute("src", chartArtistArtwork));
+  const albums = screen.getByRole("region", { name: "Albums Popular Externally" });
+  expect((within(albums).queryAllByAltText(/.*/, { selector: "img" })[0] ?? null)).toHaveAttribute("src", chartArtwork);
   expect(screen.getByRole("button", { name: "Play Chart Song" })).toBeInTheDocument();
   expect(screen.getByText("3:29")).toBeInTheDocument();
   expect(getExternalCharts).toHaveBeenCalledTimes(1);
@@ -660,17 +661,17 @@ test("uses the mobile Home layout for both Discover song feeds and album playbac
     const shelf = screen.getByRole("region", { name });
     const rows = await within(shelf).findAllByRole("row");
     expect(rows).toHaveLength(3);
-    expect(shelf.querySelectorAll(".track-cover-art img")).toHaveLength(3);
-    expect(shelf.querySelector(".track-number-text, .track-duration, .audio-quality-badge")).toBeNull();
+    expect(queryLayoutElements(shelf, ".track-cover-art img")).toHaveLength(3);
+    expect(queryLayoutElement(shelf, ".track-number-text, .track-duration, .audio-quality-badge")).toBeNull();
     expect(within(shelf).getByRole("button", { name: "More options for Chart Song 0" })).toBeInTheDocument();
   }
 
   for (const name of ["Trending Now / Featured", "Albums Popular Externally", "Discover Albums"]) {
     const shelf = screen.getByRole("region", { name });
     const pause = within(shelf).getByRole("button", { name: "Pause Chart Album" });
-    expect(pause.closest("article")).toHaveClass("is-current");
+    expect(closestLayoutElement(pause, "article")).toHaveClass("is-current");
     expect(pause).toHaveClass("explore-album-play-inline");
-    expect(shelf.querySelector(".explore-album-image button")).toBeNull();
+    expect(queryLayoutElement(shelf, ".explore-album-image button")).toBeNull();
   }
   const artist = within(screen.getByRole("region", { name: "Discover Artists" })).getByRole("link", { name: "Chart Artist" });
   expect(artist).toHaveAccessibleDescription("Now playing");
@@ -742,12 +743,12 @@ test("renders Explore discovery using neutral results", async () => {
     </MemoryRouter>
   );
 
-  const albumSection = screen.getByRole("heading", { name: "Discover Albums" }).closest("section");
-  const artistSection = screen.getByRole("heading", { name: "Discover Artists" }).closest("section");
-  await waitFor(() => {
-    expect(albumSection?.querySelector('a[href="/album/external_itunes_album_10"]')).not.toBeNull();
-    expect(artistSection?.querySelector('a[href="/artist/ext%3Aitunes%3A20"]')).not.toBeNull();
-  });
+  const albumSection = screen.getByRole("region", { name: "Discover Albums" });
+  const artistSection = screen.getByRole("region", { name: "Discover Artists" });
+  expect(await within(albumSection).findByRole("link", { name: "Open External Album" }))
+    .toHaveAttribute("href", "/album/external_itunes_album_10");
+  expect(await within(artistSection).findByRole("link", { name: "External Artist" }))
+    .toHaveAttribute("href", "/artist/ext%3Aitunes%3A20");
 });
 
 test("previews a Deezer featured album through its detail route without requiring a local copy", async () => {
@@ -765,7 +766,7 @@ test("previews a Deezer featured album through its detail route without requirin
   setMediaFavorite.mockResolvedValue({ ok: true });
 
   render(<MemoryRouter><Explore /></MemoryRouter>);
-  const featured = (await screen.findByRole("heading", { name: "Chart Album" })).closest("article");
+  const featured = closestLayoutElement(await screen.findByRole("heading", { name: "Chart Album" }), "article");
   fireEvent.click(within(featured).getByRole("button", { name: /play/i }));
   await waitFor(() => expect(playQueue).toHaveBeenCalledWith([expect.objectContaining({ id: "resolved-track" })], 0,
     expect.objectContaining({ type: "album", id: "external_deezer_album_201", name: "Chart Album" })));

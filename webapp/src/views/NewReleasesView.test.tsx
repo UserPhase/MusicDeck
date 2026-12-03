@@ -1,3 +1,4 @@
+import { queryLayoutElement } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import NewReleasesView, { NewReleasesShelf } from "./NewReleasesView";
@@ -29,7 +30,7 @@ test("renders release dates, types and store attribution without importing or pl
   show(); await screen.findByRole("article", { name: "New Horizons by Night Pilot" });
   expect(screen.getByText("EP")).toBeInTheDocument(); expect(screen.getByRole("link", { name: /Listen on Apple Music/ })).toHaveAttribute("href", release.storeUrl);
   expect(mockImport).not.toHaveBeenCalled(); expect(mockPlay).not.toHaveBeenCalled(); expect(scanReleases).not.toHaveBeenCalled();
-  expect(document.querySelector("time")).toHaveAttribute("datetime", "2026-11-01");
+  expect(queryLayoutElement(document, "time")).toHaveAttribute("datetime", "2026-11-01");
 });
 test("loads track previews only on demand and plays the selected sample", async () => {
   show(); fireEvent.click(await screen.findByRole("button", { name: "Preview tracks" }));

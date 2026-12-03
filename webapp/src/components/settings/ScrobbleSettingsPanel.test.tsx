@@ -1,3 +1,4 @@
+import { flushReactUpdates } from "../../test-utils/flushReactUpdates";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import ScrobbleSettingsPanel from "./ScrobbleSettingsPanel";
 import * as api from "../../api/scrobble";
@@ -84,7 +85,7 @@ test("polls live status and cancels the request on unmount", async () => {
   jest.useFakeTimers();
   try {
     const { unmount } = render(<ScrobbleSettingsPanel />);
-    await act(async () => {});
+    await flushReactUpdates();
     await act(async () => { jest.advanceTimersByTime(15000); });
     expect(api.getScrobbleConnections).toHaveBeenCalledTimes(2);
     unmount();

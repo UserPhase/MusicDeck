@@ -373,9 +373,14 @@ pub(super) async fn import_fixture(
             creates: AtomicUsize::new(0),
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = AppConfig::default();
-    config.music_root = music_root.to_string_lossy().into_owned();
-    config.navidrome.url = format!("http://{}", listener.local_addr().unwrap());
+    let config = AppConfig {
+        music_root: music_root.to_string_lossy().into_owned(),
+        navidrome: crate::config::NavidromeConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let providers = BackendRegistry::new(vec![RegisteredProvider {
         connection_id: "env-navidrome".into(),
         provider_type: "navidrome".into(),

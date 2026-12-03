@@ -9,6 +9,7 @@ import {
 } from "../api/musicdeck";
 import { DEFAULT_CROSSFADE_SECONDS, clampCrossfadeDuration, isTransitionMode, usePlayer } from "../context/PlayerContext";
 import LoudnessScanControl from "../components/LoudnessScanControl";
+import BrandMark from "../components/BrandMark";
 import PlayerSettings from "../components/PlayerSettings";
 import DataExportPanel from "../components/settings/DataExportPanel";
 import OfflineStoragePanel from "../components/settings/OfflineStoragePanel";
@@ -541,7 +542,7 @@ function Settings() {
     <div className="settings-page">
       <header className="settings-header">
         <span>Preferences</span>
-        <h1>Settings</h1>
+        <h1 className="brand-heading"><BrandMark size={32} />Settings</h1>
         <p>Keep playback precise and the rest out of your way.</p>
       </header>
 

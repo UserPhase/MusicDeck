@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
 import { playlistCommands } from "../../services/playlists/PlaylistCommandStore";
 import PlaylistCover from "../PlaylistCover";
+import TrackPlaybackIndicator from "../TrackPlaybackIndicator";
 import FloatingPanel from "../ui/FloatingPanel";
 import PlaylistSearchHighlight from "./PlaylistSearchHighlight";
 import { normalizePlaylistSearch } from "../../utils/playlistSearch";
@@ -37,11 +38,13 @@ function writePreference(key: string, value: unknown) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Preferences remain usable in memory. */ }
 }
 
-export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlaylist, extraItems, loading = false }: {
+export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlaylist, extraItems, loading = false, activePlaylistId, isPlaying = false }: {
   playlists?: Playlist[];
   onAddPlaylist?: (trigger: HTMLButtonElement) => void;
   extraItems?: (tokens: readonly string[]) => ReactNode[];
   loading?: boolean;
+  activePlaylistId?: string | null;
+  isPlaying?: boolean;
 }) {
   const auth = useAuth(), owner = auth?.session?.id ? String(auth.session.id) : null;
   const location = useLocation(), navigate = useNavigate(), prefix = useId();
@@ -315,14 +318,19 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
       : playlist.coverArt ?? artworkByPlaylist.get(playlist.id)?.coverArt;
     const key = `playlist:${playlist.id}`; visible.push({ key, id: playlist.id, kind: "playlist", parent });
     const href = `/playlist/${encodeURIComponent(playlist.id)}`, selected = location.pathname === href;
-    return <li key={key} id={`${prefix}-${key}`} role="treeitem" aria-selected={active === key} data-tree-key={key} className={`folder-playlist${selected ? " is-current" : ""}`}
+    const playingFromPlaylist = String(playlist.id) === activePlaylistId;
+    return <li key={key} id={`${prefix}-${key}`} role="treeitem" aria-selected={active === key} data-tree-key={key} className={`folder-playlist${selected ? " is-current" : ""}${playingFromPlaylist ? " is-playback-source" : ""}`}
       onFocus={() => setActive(key)} onDragOver={event => markDrop(event, playlist, "playlist")} onDragLeave={event => clearDrop(event, playlist.id)} onDrop={event => drop(event, parent, undefined, playlist)}
       onContextMenu={event => { if (data && !busy) { event.preventDefault(); event.stopPropagation(); setActive(key); setMenu(key); } }}>
       <div className="folder-tree-row" data-sidebar-drop={dropMarker?.id === playlist.id ? dropMarker.edge : undefined}
         draggable={!busy} onDragStart={event => onDragStart(event, "playlist", playlist.id)} onDragEnd={finishDrag}>
         <span className="folder-tree-symbol"><PlaylistCover playlist={{ name: playlist.name, coverArt }} size={64} placeholderClassName="nav-icon-playlist-placeholder" /></span>
-        <Link to={href} ref={menu === key ? playlistActionsAnchor : undefined} draggable={false} tabIndex={-1} aria-current={selected ? "page" : undefined} aria-label={playlist.name} title={playlist.name} onClick={() => setActive(key)}>
-          <span className="folder-playlist-name"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
+        <Link to={href} ref={menu === key ? playlistActionsAnchor : undefined} draggable={false} tabIndex={-1} aria-current={selected ? "page" : undefined} aria-label={playlist.name} title={playlist.name} onClick={() => setActive(key)}
+          aria-description={playingFromPlaylist ? isPlaying ? "Now playing" : "Playback paused" : undefined}>
+          <span className="folder-playlist-title">
+            <span className="folder-playlist-name"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
+            {playingFromPlaylist && <span className="sidebar-playlist-indicator" aria-hidden="true"><TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} /></span>}
+          </span>
           <span className="folder-playlist-meta">{playlist.pinned && <svg role="img" aria-label="Pinned playlist" viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="m16 3 5 5-2 1-3 3v4l-1 1-4-4-6 6-1-1 6-6-4-4 1-1h4l3-3z" /></svg>}
             <span>Playlist{playlist.creator ? ` · ${playlist.creator}` : ""}</span>
           </span>

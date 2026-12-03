@@ -30,6 +30,7 @@ import DesktopWindowControls from "./desktop/DesktopWindowControls";
 import PlayerAudioTools from "./player/PlayerAudioTools";
 import { useImport } from "../context/ImportContext";
 import { BrandWordmark } from "../context/BrandingContext";
+import BrandMark from "./BrandMark";
 import { useViewStateValue } from "../hooks/useViewStateStore";
 import {
   ANDROID_CONNECTION_URL,
@@ -320,7 +321,8 @@ function Topbar({ leading = null, showPrimaryNav = false, playerSlot = null, mob
           to="/"
           className="logo"
         >
-          <BrandWordmark />
+          <BrandMark />
+          <span className="brand-name"><BrandWordmark /></span>
         </Link>
 
         {isAdminShell && (

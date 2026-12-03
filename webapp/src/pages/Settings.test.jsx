@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { within, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import Settings from "./Settings";
 import {
@@ -284,7 +284,7 @@ test("layout style selector reflects the saved preset and applies changes instan
 
   const presetGroup = await screen.findByRole("radiogroup", { name: "Layout Style" });
   await waitFor(() => expect(screen.getByRole("radio", { name: "SoundCloud" })).toHaveAttribute("aria-checked", "true"));
-  expect(presetGroup.querySelectorAll('[role="radio"]')).toHaveLength(4);
+  expect(within(presetGroup).getAllByRole("radio")).toHaveLength(4);
   expect(screen.getByRole("radio", { name: "YouTube Music" })).toHaveAccessibleDescription(/header navigation/i);
 
   fireEvent.click(screen.getByRole("radio", { name: "Apple Music" }));

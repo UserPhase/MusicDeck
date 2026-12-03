@@ -37,7 +37,6 @@ docker volume create "${VOLUME_PREFIX}-cache" >/dev/null
 docker run --rm \
   -e "PUID=$PUID" \
   -e "PGID=$PGID" \
-  -e MUSICDECK_MUSIC_ROOT=/music \
   --mount "type=bind,src=$MUSIC_ROOT,dst=/music" \
   --mount "type=volume,src=${VOLUME_PREFIX}-data,dst=/app/data" \
   --mount "type=volume,src=${VOLUME_PREFIX}-config,dst=/app/config" \
@@ -48,6 +47,7 @@ docker run --rm \
   sh -ec '
     test "$(id -u)" = "$PUID"
     test "$(id -g)" = "$PGID"
+    test "$MUSICDECK_MUSIC_ROOT" = /music
     test -w "$HOME"
     mkdir -p "$HOME/.cache"
     python3 --version
@@ -61,12 +61,12 @@ docker run --rm \
     dpkg --compare-versions "$(printf "%s\n" "$deno_version" | awk "NR == 1 {print \$2}")" ge 2.3.0
     deno eval "if (2 + 2 !== 4) Deno.exit(1)"
     python3 -B -m unittest discover -s /bridge/tests -p "test_*.py" -v
-    mkdir -p "/music/Lana Del Rey/Born to Die_ The Paradise Edition"
+    album_dir="$MUSICDECK_MUSIC_ROOT/Lana Del Rey/Born to Die_ The Paradise Edition"
+    mkdir -p "$album_dir"
     ffmpeg -loglevel error -f lavfi -i anullsrc=r=44100:cl=stereo -t 0.2 \
       -codec:a libmp3lame \
-      "/music/Lana Del Rey/Born to Die_ The Paradise Edition/Imported Track.mp3"
-    ffprobe -v error \
-      "/music/Lana Del Rey/Born to Die_ The Paradise Edition/Imported Track.mp3"
+      "$album_dir/Imported Track.mp3"
+    ffprobe -v error "$album_dir/Imported Track.mp3"
     ffmpeg -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 1 -c:a aac \
       -movflags +empty_moov+frag_keyframe /tmp/fragmented.m4a
     duration=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration \

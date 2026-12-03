@@ -1,3 +1,4 @@
+import { queryLayoutElement } from "../test-utils/domLayout";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import Profile from "./Profile";
@@ -119,7 +120,7 @@ test("uploading an avatar shows the photo and syncs the session", async () => {
     expect(uploadCurrentUserAvatar).toHaveBeenCalledWith("data:image/png;base64,AAAA");
   });
   await waitFor(() => {
-    expect(container.querySelector(".account-avatar img")).toHaveAttribute("src", updated.avatarUrl);
+    expect(queryLayoutElement(container, ".account-avatar img")).toHaveAttribute("src", updated.avatarUrl);
   });
   expect(updateSession).toHaveBeenCalledWith(updated);
   expect(screen.getByRole("button", { name: /remove photo/i })).toBeInTheDocument();

@@ -1,3 +1,4 @@
+import { layoutParent } from "../../test-utils/domLayout";
 import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
@@ -21,7 +22,7 @@ test("renders collection statistics from the library API", async () => {
   renderLibrary();
   await screen.findByRole("heading", { name: "Overview" });
   for (const [label, value] of [["Tracks", "120"], ["Albums", "12"], ["Artists", "8"], ["Total duration", "2 h"]]) {
-    expect(within(screen.getByText(label, { selector: ".admin-card span" }).parentElement)
+    expect(within(layoutParent(screen.getByText(label, { selector: ".admin-card span" })))
       .getByText(value)).toBeInTheDocument();
   }
 });

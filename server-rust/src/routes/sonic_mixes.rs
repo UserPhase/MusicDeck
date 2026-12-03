@@ -674,6 +674,7 @@ async fn post_similar_mix_save_handler(
         ));
     }
     tx.commit().await.map_err(crate::db::DbError::from)?;
+    state.remote_hub().playlists_changed(&auth.user.id);
 
     Ok((
         StatusCode::CREATED,

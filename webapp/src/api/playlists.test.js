@@ -36,9 +36,9 @@ test("aborts a stalled Spotify import status request after ten seconds", async (
     global.fetch = jest.fn((_path, { signal }) => new Promise((_resolve, reject) => {
       signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
     }));
-    const result = expect(getSpotifyPlaylistImport("job-1")).rejects.toMatchObject({ name: "AbortError" });
+    const result = getSpotifyPlaylistImport("job-1");
     jest.advanceTimersByTime(10000);
-    await result;
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
   } finally {
     jest.useRealTimers();
   }

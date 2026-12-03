@@ -9,7 +9,7 @@
 }
 :root:not([data-theme="light"]) .sidebar .playlists-section :is(
   .folder-toggle, .folder-playlist-meta, .folder-tree-empty,
-  .folder-playlist:not(.is-current) > .folder-tree-row .folder-playlist-name
+  .folder-playlist:not(.is-current, .is-playback-source) > .folder-tree-row .folder-playlist-name
 ) { color: var(--nav-item-text); }
 :root:not([data-theme="light"]) .sidebar .playlists-section .folder-tree-row:hover {
   --nav-item-text: var(--nav-hover-text);

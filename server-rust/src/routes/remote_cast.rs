@@ -323,7 +323,7 @@ async fn drive_remote_websocket(
                     break;
                 }
                 if hub.supports_control_watchdog(conn_id) && !send_remote_frame(&mut socket, WsMessage::Text(
-                    serde_json::json!({ "type": "REMOTE_HEARTBEAT", "server_time": current_epoch_ms() }).to_string().into()
+                    serde_json::json!({ "type": "REMOTE_HEARTBEAT", "server_time": current_epoch_ms() }).to_string()
                 )).await {
                     break;
                 }
@@ -377,7 +377,7 @@ async fn drive_remote_websocket(
                             let error = serde_json::json!({
                                 "type": "ERROR", "message": "Invalid remote message", "requestId": request_id,
                             });
-                            if !send_remote_frame(&mut socket, WsMessage::Text(error.to_string().into())).await { break; }
+                            if !send_remote_frame(&mut socket, WsMessage::Text(error.to_string())).await { break; }
                             continue;
                         };
 
@@ -386,192 +386,6 @@ async fn drive_remote_websocket(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::remote::MAX_CLIENTS_PER_USER;
-
-    #[test]
-    fn heartbeat_requires_the_current_pong_before_its_deadline() {
-        let now = tokio::time::Instant::now();
-        let mut heartbeat = RemoteHeartbeat::default();
-        heartbeat.sent_ping(now);
-        let first_ping = heartbeat.ping_id.to_be_bytes();
-        heartbeat.accept_pong(&first_ping, now + Duration::from_secs(1));
-        assert_eq!(heartbeat.deadline, None);
-
-        let next_ping = now + REMOTE_PING_INTERVAL;
-        heartbeat.sent_ping(next_ping);
-        let deadline = next_ping + REMOTE_PONG_TIMEOUT;
-        heartbeat.accept_pong(&first_ping, next_ping + Duration::from_secs(1));
-        assert_eq!(heartbeat.deadline, Some(deadline));
-        heartbeat.accept_pong(&heartbeat.ping_id.to_be_bytes(), deadline);
-        assert_eq!(heartbeat.deadline, Some(deadline));
-    }
-
-    #[test]
-    fn allows_the_lan_authority_and_configured_origins_without_accepting_cross_origin_requests() {
-        let public = "http://musicdeck.lan:8080";
-        let cors = "http://localhost:3000";
-        let host = Some("192.168.2.38:8080");
-        assert!(is_allowed_remote_origin(
-            "http://192.168.2.38:8080",
-            host,
-            public,
-            cors
-        ));
-        assert!(is_allowed_remote_origin(public, host, public, cors));
-        assert!(is_allowed_remote_origin(cors, host, public, cors));
-        for origin in [
-            "https://192.168.2.38:8080",
-            "http://192.168.2.38",
-            "http://unrelated.test:8080",
-            "null",
-        ] {
-            assert!(
-                !is_allowed_remote_origin(origin, host, public, cors),
-                "{origin}"
-            );
-        }
-    }
-
-    #[test]
-    fn restricts_the_cra_origin_to_native_development_on_loopback() {
-        let mut config = AppConfig::default();
-        config.network.public_url = "http://localhost:8080".into();
-        config.network.cors_origin = config.network.public_url.clone();
-        let host = Some("127.0.0.1:4534");
-        let peer = Some("127.0.0.1:52000".parse().unwrap());
-        let origin = "http://localhost:3000";
-        assert!(!is_allowed_remote_origin(origin, host, &config.network.public_url, config.cors_origin()));
-        assert!(is_local_dev_proxy(origin, host, &config, peer));
-        assert!(is_local_dev_proxy("http://127.0.0.1:3000", host, &config, peer));
-        for other in ["http://localhost:3001", "https://localhost:3000", "http://localhost.evil.test:3000", "null"] {
-            assert!(!is_local_dev_proxy(other, host, &config, peer), "{other}");
-        }
-        assert!(!is_local_dev_proxy(origin, Some("127.0.0.1:8080"), &config, peer));
-        assert!(!is_local_dev_proxy(origin, host, &config, None));
-        assert!(!is_local_dev_proxy(origin, host, &config, Some("192.168.1.3:52000".parse().unwrap())));
-        config.is_production = true;
-        assert!(!is_local_dev_proxy(origin, host, &config, peer));
-        config.is_production = false;
-        config.network.host = "0.0.0.0".parse().unwrap();
-        assert!(!is_local_dev_proxy(origin, host, &config, peer));
-    }
-
-    #[tokio::test]
-    async fn registers_authenticated_cra_and_lan_websocket_clients() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::{TcpListener, TcpStream};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut config = AppConfig::default();
-        config.network.port = addr.port();
-        config.network.public_url = "http://localhost:8080".into();
-        config.network.cors_origin = config.network.public_url.clone();
-        let db = crate::db::DbPool::connect_memory().await.unwrap();
-        crate::db::run_migrations(&db, None).await.unwrap();
-        sqlx::raw_sql(
-            "INSERT INTO roles (name, description) VALUES ('user','Listener');
-             INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
-             VALUES ('listener','listener','unused','Listener','user','now','now');",
-        ).execute(db.inner()).await.unwrap();
-        let state = AppState::with_database(config, db).await.unwrap();
-        let session = state.session_store().unwrap().create_session("listener", true).await.unwrap();
-        let app = crate::create_router(state.clone());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
-        });
-        let backend_host = addr.to_string();
-        let lan_host = "192.168.1.50:8080";
-        for (origin, host, signed_in, expected) in [
-            ("http://localhost:3000", backend_host.as_str(), true, "101"),
-            ("http://127.0.0.1:3000", backend_host.as_str(), true, "101"),
-            ("http://localhost:3000", backend_host.as_str(), false, "401"),
-            ("http://unrelated.test:3000", backend_host.as_str(), true, "403"),
-            ("http://localhost:3001", backend_host.as_str(), true, "403"),
-            ("http://localhost:8080", backend_host.as_str(), true, "101"),
-            ("http://192.168.1.50:8080", lan_host, true, "101"),
-            ("http://192.168.1.50:8080", lan_host, false, "401"),
-            ("https://tauri.localhost", lan_host, true, "403"),
-        ] {
-            let mut stream = TcpStream::connect(addr).await.unwrap();
-            let cookie = if signed_in { format!("Cookie: {}={}\r\n", crate::auth::SESSION_COOKIE, session.id) } else { String::new() };
-            let request = format!(
-                "GET {REMOTE_WS_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{cookie}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-            );
-            stream.write_all(request.as_bytes()).await.unwrap();
-            let mut stream = BufReader::new(stream);
-            tokio::time::timeout(Duration::from_secs(3), async {
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                assert_eq!(line.split_whitespace().nth(1), Some(expected), "{origin} signed_in={signed_in}: {line}");
-                if expected != "101" { return; }
-
-                loop {
-                    line.clear();
-                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" { break; }
-                }
-                let register = serde_json::json!({
-                    "type": "REGISTER", "device_id": "dev-tab", "device_name": "Local Browser",
-                    "device_type": "computer", "can_receive": false, "queue_device_id": "browser-tab",
-                    "live_sync": true, "command_deadlines": true, "playback_lease": true, "playbackLeaseProtocol": 1,
-                    "state": {"current_track": null, "position_ms": 0, "duration_ms": 0, "playing": false, "volume": 1},
-                }).to_string();
-                let mask = [1, 2, 3, 4];
-                let mut frame = vec![0x81, 0xfe]; // Masked text with a two-byte length.
-                frame.extend(u16::try_from(register.len()).unwrap().to_be_bytes());
-                frame.extend(mask);
-                frame.extend(register.bytes().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
-                stream.write_all(&frame).await.unwrap();
-
-                for message_type in ["DEVICES", "INITIAL_STATE"] {
-                    assert_eq!(stream.read_u8().await.unwrap(), 0x81, "expected {message_type} before any heartbeat");
-                    let len = match stream.read_u8().await.unwrap() {
-                        len @ 0..=125 => len as usize,
-                        126 => stream.read_u16().await.unwrap() as usize,
-                        len => panic!("unexpected WebSocket frame length marker: {len}"),
-                    };
-                    let mut payload = vec![0; len];
-                    stream.read_exact(&mut payload).await.unwrap();
-                    let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                    assert_eq!(message["type"], message_type);
-                    if message_type == "DEVICES" {
-                        assert_eq!(message["live_state_protocol"], true);
-                        assert_eq!(message["devices"][0]["device_id"], "dev-tab");
-                    } else {
-                        assert!(message["state"]["revision"].as_u64().is_some_and(|rev| rev > 0));
-                        assert_eq!(message["state"]["track"], serde_json::Value::Null);
-                        assert_eq!(message["controlTimeoutMs"], 25_000);
-                    }
-                }
-            }).await.unwrap();
-        }
-        server.abort();
-        state.tasks().close();
-    }
-
-    #[test]
-    fn abandoned_upgrade_releases_its_connection_slot() {
-        let hub = RemoteControlHub::new();
-        for _ in 0..=MAX_CLIENTS_PER_USER {
-            let (id, receiver) = hub.connect_client("user", "session", 0).unwrap();
-            let connection = RemoteConnection {
-                hub: hub.clone(),
-                id,
-            };
-            let upgrade_callback = move |_: WebSocket| async move {
-                drop(connection);
-                drop(receiver);
-            };
-            drop(upgrade_callback);
-        }
-        assert!(hub.connect_client("user", "session", 0).is_ok());
     }
 }
 
@@ -828,4 +642,190 @@ fn current_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::MAX_CLIENTS_PER_USER;
+
+    #[test]
+    fn heartbeat_requires_the_current_pong_before_its_deadline() {
+        let now = tokio::time::Instant::now();
+        let mut heartbeat = RemoteHeartbeat::default();
+        heartbeat.sent_ping(now);
+        let first_ping = heartbeat.ping_id.to_be_bytes();
+        heartbeat.accept_pong(&first_ping, now + Duration::from_secs(1));
+        assert_eq!(heartbeat.deadline, None);
+
+        let next_ping = now + REMOTE_PING_INTERVAL;
+        heartbeat.sent_ping(next_ping);
+        let deadline = next_ping + REMOTE_PONG_TIMEOUT;
+        heartbeat.accept_pong(&first_ping, next_ping + Duration::from_secs(1));
+        assert_eq!(heartbeat.deadline, Some(deadline));
+        heartbeat.accept_pong(&heartbeat.ping_id.to_be_bytes(), deadline);
+        assert_eq!(heartbeat.deadline, Some(deadline));
+    }
+
+    #[test]
+    fn allows_the_lan_authority_and_configured_origins_without_accepting_cross_origin_requests() {
+        let public = "http://musicdeck.lan:8080";
+        let cors = "http://localhost:3000";
+        let host = Some("192.168.2.38:8080");
+        assert!(is_allowed_remote_origin(
+            "http://192.168.2.38:8080",
+            host,
+            public,
+            cors
+        ));
+        assert!(is_allowed_remote_origin(public, host, public, cors));
+        assert!(is_allowed_remote_origin(cors, host, public, cors));
+        for origin in [
+            "https://192.168.2.38:8080",
+            "http://192.168.2.38",
+            "http://unrelated.test:8080",
+            "null",
+        ] {
+            assert!(
+                !is_allowed_remote_origin(origin, host, public, cors),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn restricts_the_cra_origin_to_native_development_on_loopback() {
+        let mut config = AppConfig::default();
+        config.network.public_url = "http://localhost:8080".into();
+        config.network.cors_origin = config.network.public_url.clone();
+        let host = Some("127.0.0.1:4534");
+        let peer = Some("127.0.0.1:52000".parse().unwrap());
+        let origin = "http://localhost:3000";
+        assert!(!is_allowed_remote_origin(origin, host, &config.network.public_url, config.cors_origin()));
+        assert!(is_local_dev_proxy(origin, host, &config, peer));
+        assert!(is_local_dev_proxy("http://127.0.0.1:3000", host, &config, peer));
+        for other in ["http://localhost:3001", "https://localhost:3000", "http://localhost.evil.test:3000", "null"] {
+            assert!(!is_local_dev_proxy(other, host, &config, peer), "{other}");
+        }
+        assert!(!is_local_dev_proxy(origin, Some("127.0.0.1:8080"), &config, peer));
+        assert!(!is_local_dev_proxy(origin, host, &config, None));
+        assert!(!is_local_dev_proxy(origin, host, &config, Some("192.168.1.3:52000".parse().unwrap())));
+        config.is_production = true;
+        assert!(!is_local_dev_proxy(origin, host, &config, peer));
+        config.is_production = false;
+        config.network.host = "0.0.0.0".parse().unwrap();
+        assert!(!is_local_dev_proxy(origin, host, &config, peer));
+    }
+
+    #[tokio::test]
+    async fn registers_authenticated_cra_and_lan_websocket_clients() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = AppConfig::default();
+        config.network.port = addr.port();
+        config.network.public_url = "http://localhost:8080".into();
+        config.network.cors_origin = config.network.public_url.clone();
+        let db = crate::db::DbPool::connect_memory().await.unwrap();
+        crate::db::run_migrations(&db, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO roles (name, description) VALUES ('user','Listener');
+             INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+             VALUES ('listener','listener','unused','Listener','user','now','now');",
+        ).execute(db.inner()).await.unwrap();
+        let state = AppState::with_database(config, db).await.unwrap();
+        let session = state.session_store().unwrap().create_session("listener", true).await.unwrap();
+        let app = crate::create_router(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let backend_host = addr.to_string();
+        let lan_host = "192.168.1.50:8080";
+        for (origin, host, signed_in, expected) in [
+            ("http://localhost:3000", backend_host.as_str(), true, "101"),
+            ("http://127.0.0.1:3000", backend_host.as_str(), true, "101"),
+            ("http://localhost:3000", backend_host.as_str(), false, "401"),
+            ("http://unrelated.test:3000", backend_host.as_str(), true, "403"),
+            ("http://localhost:3001", backend_host.as_str(), true, "403"),
+            ("http://localhost:8080", backend_host.as_str(), true, "101"),
+            ("http://192.168.1.50:8080", lan_host, true, "101"),
+            ("http://192.168.1.50:8080", lan_host, false, "401"),
+            ("https://tauri.localhost", lan_host, true, "403"),
+        ] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let cookie = if signed_in { format!("Cookie: {}={}\r\n", crate::auth::SESSION_COOKIE, session.id) } else { String::new() };
+            let request = format!(
+                "GET {REMOTE_WS_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{cookie}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut stream = BufReader::new(stream);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line.split_whitespace().nth(1), Some(expected), "{origin} signed_in={signed_in}: {line}");
+                if expected != "101" { return; }
+
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                }
+                let register = serde_json::json!({
+                    "type": "REGISTER", "device_id": "dev-tab", "device_name": "Local Browser",
+                    "device_type": "computer", "can_receive": false, "queue_device_id": "browser-tab",
+                    "live_sync": true, "command_deadlines": true, "playback_lease": true, "playbackLeaseProtocol": 1,
+                    "state": {"current_track": null, "position_ms": 0, "duration_ms": 0, "playing": false, "volume": 1},
+                }).to_string();
+                let mask = [1, 2, 3, 4];
+                let mut frame = vec![0x81, 0xfe]; // Masked text with a two-byte length.
+                frame.extend(u16::try_from(register.len()).unwrap().to_be_bytes());
+                frame.extend(mask);
+                frame.extend(register.bytes().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+                stream.write_all(&frame).await.unwrap();
+
+                for message_type in ["DEVICES", "INITIAL_STATE"] {
+                    assert_eq!(stream.read_u8().await.unwrap(), 0x81, "expected {message_type} before any heartbeat");
+                    let len = match stream.read_u8().await.unwrap() {
+                        len @ 0..=125 => len as usize,
+                        126 => stream.read_u16().await.unwrap() as usize,
+                        len => panic!("unexpected WebSocket frame length marker: {len}"),
+                    };
+                    let mut payload = vec![0; len];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(message["type"], message_type);
+                    if message_type == "DEVICES" {
+                        assert_eq!(message["live_state_protocol"], true);
+                        assert_eq!(message["devices"][0]["device_id"], "dev-tab");
+                    } else {
+                        assert!(message["state"]["revision"].as_u64().is_some_and(|rev| rev > 0));
+                        assert_eq!(message["state"]["track"], serde_json::Value::Null);
+                        assert_eq!(message["controlTimeoutMs"], 25_000);
+                    }
+                }
+            }).await.unwrap();
+        }
+        server.abort();
+        state.tasks().close();
+    }
+
+    #[test]
+    fn abandoned_upgrade_releases_its_connection_slot() {
+        let hub = RemoteControlHub::new();
+        for _ in 0..=MAX_CLIENTS_PER_USER {
+            let (id, receiver) = hub.connect_client("user", "session", 0).unwrap();
+            let connection = RemoteConnection {
+                hub: hub.clone(),
+                id,
+            };
+            let upgrade_callback = move |_: WebSocket| async move {
+                drop(connection);
+                drop(receiver);
+            };
+            drop(upgrade_callback);
+        }
+        assert!(hub.connect_client("user", "session", 0).is_ok());
+    }
 }

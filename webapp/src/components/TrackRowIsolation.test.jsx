@@ -1,3 +1,4 @@
+import { queryLayoutElements } from "../test-utils/domLayout";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { memo, Profiler, useState } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -97,16 +98,16 @@ test("10,000 real track rows retain fewer than 700 DOM elements across a large s
     </PlayerItemStateProvider>
   </MemoryRouter>);
   expect(screen.getAllByRole("row").length).toBeLessThanOrEqual(14);
-  expect(container.querySelectorAll("*").length).toBeLessThan(600);
+  expect(queryLayoutElements(container, "*").length).toBeLessThan(600);
   const bounds = jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
     return { top: this.classList.contains("virtual-track-window") ? -64000 : 0,
       height: 64, width: 1000, bottom: 64, left: 0, right: 1000, x: 0, y: 0, toJSON() {} };
   });
   fireEvent.scroll(window);
-  await waitFor(() => expect(screen.getByText("Library Song 1000")).toBeInTheDocument());
+  await screen.findByText("Library Song 1000");
   expect(screen.queryByText("Library Song 0")).not.toBeInTheDocument();
   expect(screen.getAllByRole("row").length).toBeLessThanOrEqual(18);
-  expect(container.querySelectorAll("*").length).toBeLessThan(700);
+  expect(queryLayoutElements(container, "*").length).toBeLessThan(700);
   unmount();
   bounds.mockRestore();
 });

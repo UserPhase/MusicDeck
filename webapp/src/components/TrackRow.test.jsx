@@ -1,3 +1,4 @@
+import { directLayoutChildren, queryLayoutElement } from "../test-utils/domLayout";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Profiler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -67,7 +68,7 @@ test("hovering a track does not re-render the row", async () => {
   );
   await waitFor(() => expect(mockReadOfflineTrack).toHaveBeenCalled());
   const rendersBeforeHover = onRender.mock.calls.length;
-  fireEvent.mouseOver(container.querySelector(".track"));
+  fireEvent.mouseOver(queryLayoutElement(container, ".track"));
   expect(onRender).toHaveBeenCalledTimes(rendersBeforeHover);
 });
 
@@ -114,7 +115,7 @@ test("plays a new track from click and keyboard activation", () => {
       <TrackRow song={song} index={0} onPlay={onPlay} />
     </MemoryRouter>
   );
-  const row = container.querySelector(".track");
+  const row = queryLayoutElement(container, ".track");
 
   fireEvent.click(row);
   fireEvent.keyDown(row, { key: "Enter" });
@@ -127,7 +128,7 @@ test("editable rows select without autoplay; explicit Play, double-click and Ent
   const onPlay = jest.fn();
   const onSelect = jest.fn();
   const { container } = render(<MemoryRouter><TrackRow song={song} index={7} onPlay={onPlay} onSelect={onSelect} selected /></MemoryRouter>);
-  const row = container.querySelector(".track");
+  const row = queryLayoutElement(container, ".track");
   fireEvent.click(row, { shiftKey: true });
   expect(onSelect).toHaveBeenLastCalledWith(7, expect.objectContaining({ shiftKey: true }));
   fireEvent.keyDown(row, { key: " ", ctrlKey: true });
@@ -177,10 +178,10 @@ test("renders the shared columns and page-specific action menu slot", () => {
   expect(screen.getByRole("link", { name: "Command Center" })).toHaveAttribute("href", "/album/album-1");
   expect(screen.getByText("3:05")).toBeInTheDocument();
   expect(screen.getByRole("menu")).toBeInTheDocument();
-  expect(container.querySelector(".track").children).toHaveLength(6);
+  expect(directLayoutChildren(queryLayoutElement(container, ".track"))).toHaveLength(6);
   expect(screen.queryByTestId("download-status")).not.toBeInTheDocument();
-  expect(container.querySelector(".track-server-placeholder")).toHaveTextContent("\u2063");
-  expect(screen.getByText("Download to Device").closest("button")).toBeInTheDocument();
+  expect(queryLayoutElement(container, ".track-server-placeholder")).toHaveTextContent("\u2063");
+  expect(screen.getByRole("menuitem", { name: "Download to Device" })).toBeInTheDocument();
   expect(screen.getByText("Up to 320 kbps")).toBeInTheDocument();
 });
 
@@ -202,12 +203,10 @@ test("downloads a server track for offline playback at the selected quality", as
     mockReadOfflineTrack.mockResolvedValue({ trackId: "track-1", quality: "320kbps", size: 5, blob: new Blob(["audio"]) });
     return { trackId: "track-1" };
   });
-  fireEvent.click(screen.getByText("Download to Device").closest("button"));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Download to Device" }));
 
-  await waitFor(() => {
-    expect(mockDownloadToDevice).toHaveBeenCalledWith("track-1", "320kbps", song);
-    expect(screen.getByText("Downloaded")).toBeInTheDocument();
-  });
+  await waitFor(() => expect(mockDownloadToDevice).toHaveBeenCalledWith("track-1", "320kbps", song));
+  expect(await screen.findByText("Downloaded")).toBeInTheDocument();
 });
 
 
@@ -231,7 +230,7 @@ test("offers a re-download for a damaged offline copy and explains failures", as
   expect(screen.getByText("Offline copy is missing or damaged")).toBeInTheDocument();
   expect(screen.queryByText(/� Downloaded/)).not.toBeInTheDocument();
 
-  fireEvent.click(screen.getByText("Re-download to Device").closest("button"));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Re-download to Device" }));
   expect(await screen.findByText(/Not enough storage on this device/)).toBeInTheDocument();
   expect(mockDownloadToDevice).toHaveBeenCalledWith("track-damaged", "320kbps", damaged);
   consoleError.mockRestore();

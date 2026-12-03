@@ -20,6 +20,7 @@
         "minWidth": 900,
         "minHeight": 600,
         "decorations": false,
+        "visible": false,
         "resizable": true,
         "fullscreen": false,
         "center": true
@@ -37,6 +38,7 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ],
     "windows": {

@@ -1,6 +1,7 @@
 import { Link, NavLink, useLocation } from "react-router-dom";
 
 import { useBranding } from "../../context/BrandingContext";
+import BrandMark from "../BrandMark";
 
 
 const ADMIN_NAV_ITEMS = [
@@ -30,7 +31,7 @@ function AdminSidebar() {
   return (
     <aside className="sidebar admin-sidebar" aria-label="Admin navigation">
       <div className="nav-section">
-        <div className="nav-title">Administration</div>
+        <div className="nav-title brand-heading"><BrandMark size={20} />Administration</div>
 
         {ADMIN_NAV_ITEMS.map((item) => (
           <NavLink

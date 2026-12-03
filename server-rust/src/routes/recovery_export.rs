@@ -241,7 +241,7 @@ fn merge_and_validate_candidate_config(
         }
     }
 
-    if let Some(ref s_url) = payload.server_url.as_ref().or(payload.url.as_ref()) {
+    if let Some(s_url) = payload.server_url.as_ref().or(payload.url.as_ref()) {
         match next.backend {
             MusicBackendKind::Navidrome => next.navidrome.url = s_url.trim().to_owned(),
             MusicBackendKind::Jellyfin => next.jellyfin.url = s_url.trim().to_owned(),
@@ -250,7 +250,7 @@ fn merge_and_validate_candidate_config(
     if let Some(ref jf_url) = payload.jellyfin_url {
         next.jellyfin.url = jf_url.trim().to_owned();
     }
-    if let Some(ref nav_usr) = payload
+    if let Some(nav_usr) = payload
         .navidrome_username
         .as_ref()
         .or(payload.username.as_ref())

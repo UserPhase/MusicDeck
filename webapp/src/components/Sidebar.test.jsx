@@ -1,8 +1,12 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { adjacentLayoutElement, closestLayoutElement, layoutParent, queryLayoutElement } from "../test-utils/domLayout";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 
 import Sidebar, { isSpotifyPlaylistUrl } from "./Sidebar";
 import { ImportProvider, useImport } from "../context/ImportContext";
+import { PlayerItemStateProvider } from "../context/PlayerItemState";
+import { invalidatePlaylistViews } from "../services/playlists/playlistInvalidation";
+import { artistOverviewQueryClient } from "../api/artistOverviewQuery";
 
 import {
   getPlaylists,
@@ -57,18 +61,74 @@ function renderSidebar(playlists, initialPath = "/") {
     return <div data-testid="route">{location.pathname}</div>;
   }
 
-  return render(
+  const content = (playback) => (
     <MemoryRouter initialEntries={[initialPath]}>
       <ImportProvider>
-        <Sidebar />
+        <PlayerItemStateProvider value={playback}>
+          <Sidebar />
+        </PlayerItemStateProvider>
         <ImportStatusButton />
         <LocationProbe />
       </ImportProvider>
     </MemoryRouter>
   );
+  const view = render(content({}));
+  return { ...view, updatePlayback: (playback) => view.rerender(content(playback)) };
 }
 
-beforeEach(() => { jest.clearAllMocks(); sessionStorage.clear(); listSmartPlaylists.mockResolvedValue({ playlists: [] }); });
+beforeEach(() => {
+  jest.clearAllMocks();
+  sessionStorage.clear();
+  artistOverviewQueryClient.removeQueries({ queryKey: ["smart-playlists"] });
+  listSmartPlaylists.mockResolvedValue({ playlists: [] });
+});
+
+test("playlist invalidation refreshes the sidebar without losing the playing indicator", async () => {
+  const playing = { id: "mdpl_1", name: "Evening Drive" };
+  const view = renderSidebar([playing, { id: "mdpl_2", name: "Deleted playlist" }]);
+  await screen.findByRole("link", { name: "Evening Drive" });
+  view.updatePlayback({ activePlaylistId: playing.id, isPlaying: true });
+
+  getPlaylists.mockResolvedValue([{ ...playing, name: "Night Drive" }, { id: "mdpl_3", name: "New playlist" }]);
+  act(invalidatePlaylistViews);
+
+  const renamed = await screen.findByRole("link", { name: "Night Drive" });
+  expect(renamed).toHaveAccessibleDescription("Now playing");
+  expect(screen.getByRole("link", { name: "New playlist" })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Deleted playlist" })).not.toBeInTheDocument();
+});
+
+test("the playback source follows regular and smart playlists independently of the selected page", async () => {
+  listSmartPlaylists.mockResolvedValue({ playlists: [{ id: "smart_1", name: "Late Night Mix" }] });
+  const view = renderSidebar([
+    { id: "mdpl_1", name: "Evening Drive" },
+    { id: "mdpl_2", name: "Focus" },
+  ], "/playlist/mdpl_2");
+  const evening = await screen.findByRole("link", { name: "Evening Drive" });
+  const focus = screen.getByRole("link", { name: "Focus" });
+  const mix = await screen.findByRole("link", { name: "Late Night Mix" });
+  const icon = link => within(link).queryByRole("img", { hidden: true });
+
+  view.updatePlayback({ activePlaylistId: "mdpl_1", isPlaying: true });
+  expect(icon(evening)).toHaveClass("track-equalizer", "is-animating");
+  expect(evening).toHaveAccessibleDescription("Now playing");
+  expect(focus).toHaveAttribute("aria-current", "page");
+  expect(icon(focus)).not.toBeInTheDocument();
+
+  view.updatePlayback({ activePlaylistId: "mdpl_1", isPlaying: false });
+  expect(icon(evening)).toHaveClass("is-paused");
+  expect(evening).toHaveAccessibleDescription("Playback paused");
+
+  view.updatePlayback({ activePlaylistId: "smart_1", isPlaying: true });
+  expect(icon(evening)).not.toBeInTheDocument();
+  expect(mix).toHaveClass("is-playback-source");
+  expect(icon(mix)).toHaveClass("is-animating");
+
+  view.updatePlayback({ activePlaylistId: null, isPlaying: true });
+  expect(mix).not.toHaveClass("is-playback-source");
+  expect(icon(mix)).not.toBeInTheDocument();
+  expect(focus).toHaveAttribute("aria-current", "page");
+});
 
 test("saved discoveries is reachable from the main navigation with an active-page marker", async () => {
   renderSidebar([], "/saved-discoveries");
@@ -96,7 +156,7 @@ test("navigation can be reordered without accepting a playlist drop", async () =
   expect(saved()[0]).toBe("/liked");
   view.unmount();
   renderSidebar([]);
-  expect(screen.getByRole("link", { name: "Liked Songs" }).previousElementSibling).toHaveTextContent("Your Library");
+  expect(adjacentLayoutElement(screen.getByRole("link", { name: "Liked Songs" }), "previous")).toHaveTextContent("Your Library");
   localStorage.removeItem("musicdeck:sidebar-navigation:test-user");
 });
 
@@ -177,7 +237,7 @@ test("the folder tree supplies playlist covers when the separate playlist list h
 });
 
 test("sidebar navigation exposes section labels and synchronized active item icons", async () => {
-  const { container } = renderSidebar([
+  renderSidebar([
     { id: "mdpl_1", name: "Evening Drive", coverArt: null, coverMode: null },
   ], "/library/playlists");
 
@@ -189,8 +249,8 @@ test("sidebar navigation exposes section labels and synchronized active item ico
   const library = screen.getByRole("link", { name: /Library/ });
   expect(library).toHaveClass("nav-item", "active");
   expect(library).toHaveAttribute("aria-current", "page");
-  expect(library.querySelector(".nav-icon")).toHaveClass("nav-icon");
-  expect(container.querySelector(".playlist-nav-item")).toHaveClass("nav-item", "playlist-nav-item");
+  expect(queryLayoutElement(library, ".nav-icon")).toHaveClass("nav-icon");
+  expect(screen.getByRole("treeitem", { name: /Evening Drive/ })).toHaveClass("folder-playlist");
   expect(sidebar).toBeInTheDocument();
 });
 
@@ -204,7 +264,7 @@ test("sidebar falls back to the note placeholder for a playlist without artwork"
 
   await waitFor(() => {
     expect(
-      container.querySelector(".nav-icon-playlist-placeholder")
+      queryLayoutElement(container, ".nav-icon-playlist-placeholder")
     ).toBeInTheDocument();
   });
 
@@ -216,7 +276,7 @@ test("both sidebar actions open the playlist path chooser", async () => {
   await screen.findByText("Add playlist");
   fireEvent.click(screen.getByRole("button", { name: /add playlist/i }));
   expect(screen.getByRole("dialog", { name: "Create New Playlist" })).toBeInTheDocument();
-  expect(screen.getByRole("dialog").closest(".playlist-modal-backdrop").parentElement).toBe(document.body);
+  expect(layoutParent(closestLayoutElement(screen.getByRole("dialog"), ".playlist-modal-backdrop"))).toBe(document.body);
   expect(screen.getByRole("button", { name: /blank playlist/i })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: /import spotify playlist/i })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Close playlist dialog" }));
