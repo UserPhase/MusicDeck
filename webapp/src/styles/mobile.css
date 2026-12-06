@@ -16,7 +16,6 @@
 
 :root[data-layout-shell="mobile"] .topbar {
   height: var(--mobile-header);
-  grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
   padding: var(--mobile-safe-top) var(--mobile-right) 0 var(--mobile-left);
   background: var(--main-surface);
@@ -32,15 +31,6 @@
   padding: 0;
 }
 :root[data-layout-shell="mobile"] .profile .audio-tools-launch { border-radius: 50%; }
-:root[data-layout-shell="mobile"] .topbar-import-status span:last-child { display: none; }
-:root[data-layout-shell="mobile"] .profile-button > span:last-child {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
 
 :root[data-layout-shell="mobile"] .search-page-hero {
   flex-direction: column;
@@ -197,39 +187,8 @@
   border-radius: 12px;
 }
 :root[data-layout-shell="mobile"] .playlist-page .playlist-title-edit { min-width: 44px; min-height: 44px; max-width: 100%; }
-:root[data-layout-shell="mobile"] .playlist-page .playlist-description-block {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 2px;
-}
-:root[data-layout-shell="mobile"] .playlist-page .playlist-description {
-  flex: 1;
-  min-width: 0;
-  max-width: 100%;
-  margin: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-:root[data-layout-shell="mobile"] .playlist-description-block.is-expanded { align-items: flex-start; }
-:root[data-layout-shell="mobile"] .playlist-page .playlist-description-block.is-expanded .playlist-description {
-  overflow: visible;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-.playlist-description-toggle {
-  flex: none;
-  min-height: 32px;
-  padding: 0;
-  background: transparent;
-  color: var(--accent-text);
-  font-size: 13px;
-  font-weight: 650;
-  white-space: nowrap;
-}
+:root[data-layout-shell="mobile"] .playlist-page .playlist-description-block { margin-top: 2px; }
 :root[data-layout-shell="mobile"] .playlist-description-toggle { min-width: 44px; min-height: 44px; }
-.playlist-description-toggle:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
 :root[data-layout-shell="mobile"] .playlist-page .playlist-page-info > .playlist-meta { margin-top: 4px; }
 :root[data-layout-shell="mobile"] .playlist-page .playlist-actions {
   flex-wrap: nowrap;
@@ -625,6 +584,8 @@
 .mobile-player-meta .now-artist { margin-top: 3px; font-size: 11px; }
 .mobile-player .mobile-player-expand { width: 14px; height: 14px; flex: none; margin-inline-start: auto; color: var(--text-muted); }
 .mobile-player .control-buttons { grid-column: 3; gap: 0; }
+.player.mobile-player--minimal { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.mobile-player--minimal .control-buttons { grid-column: 2; }
 .mobile-player :is(.play-button, .skip-control, .device-selector-button.is-compact) {
   width: 44px;
   height: 44px;
@@ -780,6 +741,9 @@
   min-height: 44px;
 }
 .mobile-playback { display: grid; gap: 4px; }
+.mobile-playback-volume { display: flex; justify-content: center; padding-block: .375rem; }
+.mobile-playback-volume .volume { width: min(100%, 16rem); }
+.mobile-playback-volume .volume input { flex: 1; min-width: 0; }
 .mobile-playback .progress-container { min-height: 44px; }
 .mobile-playback .time { width: auto; min-width: 30px; color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .mobile-playback .progress { height: 44px; background: transparent; touch-action: pan-y; }

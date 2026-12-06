@@ -12,11 +12,10 @@ export const LAYOUT_PRESET_SETTING_KEY = "ui.layoutPreset";
 export const DEFAULT_LAYOUT_PRESET = "spotify";
 export const LAYOUT_PRESET_STORAGE_KEY = "musicdeckLayoutPreset";
 
-/** Every desktop preset falls back to this shell below this width. */
+/** Default point at which the desktop presets use the compact shell. */
 export const MOBILE_LAYOUT_QUERY = "(max-width: 767px)";
+export const YOUTUBE_MUSIC_COMPACT_QUERY = "(max-width: 639px)";
 export const MOBILE_LAYOUT_SHELL = "mobile";
-export const DOCKED_PLAYBACK_QUERY = "(min-width: 1360px)";
-export const DOCKED_LIBRARY_QUERY = "(min-width: 1080px)";
 
 /**
  * Structural rules each archetype hands to <AppLayout />.
@@ -43,8 +42,8 @@ export const LAYOUT_PRESETS = {
   ytmusic: {
     value: "ytmusic",
     label: "YouTube Music",
-    subtitle: "Top Navigation + Full Bleed",
-    description: "Header navigation with a collapsible menu drawer, edge-to-edge content and an expandable floating player.",
+    subtitle: "Navigation Rail + Bottom Player",
+    description: "An adaptive library sidebar, scrollable shelves and a full-width bottom player.",
     shell: { navigation: "drawer", header: "topnav", player: "drawer", aside: "panel" },
   },
   soundcloud: {

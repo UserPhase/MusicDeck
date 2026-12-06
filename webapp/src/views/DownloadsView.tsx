@@ -12,8 +12,7 @@ import { formatStorageSize } from "../utils/browserCache";
 import { downloadQualityLabel } from "../utils/deviceAudio";
 import ServerDownloads from "./ServerDownloads";
 import "../styles/downloads.css";
-import { useMediaQuery } from "../hooks/useMediaQuery";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 
 type PlaylistChoice = { id: string; name: string };
 
@@ -28,7 +27,7 @@ export default function DownloadsView() {
   const { isAuthenticated, session } = useAuth()!;
   const { playContext } = usePlayer()!;
   const online = useOnlineStatus();
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const [verified, setVerified] = useState<Set<string>>(new Set());
   const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -117,18 +116,23 @@ export default function DownloadsView() {
 
     {isAuthenticated && session?.id && <ServerDownloads key={session.id} online={online} />}
 
-    <section className="downloads-boundary" aria-label="Browser storage status">
+    <section className="downloads-boundary" aria-label={boundary?.directory ? "Desktop storage status" : "Browser storage status"}>
+      {boundary?.directory ? <>
+        <strong>DESKTOP STORAGE</strong>
+        <p>New downloads are saved in {boundary.directory}. <Link to="/settings">Storage settings</Link></p>
+      </> : <>
       <strong>WEB / PWA STORAGE</strong>
       <p>Saved audio plays without your server. Downloads belong to this browser and origin; clearing site data removes them.
         Browser quotas and eviction still apply. Native clients require a separate file store and operating-system download service for stronger retention and background execution.</p>
       <div className="downloads-quota"><span>{boundary?.quota != null ? `${formatStorageSize(boundary.usage)} of ${formatStorageSize(boundary.quota)} origin quota used` : "Browser quota estimate unavailable"}</span>
         <span>{boundary?.persistent ? "Browser persistence granted" : "Browser persistence not granted"}</span></div>
       {boundary?.quota != null && boundary.quota > 0 && <meter min={0} max={boundary.quota} value={boundary.usage || 0} aria-label="Browser origin storage usage" />}
+      </>}
       <div className="downloads-actions">
-        <button type="button" disabled={busy || !navigator.storage?.persist || boundary?.persistent} onClick={() => { void action(async () => {
+        {!boundary?.directory && <button type="button" disabled={busy || !navigator.storage?.persist || boundary?.persistent} onClick={() => { void action(async () => {
           const granted = await navigator.storage.persist(); await loadSettings();
           setNotice(granted ? "Browser persistence granted. Clearing site data can still remove downloads." : "The browser did not grant persistence. You can still download within its storage limits.");
-        }); }}>Request browser persistence</button>
+        }); }}>Request browser persistence</button>}
         <button type="button" disabled={busy || checking} onClick={() => { void action(async () => {
           const report = await engine.verifyIntegrity(); setNotice(`${report.verified} files verified. ${report.damaged} files need downloading again.`);
         }); }}>{busy ? "Working…" : "Verify Offline Files Integrity"}</button>

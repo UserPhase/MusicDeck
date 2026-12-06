@@ -357,11 +357,12 @@ export function resolveRemoteSocketUrl(win = window) {
   return url;
 }
 
-export async function saveDesktopConfig({ serverUrl, closeToTray, autoCheckUpdates } = {}) {
+export async function saveDesktopConfig({ serverUrl, closeToTray, autoCheckUpdates, startMinimized } = {}) {
   const update = {};
   if (serverUrl !== undefined) update.serverUrl = normalizeDesktopServerUrl(serverUrl);
   if (typeof closeToTray === "boolean") update.closeToTray = closeToTray;
   if (typeof autoCheckUpdates === "boolean") update.autoCheckUpdates = autoCheckUpdates;
+  if (typeof startMinimized === "boolean") update.startMinimized = startMinimized;
 
   const save = configSaveTail.then(async () => {
     let saved;
@@ -375,6 +376,7 @@ export async function saveDesktopConfig({ serverUrl, closeToTray, autoCheckUpdat
       throw new Error("The desktop app could not confirm that server settings were saved.");
     }
     const detail = { serverUrl: saved.serverUrl, closeToTray: saved.closeToTray, autoCheckUpdates: saved.autoCheckUpdates };
+    if (typeof saved.startMinimized === "boolean") detail.startMinimized = saved.startMinimized;
     try {
       localStorage.setItem(DESKTOP_SERVER_URL_KEY, detail.serverUrl);
       localStorage.setItem(DESKTOP_CLOSE_TO_TRAY_KEY, String(detail.closeToTray));

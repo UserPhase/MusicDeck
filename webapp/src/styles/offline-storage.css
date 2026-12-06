@@ -3,19 +3,35 @@
 .offline-status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
 .offline-status-banner > span:last-child { flex: 1 1 320px; }
 .offline-storage-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; }
-.offline-storage-eyebrow { color: var(--text-muted); font-size: 10px; letter-spacing: .15em; }
 .offline-storage-heading h3 { margin: 8px 0 0; color: var(--text); font-size: 20px; font-weight: 600; }
 .offline-storage-connection { border: 1px solid var(--panel-border); border-radius: 4px; padding: 5px 10px; color: var(--text-secondary); font-size: 11px; text-transform: uppercase; letter-spacing: .1em; }
 .offline-storage-detail, .offline-storage-actions p { color: var(--text-muted); font-size: 12px; line-height: 1.7; }
-.offline-storage-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--panel-border); margin-top: 22px; }
+.offline-storage-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); border-top: 1px solid var(--panel-border); }
 .offline-storage-actions article { display: flex; flex-direction: column; align-items: flex-start; padding: 20px 16px; border-right: 1px solid var(--panel-border); }
 .offline-storage-actions article:first-child { padding-left: 0; }
 .offline-storage-actions article:last-child { border-right: 0; }
-.offline-storage-actions h3 { font-size: 14px; color: var(--text); margin: 0; }
+.offline-storage-actions h4 { font-size: 14px; color: var(--text); margin: 0; }
 .offline-storage-actions p { flex: 1; }
 .offline-storage-actions button { white-space: normal; text-align: left; }
-.offline-storage-confirm { border-left: 2px solid var(--accent); padding-left: 12px; }
-.offline-storage-confirm button { margin: 4px 0; }
+.offline-storage-removal { border-top: 1px solid var(--panel-border); padding-top: 1rem; }
+.offline-storage-removal > h3 { margin-top: 0; }
+.offline-storage-removal > p { color: var(--text-secondary); font-size: .8125rem; }
+.desktop-storage-rows { border-block: 1px solid var(--panel-border); }
+.desktop-storage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding: 18px 0;
+}
+.desktop-storage-row + .desktop-storage-row { border-top: 1px solid var(--panel-border); }
+.desktop-storage-row > div:first-child { flex: 1 1 16rem; min-width: 0; }
+.desktop-storage-row h3 { margin: 0; font-size: 15px; }
+.desktop-storage-row h3 span { margin-inline-start: .5em; color: var(--text-secondary); font-weight: 400; }
+.desktop-storage-row p { margin: .35rem 0 0; color: var(--text-secondary); font-size: 13px; }
+.desktop-storage-row .desktop-storage-path { color: var(--text); overflow-wrap: anywhere; }
+.desktop-storage-row .settings-cache-button { max-width: 100%; white-space: normal; }
 @media (max-width: 800px) {
   .offline-storage-actions { grid-template-columns: 1fr; }
   .offline-storage-actions article, .offline-storage-actions article:first-child { padding: 18px 0; border-right: 0; border-bottom: 1px solid var(--panel-border); }

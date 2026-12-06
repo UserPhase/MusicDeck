@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { useBranding } from "../context/BrandingContext";
 import BrandMark from "../components/BrandMark";
 import DesktopWindowControls from "../components/desktop/DesktopWindowControls";
 import {
@@ -35,6 +36,7 @@ function readRememberedUsername() {
 function Login({ redirectTo } = {}) {
   const navigate = useNavigate();
   const { signIn } = useAuth();
+  const { appName } = useBranding();
   const isDesktop = isDesktopRuntime();
 
   const [username, setUsername] = useState(readRememberedUsername);
@@ -98,12 +100,13 @@ function Login({ redirectTo } = {}) {
   return (
     <div className="login-page">
       <DesktopWindowControls floating />
+      <BrandMark size={56} alt={appName} />
       <form
         className="login-form"
+        aria-labelledby="login-title"
         onSubmit={handleSubmit}
       >
-        <BrandMark size={56} />
-        <h1>Welcome back</h1>
+        <h1 id="login-title">Welcome back</h1>
 
         <p>
           Sign in to your music library.

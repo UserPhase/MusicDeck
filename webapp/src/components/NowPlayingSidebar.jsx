@@ -25,6 +25,8 @@ import ArtistBiography from "./ArtistBiography";
 import TrackArtistLinks from "./TrackArtistLinks";
 import LyricsView from "./player/LyricsView";
 import PrivateListeningBadge from "./player/PrivateListeningBadge";
+import DeviceSelectorButton from "./player/DeviceSelectorButton";
+import PlayerAudioTools from "./player/PlayerAudioTools";
 import { LyricsPlaybackControls, MobilePlaybackControls, MobileTrackActions } from "./Player";
 
 function cycleDialogFocus(event) {
@@ -40,8 +42,8 @@ function cycleDialogFocus(event) {
 }
 
 function NowPlayingSidebar({
-  isOpen, onClose, onOpenQueue, mobile = false, closeButtonRef, covered,
-  queueButtonRef, fullScreenLyrics, onOpenLyrics, lyricsButtonRef,
+  id, isOpen, onClose, onOpenQueue, mobile = false, closeButtonRef, covered,
+  queueButtonRef, fullScreenLyrics, onOpenLyrics, lyricsButtonRef, showPlaybackTools, showMobileVolume,
 }) {
   const [lyricsResult, setLyricsResult] = useState(null);
   const headerDrag = useRef(null);
@@ -131,7 +133,7 @@ function NowPlayingSidebar({
     <section className="now-playing-next-queue" aria-labelledby="next-in-queue-title">
       <header className="now-playing-next-header">
         <h3 id="next-in-queue-title">Next in queue</h3>
-        {!mobile && <button type="button" onClick={onOpenQueue}>Open queue</button>}
+        {!mobile && <button type="button" ref={queueButtonRef} onClick={onOpenQueue}>Open queue</button>}
       </header>
       {nextTrack ? (
         <div className="now-playing-next-track">
@@ -151,7 +153,7 @@ function NowPlayingSidebar({
   );
 
   return (
-    <aside className={`right-sidebar now-playing-sidebar sidebar-panel${covered ? " is-covered" : ""}`}
+    <aside id={id} className={`right-sidebar now-playing-sidebar sidebar-panel${covered ? " is-covered" : ""}`}
       role={mobile ? "dialog" : undefined} inert={covered || undefined}
       aria-label="Now Playing" aria-modal={(mobile && !covered) || undefined}
       onKeyDown={mobile ? cycleDialogFocus : undefined}>
@@ -173,9 +175,17 @@ function NowPlayingSidebar({
         {mobile ? (
           <div className="mobile-now-playing-deck">
             {trackInfo}
-            <MobilePlaybackControls player={player} onOpenQueue={onOpenQueue} queueButtonRef={queueButtonRef} />
+            <MobilePlaybackControls player={player} onOpenQueue={onOpenQueue} queueButtonRef={queueButtonRef}
+              showVolume={showMobileVolume} />
           </div>
         ) : trackInfo}
+
+        {showPlaybackTools && !mobile && (
+          <div className="apple-playback-tools" role="group" aria-label="Playback options">
+            <DeviceSelectorButton />
+            <PlayerAudioTools />
+          </div>
+        )}
 
         {currentSong && (
           <>

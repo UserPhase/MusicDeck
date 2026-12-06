@@ -125,7 +125,9 @@ pub fn classify_integration_request(
     if path == "/api/v1/new-releases/scan" {
         return Some(PrivacyCategory::Metadata);
     }
-    if path.starts_with("/api/v1/scrobble/") && *method != Method::DELETE {
+    let scrobble_preference = *method == Method::PATCH
+        && matches!(path, "/api/v1/scrobble/lastfm" | "/api/v1/scrobble/listenbrainz");
+    if path.starts_with("/api/v1/scrobble/") && *method != Method::DELETE && !scrobble_preference {
         return Some(PrivacyCategory::External);
     }
 

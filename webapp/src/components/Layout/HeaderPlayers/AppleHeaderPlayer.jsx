@@ -1,3 +1,5 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { usePlayer } from "../../../context/PlayerContext";
 import { useAlbumArtwork } from "../../../hooks/useAlbumArtwork";
 import { usePlaybackDisplayPosition } from "../../../hooks/usePlaybackDisplayPosition";
@@ -7,6 +9,7 @@ import { formatTime } from "../../Player";
 import AudioQualityBadge from "../../player/AudioQualityBadge";
 import PlayerAudioTools from "../../player/PlayerAudioTools";
 import DeviceSelectorButton from "../../player/DeviceSelectorButton";
+import FloatingPanel from "../../ui/FloatingPanel";
 
 function HeaderScrubber({ player }) {
   const { currentSong, duration, seek } = player;
@@ -88,8 +91,15 @@ function TransportIcon({ name, repeatOne }) {
  * lyrics/queue panel toggles. Reads the same PlayerContext as the bottom
  * bar, so switching layouts never interrupts playback.
  */
-function AppleHeaderPlayer() {
+function AppleHeaderPlayer({ condensed = false, compact = false, onOpenPanel, optionsButtonRef }) {
   const player = usePlayer();
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const localOptionsRef = useRef(null);
+  const optionsRef = optionsButtonRef ?? localOptionsRef;
+  const optionsId = useId();
+  useEffect(() => {
+    if (!condensed) setOptionsOpen(false);
+  }, [condensed]);
   const {
     currentSong,
     isPlaying,
@@ -124,9 +134,18 @@ function AppleHeaderPlayer() {
   const isQueueOpen = activeSidebar === "queue";
 
   const togglePanel = (panel) => setActiveSidebar((current) => current === panel ? "none" : panel);
+  function openPanel(panel) {
+    setOptionsOpen(false);
+    if (onOpenPanel) onOpenPanel(panel);
+    else {
+      togglePanel(panel);
+      optionsRef.current?.focus({ preventScroll: true });
+    }
+  }
 
   return (
-    <div className="header-player" role="region" aria-label="Playback controls">
+    <div className={`header-player${condensed ? " header-player--condensed" : ""}`}
+      role="region" aria-label="Playback controls">
       <div className="header-player-transport">
         <button
           type="button"
@@ -138,7 +157,7 @@ function AppleHeaderPlayer() {
         >
           <TransportIcon name="shuffle" />
         </button>
-        <button type="button" className="header-player-button" onClick={previousSong} disabled={!hasSong} aria-label="Previous song">
+        <button type="button" className="header-player-button header-player-previous" onClick={previousSong} disabled={!hasSong} aria-label="Previous song">
           <TransportIcon name="previous" />
         </button>
         <button
@@ -173,22 +192,24 @@ function AppleHeaderPlayer() {
         </span>
         <div className="header-player-meta">
           <div className="header-player-title-row">
-            <span className="header-player-title">{hasSong ? currentSong.title || "Unknown title" : "Nothing playing"}</span>
-            {isPreview && hasSong && <span className="audio-badge audio-badge-preview now-audio-badge">PREVIEW</span>}
-            {hasSong && !isPreview && !isRemotePlayback && !isCasting && <AudioQualityBadge />}
-            {isPreview && hasSong && canImport && (
+            <span className="header-player-title" data-title-fit-text title={currentSong?.title}>{hasSong ? currentSong.title || "Unknown title" : "Nothing playing"}</span>
+            {!condensed && isPreview && hasSong && <span className="audio-badge audio-badge-preview now-audio-badge">PREVIEW</span>}
+            {!condensed && hasSong && !isPreview && !isRemotePlayback && !isCasting && <AudioQualityBadge fitTitle />}
+            {!condensed && isPreview && hasSong && canImport && (
               <button type="button" className="now-preview-import" onClick={importPreviewTrack} disabled={isImportDisabled}>
                 {importLabel}
               </button>
             )}
-            {playbackUnavailable && <span className="now-badge now-badge-unavailable" role="status">Unavailable</span>}
+            {!condensed && playbackUnavailable && <span className="now-badge now-badge-unavailable" role="status">Unavailable</span>}
           </div>
           <span className="header-player-artist">
-            {hasSong ? [currentSong.artist || "Unknown artist", currentSong.album].filter(Boolean).join(" — ") : "Choose a song to start"}
+            {playbackUnavailable && condensed ? "Unavailable" : hasSong
+              ? [currentSong.artist || "Unknown artist", condensed ? (isPreview ? "Preview" : null) : currentSong.album].filter(Boolean).join(" — ")
+              : "Choose a song to start"}
           </span>
           <HeaderScrubber player={player} />
         </div>
-        {hasSong && (
+        {hasSong && !condensed && (
           <button
             type="button"
             className={`header-player-like${isCurrentSongLiked ? " liked" : ""}`}
@@ -200,7 +221,34 @@ function AppleHeaderPlayer() {
         )}
       </div>
 
-      <div className="header-player-actions">
+      {condensed ? (
+        <div className="header-player-actions">
+          <button type="button" className="header-player-button" ref={optionsRef} onClick={() => setOptionsOpen(open => !open)}
+            aria-label="More playback options" aria-haspopup="menu" aria-expanded={optionsOpen} aria-controls={optionsOpen ? optionsId : undefined}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" /></svg>
+          </button>
+          {optionsOpen && <FloatingPanel id={optionsId} anchorRef={optionsRef} className="account-menu"
+            aria-label="Playback options" onClose={() => setOptionsOpen(false)}>
+            <button type="button" className="account-menu-item" role="menuitem" onClick={() => openPanel("now-playing")}>
+              {isNowPlayingOpen ? "Close Now Playing" : "Now Playing and lyrics"}
+            </button>
+            <button type="button" className="account-menu-item" role="menuitem" onClick={() => openPanel("queue")}>
+              {isQueueOpen ? "Close queue" : "Queue"}
+            </button>
+            {hasSong && <>
+              <button type="button" className="account-menu-item" role="menuitem" onClick={previousSong}>Previous song</button>
+              <button type="button" className="account-menu-item" role="menuitemcheckbox" aria-checked={isShuffleEnabled} onClick={toggleShuffle}>Shuffle</button>
+              <button type="button" className="account-menu-item" role="menuitem" onClick={toggleLoop}>
+                Repeat{isLooping ? (repeatMode === "one" ? " one" : " queue") : " off"}
+              </button>
+              <button type="button" className="account-menu-item" role="menuitem" onClick={toggleLike}>{isCurrentSongLiked ? "Unlike song" : "Like song"}</button>
+            </>}
+            {isPreview && hasSong && canImport && <button type="button" className="account-menu-item" role="menuitem"
+              disabled={isImportDisabled} onClick={importPreviewTrack}>{importLabel}</button>}
+            {compact && <Link to="/downloads" className="account-menu-item" role="menuitem" onClick={() => setOptionsOpen(false)}>Downloads</Link>}
+          </FloatingPanel>}
+        </div>
+      ) : <div className="header-player-actions">
         <label className="header-player-volume">
           <span aria-hidden="true">🔊</span>
           <input
@@ -235,7 +283,7 @@ function AppleHeaderPlayer() {
         </button>
         <DeviceSelectorButton compact />
         <PlayerAudioTools />
-      </div>
+      </div>}
 
       {playbackMessage && (
         <div className="header-player-toast" role="status" aria-live="polite">{playbackMessage}</div>

@@ -1,18 +1,23 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 
 import {
   analyzeSilence,
   getUserSettings,
-  updateUserSettings,
   USER_SETTINGS_CHANGED_EVENT,
   SILENCE_ANALYZED_EVENT,
 } from "../api/musicdeck";
 import { DEFAULT_CROSSFADE_SECONDS, clampCrossfadeDuration, isTransitionMode, usePlayer } from "../context/PlayerContext";
 import LoudnessScanControl from "../components/LoudnessScanControl";
-import BrandMark from "../components/BrandMark";
 import PlayerSettings from "../components/PlayerSettings";
 import DataExportPanel from "../components/settings/DataExportPanel";
 import OfflineStoragePanel from "../components/settings/OfflineStoragePanel";
+import ScrobbleSettingsPanel from "../components/settings/ScrobbleSettingsPanel";
+import DesktopBehaviorSettings from "../components/settings/DesktopBehaviorSettings";
+import { useAuth } from "../context/AuthContext";
+import { useSettingsAutosave } from "../hooks/useSettingsAutosave";
+import { isDesktopRuntime } from "../services/desktop/desktopRuntime";
+import { playbackFeatureEnabled } from "../services/playbackFeatures";
 import TasteProfileView from "../views/settings/TasteProfileView";
 import { isShuffleMode } from "../utils/shuffle";
 import SilenceScanControl from "../components/SilenceScanControl";
@@ -38,6 +43,7 @@ import {
   normalizeLayoutPreset,
   saveLayoutPresetPreference,
 } from "../utils/layoutPreset";
+import "../styles/settings.css";
 
 const EqualizerSettings = lazy(() => import("../components/settings/EqualizerSettings"));
 
@@ -56,6 +62,16 @@ function getSetting(settings, key, fallback) {
 
 function Settings() {
   const player = usePlayer() || {};
+  const hasTaste = Boolean(useAuth()?.session?.id);
+  const desktop = isDesktopRuntime();
+  const silenceAvailable = playbackFeatureEnabled("silenceTrimming");
+  const normalizationAvailable = playbackFeatureEnabled("serverNormalization");
+  const equalizerAvailable = playbackFeatureEnabled("audioEffects") && player.audioEngine &&
+    (window.AudioContext || window.webkitAudioContext);
+  const { save, saved, saving, error: saveError, retry } = useSettingsAutosave();
+  const [connectionsVisible, setConnectionsVisible] = useState(false);
+  const [appearanceNotice, setAppearanceNotice] = useState("");
+  const [appearanceSaving, setAppearanceSaving] = useState(false);
   const {
     currentSong = null,
     crossfadeDuration: globalCrossfadeDuration = DEFAULT_CROSSFADE_SECONDS,
@@ -86,6 +102,8 @@ function Settings() {
   const [silenceTrimEnabled, setSilenceTrimEnabled] = useState(false);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState(-35);
   const [silenceMinSeconds, setSilenceMinSeconds] = useState(0.5);
+  const savedThreshold = useRef(-35);
+  const savedMinimum = useRef(0.5);
   const [crossfadeDuration, setCrossfadeDuration] = useState(() =>
     clampCrossfadeDuration(globalCrossfadeDuration),
   );
@@ -114,9 +132,7 @@ function Settings() {
   const [isEndlessPlaybackEnabled, setIsEndlessPlaybackEnabled] = useState(globalEndlessPlaybackEnabled);
   useEffect(() => setIsEndlessPlaybackEnabled(globalEndlessPlaybackEnabled), [globalEndlessPlaybackEnabled]);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
-  const [message, setMessage] = useState("");
   const [reanalyzing, setReanalyzing] = useState(false);
   const [reanalyzeMessage, setReanalyzeMessage] = useState("");
   const [cacheMessage, setCacheMessage] = useState("");
@@ -162,14 +178,10 @@ function Settings() {
           setSilenceTrimEnabled(
             Boolean(getSetting(settings, "playback.silenceTrim.enabled", false)),
           );
-          setSilenceThresholdDb(
-            Number(getSetting(settings, "playback.silenceTrim.thresholdDb", -35)),
-          );
-          setSilenceMinSeconds(
-            Number(
-              getSetting(settings, "playback.silenceTrim.minSilenceSeconds", 0.5),
-            ),
-          );
+          savedThreshold.current = Number(getSetting(settings, "playback.silenceTrim.thresholdDb", -35));
+          savedMinimum.current = Number(getSetting(settings, "playback.silenceTrim.minSilenceSeconds", 0.5));
+          setSilenceThresholdDb(savedThreshold.current);
+          setSilenceMinSeconds(savedMinimum.current);
 
           const savedCrossfadeDuration = Number(
             getSetting(settings, "playback.crossfadeDuration", Number.NaN),
@@ -304,40 +316,19 @@ function Settings() {
     };
   }, []);
 
-  async function handleSubmit(event) {
-    event.preventDefault();
+  function saveSilence(key, value) {
+    const detail = { [key]: value };
+    window.dispatchEvent(new CustomEvent(USER_SETTINGS_CHANGED_EVENT, { detail }));
+    save(detail);
+  }
 
-    try {
-      setSaving(true);
-      setMessage("");
-      setError(null);
-      const silenceSettings = {
-        "playback.silenceTrim.enabled": silenceTrimEnabled,
-        "playback.silenceTrim.thresholdDb": Number(silenceThresholdDb),
-        "playback.silenceTrim.minSilenceSeconds": Number(silenceMinSeconds),
-      };
-      await updateUserSettings({
-        ...silenceSettings,
-        "playback.crossfadeDuration": Number(crossfadeDuration),
-        "playback.transitionMode": transitionMode,
-        "playback.shuffleMode": shuffleMode,
-        "playback.albumAware": isAlbumAware,
-        "playback.streamQuality": streamQuality,
-        "playback.downloadQuality": downloadQuality,
-        "playback.normalization.enabled": isReplayGainEnabled,
-        "playback.normalization.targetLufs": normalizationTarget,
-        "ui.layoutDensity": layoutDensity,
-        "ui.accentColor": accentColor,
-        "ui.autoOpenSidebar": autoOpenSidebar,
-        "playback.autoplay.enabled": isEndlessPlaybackEnabled,
-      });
-      window.dispatchEvent(new CustomEvent(USER_SETTINGS_CHANGED_EVENT, { detail: silenceSettings }));
-      setMessage("Settings saved.");
-    } catch (err) {
-      setError(err.message || "Could not save settings.");
-    } finally {
-      setSaving(false);
-    }
+  function saveSilenceNumber(event, key, setValue, fallback) {
+    const input = event.currentTarget;
+    const next = input.validity.valid && input.value !== "" ? input.valueAsNumber : fallback.current;
+    setValue(next);
+    if (next === fallback.current) return;
+    fallback.current = next;
+    saveSilence(key, next);
   }
 
   function storeLocally(key, value) {
@@ -352,17 +343,20 @@ function Settings() {
     setCrossfadeDuration(nextDuration);
     if (changeCrossfadeDuration) changeCrossfadeDuration(nextDuration);
     else storeLocally("playerCrossfadeDuration", String(nextDuration));
+    save({ "playback.crossfadeDuration": nextDuration });
   }
 
   function handleTransitionModeChange(nextMode) {
     setTransitionMode(nextMode);
     if (changeTransitionMode) changeTransitionMode(nextMode);
     else storeLocally("playerTransitionMode", nextMode);
+    save({ "playback.transitionMode": nextMode });
   }
 
   function handleStreamQualityChange(event) {
     const nextQuality = event.target.value;
     setStreamQuality(nextQuality);
+    save({ "playback.streamQuality": nextQuality });
     changeStreamQuality?.(nextQuality);
 
     if (!changeStreamQuality) {
@@ -377,6 +371,7 @@ function Settings() {
   function handleDownloadQualityChange(event) {
     const nextQuality = event.target.value;
     setDownloadQuality(nextQuality);
+    save({ "playback.downloadQuality": nextQuality });
     changeDownloadQuality?.(nextQuality);
 
     if (!changeDownloadQuality) {
@@ -391,6 +386,7 @@ function Settings() {
   function handleReplayGainChange(event) {
     const nextEnabled = event.target.checked;
     setIsReplayGainEnabled(nextEnabled);
+    save({ "playback.normalization.enabled": nextEnabled });
     changeReplayGainEnabled?.(nextEnabled);
 
     if (!changeReplayGainEnabled) {
@@ -418,25 +414,29 @@ function Settings() {
   }, []);
 
   async function handleThemeChange(nextTheme) {
-    if (nextTheme === theme) return;
+    if (nextTheme === theme || appearanceSaving) return;
     themeTouchedRef.current = true;
     setThemeError(null);
+    setAppearanceSaving(true); setAppearanceNotice("");
     try {
       await saveThemePreference(nextTheme);
+      setAppearanceNotice("Theme saved.");
     } catch (err) {
       setThemeError(err.message || "Could not save theme.");
-    }
+    } finally { setAppearanceSaving(false); }
   }
 
   async function handleLayoutPresetChange(nextPreset) {
-    if (nextPreset === layoutPreset) return;
+    if (nextPreset === layoutPreset || appearanceSaving) return;
     layoutPresetTouchedRef.current = true;
     setLayoutPresetError(null);
+    setAppearanceSaving(true); setAppearanceNotice("");
     try {
       await saveLayoutPresetPreference(nextPreset);
+      setAppearanceNotice("Layout style saved.");
     } catch (err) {
       setLayoutPresetError(err.message || "Could not save layout style.");
-    }
+    } finally { setAppearanceSaving(false); }
   }
 
   function handleLayoutPresetKeyDown(event) {
@@ -451,6 +451,7 @@ function Settings() {
 
   function handleLayoutDensityChange(nextDensity) {
     setLayoutDensity(nextDensity);
+    save({ "ui.layoutDensity": nextDensity });
     changeLayoutDensity?.(nextDensity);
 
     if (!changeLayoutDensity) {
@@ -465,16 +466,18 @@ function Settings() {
   function handleAccentColorChange(nextAccentColor) {
     const normalizedColor = normalizeAccentColor(nextAccentColor);
     setAccentColor(normalizedColor);
+    save({ "ui.accentColor": normalizedColor });
     changeAccentColor?.(normalizedColor);
     if (!changeAccentColor) {
-      localStorage.setItem("playerAccentColor", normalizedColor);
+      storeLocally("playerAccentColor", normalizedColor);
       document.documentElement.style.setProperty("--color-accent", normalizedColor);
     }
   }
 
-  function handleQueuePreferenceChange(value, setValue, changeValue, storageKey) {
+  function handleQueuePreferenceChange(value, setValue, changeValue, storageKey, settingKey) {
     const nextEnabled = value.target.checked;
     setValue(nextEnabled);
+    save({ [settingKey]: nextEnabled });
     changeValue?.(nextEnabled);
 
     if (!changeValue) {
@@ -538,207 +541,35 @@ function Settings() {
 
   if (loading) return <div className="loading">Loading settings...</div>;
 
+  const sections = [
+    ["settings-interface", "Interface & Layout"],
+    ["settings-audio", "Audio & Playback"],
+    ["settings-downloads", "Downloads & Offline Storage"],
+    ...(connectionsVisible ? [["settings-connections", "Connections & Scrobbling"]] : []),
+    ...(hasTaste ? [["settings-taste", "Taste & Privacy"]] : []),
+    ["settings-backup", "Backup & Data Portability"],
+    ["settings-profile", "Account & Profile"],
+  ];
+
   return (
-    <div className="settings-page">
-      <header className="settings-header">
-        <span>Preferences</span>
-        <h1 className="brand-heading"><BrandMark size={32} />Settings</h1>
-        <p>Keep playback precise and the rest out of your way.</p>
-      </header>
-
-      {error && <div className="error">{error}</div>}
-
-      <form className="settings-form" onSubmit={handleSubmit}>
-        <section className="settings-section" aria-labelledby="audio-playback-title">
-          <div className="settings-section-heading">
-            <span>01</span>
-            <h2 id="audio-playback-title">Audio &amp; Playback</h2>
+    <div className="settings-page settings-page--sections">
+      <header className="settings-header"><h1>Settings</h1></header>
+      {error && <p className="settings-inline-error" role="alert">{error}</p>}
+      <div className="settings-layout">
+        <aside className="settings-navigation">
+          <nav aria-label="Settings sections">
+            {sections.map(([id, label]) => <a key={id} href={`#${id}`}>{label}</a>)}
+          </nav>
+          <div className="settings-save-feedback">
+            <p role="status">{saving || appearanceSaving ? "Saving preferences…" : (saved || appearanceNotice) && "Preferences saved."}</p>
+            {saveError && <p className="settings-inline-error" role="alert">{saveError}{" "}
+              <button type="button" className="settings-storage-refresh" onClick={retry}>Retry sync</button></p>}
           </div>
+        </aside>
 
-          <article className="settings-row">
-            <div className="settings-row-copy">
-              <h3>Endless Playback</h3>
-              <p>Keep the queue going with library tracks, or start another pass through the playlist.</p>
-            </div>
-            <label className="settings-switch" aria-label="Endless Playback">
-              <input
-                type="checkbox"
-                checked={isEndlessPlaybackEnabled}
-                onChange={(event) => handleQueuePreferenceChange(event, setIsEndlessPlaybackEnabled, changeEndlessPlaybackEnabled, "playerAutoplayEnabled")}
-              />
-              <span aria-hidden="true" />
-            </label>
-          </article>
-
-          {player.audioEngine && <Suspense fallback={<p role="status">Loading equalizer…</p>}>
-            <EqualizerSettings engine={player.audioEngine} local={!player.isCasting && !player.isRemotePlayback}
-              playing={player.isPlaying && !player.isBuffering} />
-          </Suspense>}
-
-          <article className="settings-row settings-row-featured">
-            <div className="settings-row-copy">
-              <h3>Automatic Silence Trimming</h3>
-              <p>
-                Skip detected silence at the beginning and end of library tracks
-                when matching silence analysis is available.
-              </p>
-            </div>
-            <label
-              className="settings-switch"
-              aria-label="Automatic Silence Trimming"
-            >
-              <input
-                type="checkbox"
-                checked={silenceTrimEnabled}
-                onChange={(event) => setSilenceTrimEnabled(event.target.checked)}
-              />
-              <span aria-hidden="true" />
-            </label>
-          </article>
-
-          <div className="settings-detail-grid" aria-label="Silence trimming controls">
-            <label>
-              <span>Silence threshold (dB)</span>
-              <input
-                type="number"
-                min="-100"
-                max="0"
-                step="1"
-                value={silenceThresholdDb}
-                onChange={(event) => setSilenceThresholdDb(event.target.value)}
-                disabled={!silenceTrimEnabled}
-              />
-            </label>
-            <label>
-              <span>Minimum silence duration (seconds)</span>
-              <input
-                type="number"
-                min="0.1"
-                max="30"
-                step="0.1"
-                value={silenceMinSeconds}
-                onChange={(event) => setSilenceMinSeconds(event.target.value)}
-                disabled={!silenceTrimEnabled}
-              />
-            </label>
-          </div>
-
-          <SilenceScanControl disabled={!silenceTrimEnabled} thresholdDb={silenceThresholdDb} minSilenceSeconds={silenceMinSeconds}>
-            <button
-              type="button"
-              className="account-secondary"
-              onClick={handleReanalyze}
-              disabled={!silenceTrimEnabled || !currentSong || reanalyzing}
-            >
-              {reanalyzing ? "Analyzing..." : "Re-analyze current track"}
-            </button>
-          </SilenceScanControl>
-          {reanalyzeMessage && (
-            <span className="settings-inline-message">{reanalyzeMessage}</span>
-          )}
-
-          <PlayerSettings
-            isAlbumAware={isAlbumAware}
-            onAlbumAwareChange={(enabled) => {
-              setIsAlbumAware(enabled);
-              if (changeAlbumAware) changeAlbumAware(enabled);
-              else storeLocally("playerAlbumAware", String(enabled));
-            }}
-            shuffleMode={shuffleMode}
-            onShuffleModeChange={(mode) => {
-              setShuffleMode(mode);
-              if (changeShuffleMode) changeShuffleMode(mode);
-              else storeLocally("playerShuffleMode", mode);
-            }}
-            transitionMode={transitionMode}
-            crossfadeDuration={crossfadeDuration}
-            onTransitionModeChange={handleTransitionModeChange}
-            onCrossfadeDurationChange={handleCrossfadeChange}
-          />
-
-          <article className="settings-row">
-            <div className="settings-row-copy">
-              <h3>Streaming Quality</h3>
-              <p>Choose the maximum bitrate used when your music server transcodes.</p>
-            </div>
-            <label className="settings-select-control">
-              <span>Streaming quality</span>
-              <select value={streamQuality} onChange={handleStreamQualityChange}>
-                <option value="128">128 kbps</option>
-                <option value="256">256 kbps</option>
-                <option value="320">320 kbps</option>
-                <option value="direct">Direct passthrough (no server normalization)</option>
-                <option value="original">Original</option>
-              </select>
-            </label>
-          </article>
-
-          <article className="settings-row">
-            <div className="settings-row-copy">
-              <h3>Download Quality</h3>
-              <p>Original keeps the library file. Bitrate limits can convert larger files to MP3.</p>
-            </div>
-            <label className="settings-select-control">
-              <span>Download quality</span>
-              <select value={downloadQuality} onChange={handleDownloadQualityChange}>
-                <option value="lossless">Original file</option>
-                <option value="320kbps">Up to 320 kbps</option>
-                <option value="256kbps">Up to 256 kbps</option>
-                <option value="192kbps">Up to 192 kbps</option>
-                <option value="128kbps">Up to 128 kbps</option>
-              </select>
-            </label>
-          </article>
-
-          <article className="settings-row">
-            <div className="settings-row-copy">
-              <h3>Volume Normalization</h3>
-              <p>Songs start immediately. Volume adjusts smoothly as tracks are measured, and upcoming songs prepare in the background. Your original files stay unchanged.</p>
-            </div>
-            <label
-              className="settings-switch"
-              aria-label="Volume Normalization"
-            >
-              <input
-                type="checkbox"
-                checked={isReplayGainEnabled}
-                onChange={handleReplayGainChange}
-              />
-              <span aria-hidden="true" />
-            </label>
-          </article>
-          <div className={`settings-normalization-options${!isReplayGainEnabled ? " is-disabled" : ""}`}
-            role="group" aria-label="Volume normalization options" aria-disabled={!isReplayGainEnabled}
-            aria-describedby={!isReplayGainEnabled ? "normalization-options-hint" : undefined}>
-            {!isReplayGainEnabled && <p id="normalization-options-hint" className="settings-normalization-hint">Enable Volume Normalization to change the loudness target or scan your library.</p>}
-            <article className="settings-row settings-normalization-target">
-              <div className="settings-row-copy">
-                <h3>Loudness target</h3>
-                <p>Applies only to your account. Peak protection stays on, so very dynamic songs may play a little quieter.</p>
-              </div>
-              <label className="settings-select-control">
-                <span>Loudness target</span>
-                <select value={normalizationTarget} disabled={!isReplayGainEnabled} onChange={event => {
-                  const target = Number(event.target.value);
-                  setNormalizationTarget(target);
-                  changeNormalizationTarget?.(target);
-                }}>
-                  <option value={-18}>−18 LUFS · More headroom</option>
-                  <option value={-16}>−16 LUFS · Balanced</option>
-                  <option value={-14}>−14 LUFS · Louder</option>
-                </select>
-              </label>
-            </article>
-            <LoudnessScanControl disabled={!isReplayGainEnabled} />
-          </div>
-        </section>
-
-        <section className="settings-section" aria-labelledby="interface-layout-title">
-          <div className="settings-section-heading">
-            <span>02</span>
-            <h2 id="interface-layout-title">Interface &amp; Layout</h2>
-          </div>
-
+        <div className="settings-form">
+        <section className="settings-section" id="settings-interface" aria-labelledby="settings-interface-title">
+          <div className="settings-section-heading"><span aria-hidden="true">01</span><h2 id="settings-interface-title">Interface &amp; Layout</h2></div>
           <article className="settings-row settings-theme-row">
             <div className="settings-row-copy">
               <h3>Theme</h3>
@@ -759,6 +590,7 @@ function Settings() {
                   key={option.value}
                   type="button"
                   role="radio"
+                  disabled={appearanceSaving}
                   aria-checked={theme === option.value}
                   className={theme === option.value ? "active" : ""}
                   onClick={() => handleThemeChange(option.value)}
@@ -769,12 +601,34 @@ function Settings() {
             </div>
           </article>
 
+          <article className="settings-row settings-accent-row">
+            <div className="settings-row-copy">
+              <h3>Accent Color</h3>
+              <p>Choose the highlight used for playback controls and active states.</p>
+            </div>
+            <div className="settings-accent-swatches" role="radiogroup" aria-label="Accent Color">
+              {ACCENT_COLORS.map((accent) => (
+                <button
+                  key={accent.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={accentColor === accent.value}
+                  aria-label={accent.label}
+                  className={accentColor === accent.value ? "active" : ""}
+                  style={{ "--swatch-color": accent.value }}
+                  onClick={() => handleAccentColorChange(accent.value)}
+                >
+                  <span aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          </article>
+
           <article className="settings-row settings-layout-preset-row">
             <div className="settings-row-copy">
               <h3>Layout Style</h3>
               <p>
                 Choose the app structure you feel at home in. Switching is instant, keeps your music playing, and syncs to your account.
-                Below 768px every style uses the same mobile layout.
               </p>
               {layoutPresetError && <p className="settings-inline-error" role="alert">{layoutPresetError}</p>}
             </div>
@@ -791,6 +645,7 @@ function Settings() {
                     key={option.value}
                     type="button"
                     role="radio"
+                      disabled={appearanceSaving}
                     aria-checked={isSelected}
                     aria-label={option.label}
                     aria-describedby={`layout-preset-${option.value}-description`}
@@ -855,36 +710,7 @@ function Settings() {
             </div>
           </article>
 
-          <article className="settings-row settings-accent-row">
-            <div className="settings-row-copy">
-              <h3>Accent Color</h3>
-              <p>Choose the highlight used for playback controls and active states.</p>
-            </div>
-            <div className="settings-accent-swatches" role="radiogroup" aria-label="Accent Color">
-              {ACCENT_COLORS.map((accent) => (
-                <button
-                  key={accent.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={accentColor === accent.value}
-                  aria-label={accent.label}
-                  className={accentColor === accent.value ? "active" : ""}
-                  style={{ "--swatch-color": accent.value }}
-                  onClick={() => handleAccentColorChange(accent.value)}
-                >
-                  <span aria-hidden="true" />
-                </button>
-              ))}
-            </div>
-          </article>
-        </section>
-
-        <section className="settings-section" aria-labelledby="queue-behavior-title">
-          <div className="settings-section-heading">
-            <span>03</span>
-            <h2 id="queue-behavior-title">Queue &amp; Behavior</h2>
-          </div>
-
+          {(layoutPreset === "spotify" || layoutPreset === "apple") && (
           <article className="settings-row">
             <div className="settings-row-copy">
               <h3>Auto-Open Now Playing Sidebar</h3>
@@ -894,20 +720,221 @@ function Settings() {
               <input
                 type="checkbox"
                 checked={autoOpenSidebar}
-                onChange={(event) => handleQueuePreferenceChange(event, setAutoOpenSidebar, changeAutoOpenSidebar, "playerAutoOpenSidebar")}
+                onChange={(event) => handleQueuePreferenceChange(event, setAutoOpenSidebar, changeAutoOpenSidebar, "playerAutoOpenSidebar", "ui.autoOpenSidebar")}
+              />
+              <span aria-hidden="true" />
+            </label>
+          </article>
+          )}
+          {desktop && <DesktopBehaviorSettings />}
+        </section>
+
+        <section className="settings-section" id="settings-audio" aria-labelledby="settings-audio-title">
+          <div className="settings-section-heading"><span aria-hidden="true">02</span><h2 id="settings-audio-title">Audio &amp; Playback</h2></div>
+          <h3 className="settings-group-title">Queue &amp; Transitions</h3>
+          <article className="settings-row">
+            <div className="settings-row-copy">
+              <h3>Endless Playback</h3>
+              <p>Keep the queue going with library tracks, or start another pass through the playlist.</p>
+            </div>
+            <label className="settings-switch" aria-label="Endless Playback">
+              <input
+                type="checkbox"
+                checked={isEndlessPlaybackEnabled}
+                onChange={(event) => handleQueuePreferenceChange(event, setIsEndlessPlaybackEnabled, changeEndlessPlaybackEnabled, "playerAutoplayEnabled", "playback.autoplay.enabled")}
+              />
+              <span aria-hidden="true" />
+            </label>
+          </article>
+          <PlayerSettings
+            isAlbumAware={isAlbumAware}
+            onAlbumAwareChange={(enabled) => {
+              setIsAlbumAware(enabled);
+              save({ "playback.albumAware": enabled });
+              if (changeAlbumAware) changeAlbumAware(enabled);
+              else storeLocally("playerAlbumAware", String(enabled));
+            }}
+            shuffleMode={shuffleMode}
+            onShuffleModeChange={(mode) => {
+              setShuffleMode(mode);
+              save({ "playback.shuffleMode": mode });
+              if (changeShuffleMode) changeShuffleMode(mode);
+              else storeLocally("playerShuffleMode", mode);
+            }}
+            transitionMode={transitionMode}
+            crossfadeDuration={crossfadeDuration}
+            onTransitionModeChange={handleTransitionModeChange}
+            onCrossfadeDurationChange={handleCrossfadeChange}
+          />
+
+          <h3 className="settings-group-title">Sound &amp; Quality</h3>
+          {equalizerAvailable && <Suspense fallback={<p role="status">Loading equalizer…</p>}>
+            <EqualizerSettings engine={player.audioEngine} local={!player.isCasting && !player.isRemotePlayback}
+              playing={player.isPlaying && !player.isBuffering} />
+          </Suspense>}
+          {silenceAvailable && <>
+          <article className="settings-row settings-row-featured">
+            <div className="settings-row-copy">
+              <h3>Automatic Silence Trimming</h3>
+              <p>
+                Skip detected silence at the beginning and end of library tracks
+                when matching silence analysis is available.
+              </p>
+            </div>
+            <label
+              className="settings-switch"
+              aria-label="Automatic Silence Trimming"
+            >
+              <input
+                type="checkbox"
+                checked={silenceTrimEnabled}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  setSilenceTrimEnabled(enabled);
+                  saveSilence("playback.silenceTrim.enabled", enabled);
+                }}
               />
               <span aria-hidden="true" />
             </label>
           </article>
 
-        </section>
-
-        <section className="settings-section" aria-labelledby="data-storage-title">
-          <div className="settings-section-heading">
-            <span>04</span>
-            <h2 id="data-storage-title">Data &amp; Storage</h2>
+          <div className="settings-detail-grid" aria-label="Silence trimming controls">
+            <label>
+              <span>Silence threshold (dB)</span>
+              <input
+                type="number"
+                min="-100"
+                max="0"
+                step="1"
+                value={silenceThresholdDb}
+                onChange={(event) => setSilenceThresholdDb(event.target.value)}
+                onBlur={(event) => saveSilenceNumber(event, "playback.silenceTrim.thresholdDb", setSilenceThresholdDb, savedThreshold)}
+                disabled={!silenceTrimEnabled}
+              />
+            </label>
+            <label>
+              <span>Minimum silence duration (seconds)</span>
+              <input
+                type="number"
+                min="0.1"
+                max="30"
+                step="0.1"
+                value={silenceMinSeconds}
+                onChange={(event) => setSilenceMinSeconds(event.target.value)}
+                onBlur={(event) => saveSilenceNumber(event, "playback.silenceTrim.minSilenceSeconds", setSilenceMinSeconds, savedMinimum)}
+                disabled={!silenceTrimEnabled}
+              />
+            </label>
           </div>
 
+          <SilenceScanControl disabled={!silenceTrimEnabled} thresholdDb={silenceThresholdDb} minSilenceSeconds={silenceMinSeconds}>
+            <button
+              type="button"
+              className="account-secondary"
+              onClick={handleReanalyze}
+              disabled={!silenceTrimEnabled || !currentSong || reanalyzing}
+            >
+              {reanalyzing ? "Analyzing..." : "Re-analyze current track"}
+            </button>
+          </SilenceScanControl>
+          {reanalyzeMessage && (
+            <span className="settings-inline-message">{reanalyzeMessage}</span>
+          )}
+          </>}
+          {normalizationAvailable && <>
+          <article className="settings-row">
+            <div className="settings-row-copy">
+              <h3>Volume Normalization</h3>
+              <p>Songs start immediately. Volume adjusts smoothly as tracks are measured, and upcoming songs prepare in the background. </p>
+            </div>
+            <label
+              className="settings-switch"
+              aria-label="Volume Normalization"
+            >
+              <input
+                type="checkbox"
+                checked={isReplayGainEnabled}
+                onChange={handleReplayGainChange}
+              />
+              <span aria-hidden="true" />
+            </label>
+          </article>
+          <div className={`settings-normalization-options${!isReplayGainEnabled ? " is-disabled" : ""}`}
+            role="group" aria-label="Volume normalization options" aria-disabled={!isReplayGainEnabled}
+            aria-describedby={!isReplayGainEnabled ? "normalization-options-hint" : undefined}>
+            {!isReplayGainEnabled && <p id="normalization-options-hint" className="settings-normalization-hint">Enable Volume Normalization to change the loudness target or scan your library.</p>}
+            <article className="settings-row settings-normalization-target">
+              <div className="settings-row-copy">
+                <h3>Loudness target</h3>
+                <p>Applies only to your account. Peak protection stays on, so very dynamic songs may play a little quieter.</p>
+              </div>
+              <label className="settings-select-control">
+                <span>Loudness target</span>
+                <select value={normalizationTarget} disabled={!isReplayGainEnabled} onChange={event => {
+                  const target = Number(event.target.value);
+                  setNormalizationTarget(target);
+                  save({ "playback.normalization.targetLufs": target });
+                  changeNormalizationTarget?.(target);
+                }}>
+                  <option value={-18}>−18 LUFS · More headroom</option>
+                  <option value={-16}>−16 LUFS · Balanced</option>
+                  <option value={-14}>−14 LUFS · Louder</option>
+                </select>
+              </label>
+            </article>
+            <LoudnessScanControl disabled={!isReplayGainEnabled} />
+          </div>
+          </>}
+          <article className="settings-row">
+            <div className="settings-row-copy">
+              <h3>Streaming Quality</h3>
+              <p>Choose the maximum bitrate used when your music server transcodes.</p>
+            </div>
+            <label className="settings-select-control">
+              <span>Streaming quality</span>
+              <select value={streamQuality} onChange={handleStreamQualityChange}>
+                <option value="128">128 kbps</option>
+                <option value="256">256 kbps</option>
+                <option value="320">320 kbps</option>
+                <option value="direct">Direct passthrough (no server normalization)</option>
+                <option value="original">Original</option>
+              </select>
+            </label>
+          </article>
+        </section>
+
+        <section className="settings-section" id="settings-downloads" aria-labelledby="settings-downloads-title">
+          <div className="settings-section-heading"><span aria-hidden="true">03</span><h2 id="settings-downloads-title">Downloads &amp; Offline Storage</h2></div>
+          <article className="settings-row">
+            <div className="settings-row-copy">
+              <h3>Download Quality</h3>
+              <p>Original keeps the library file. Bitrate limits can convert larger files to MP3.</p>
+            </div>
+            <label className="settings-select-control">
+              <span>Download quality</span>
+              <select value={downloadQuality} onChange={handleDownloadQualityChange}>
+                <option value="lossless">Original file</option>
+                <option value="320kbps">Up to 320 kbps</option>
+                <option value="256kbps">Up to 256 kbps</option>
+                <option value="192kbps">Up to 192 kbps</option>
+                <option value="128kbps">Up to 128 kbps</option>
+              </select>
+            </label>
+          </article>
+          <OfflineStoragePanel embedded />
+        </section>
+
+        <ScrobbleSettingsPanel onVisibilityChange={setConnectionsVisible} />
+
+        {hasTaste && (
+        <section className="settings-section" id="settings-taste" aria-labelledby="settings-taste-title">
+          <div className="settings-section-heading"><span aria-hidden="true">05</span><h2 id="settings-taste-title">Taste &amp; Privacy</h2></div>
+          <TasteProfileView embedded />
+        </section>
+        )}
+
+        <section className="settings-section" id="settings-backup" aria-labelledby="settings-backup-title">
+          <div className="settings-section-heading"><span aria-hidden="true">06</span><h2 id="settings-backup-title">Backup &amp; Data Portability</h2></div>
           <article className="settings-row settings-backup-row">
             <div className="settings-row-copy">
               <h3>Backup &amp; Restore Preferences</h3>
@@ -915,26 +942,24 @@ function Settings() {
             </div>
             <div className="settings-backup-actions">
               <button type="button" className="settings-storage-refresh" onClick={handleExportBackup}>Export Backup</button>
-              <label className="settings-cache-button settings-import-button">
+              <label className="settings-storage-refresh settings-import-button">
                 Import Backup
                 <input type="file" accept="application/json,.json" onChange={handleImportBackup} />
               </label>
             </div>
           </article>
           {cacheMessage && <p className="settings-cache-message" role="status">{cacheMessage}</p>}
+          <DataExportPanel embedded />
         </section>
 
-        <OfflineStoragePanel />
-        <DataExportPanel />
-
-        <div className="settings-submit-row">
-          {message && <span className="success">{message}</span>}
-          <button type="submit" className="account-primary" disabled={saving}>
-            {saving ? "Saving..." : "Save settings"}
-          </button>
+        <section className="settings-section" id="settings-profile" aria-labelledby="settings-profile-title">
+          <div className="settings-section-heading"><h2 id="settings-profile-title">Account &amp; Profile</h2></div>
+          <Link className="settings-profile-link" to="/profile">
+            Manage avatar, username, and password <span aria-hidden="true">→</span>
+          </Link>
+        </section>
         </div>
-      </form>
-      <TasteProfileView embedded />
+      </div>
     </div>
   );
 }

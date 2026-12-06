@@ -25,9 +25,8 @@ import AlbumLikeButton from "../components/AlbumLikeButton";
 import AlbumEditionPicker from "../components/AlbumEditionPicker";
 import { useServerDeletion } from "../context/ServerDeletionContext";
 import { usePrivacy } from "../context/PrivacyContext";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idResolver";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 
 
 import {
@@ -36,7 +35,7 @@ import {
 
 function Album({ albumId, backTo = "/library" } = {}) {
   const deletion = useServerDeletion();
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
 
   const params = useParams();
   const id = toAlbumRouteIdFromApiId(albumId ?? params.id);

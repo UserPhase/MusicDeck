@@ -107,8 +107,10 @@ pub struct ScrobbleConnectionError {
 #[serde(rename_all = "camelCase")]
 pub struct ScrobbleConnectionStatus {
     pub provider: ScrobbleProvider,
+    pub configured: bool,
     pub available: bool,
     pub unavailable_reason: Option<String>,
+    pub connected: bool,
     pub enabled: bool,
     pub username: Option<String>,
     pub status: String,
@@ -527,7 +529,7 @@ impl ScrobbleQueueService {
         let account_key = username.to_lowercase();
         let same_account = previous
             .as_ref()
-            .is_some_and(|p| p.enabled && p.account_key == account_key);
+            .is_some_and(|p| p.credentials_json != "{}" && p.account_key == account_key);
         let connected_at = if same_account {
             previous.as_ref().map_or(now, |p| p.connected_at)
         } else {
@@ -784,6 +786,46 @@ impl ScrobbleQueueService {
         .await;
         self.end_change(&change_key);
         res
+    }
+
+    /// Pause future submissions while retaining the authenticated connection and its queued listens.
+    pub async fn set_enabled(
+        &self,
+        user_id: &str,
+        provider: ScrobbleProvider,
+        enabled: bool,
+    ) -> Result<(), ScrobbleError> {
+        let change_key = self.begin_change(user_id, provider)?;
+        let result = async {
+            if enabled {
+                self.assert_available(provider).await?;
+            }
+            let pool = self.require_db()?;
+            let changed = sqlx::query(
+                "UPDATE scrobble_connections SET enabled = ?, updated_at = ? \
+                 WHERE user_id = ? AND provider = ? AND credentials_json <> '{}'",
+            )
+            .bind(enabled)
+            .bind(Self::now_ms())
+            .bind(user_id)
+            .bind(provider.as_str())
+            .execute(pool.inner())
+            .await
+            .map_err(queue_database_error)?;
+            if changed.rows_affected() == 0 {
+                return Err(ScrobbleError::new(
+                    "NOT_CONNECTED",
+                    "Connect this provider before changing scrobbling.",
+                    FailureKind::Auth,
+                    None,
+                    0,
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        self.end_change(&change_key);
+        result
     }
 
     async fn record_connection_error(
@@ -1203,7 +1245,13 @@ impl ScrobbleQueueService {
         let mut out = Vec::with_capacity(2);
         for provider in ScrobbleProvider::ALL {
             let conn = self.fetch_connection(user_id, provider).await;
-            let unavailable_reason = self.unavailable_reason(provider).await;
+            let config = self.plugin_config(provider).await;
+            let configured = config.is_ok();
+            let unavailable_reason = if self.privacy.is_external_allowed(PrivacyCategory::External) {
+                config.err().map(|error| error.message)
+            } else {
+                Some("External integrations are paused by the server's privacy settings.".into())
+            };
 
             let (mut pending, mut failed, mut next_attempt) = (0_i64, 0_i64, None::<i64>);
             let mut diagnostics = Vec::new();
@@ -1278,7 +1326,8 @@ impl ScrobbleQueueService {
 
             let pause_until = conn.as_ref().map_or(0, |c| c.pause_until);
             let enabled = conn.as_ref().is_some_and(|c| c.enabled);
-            let status = if unavailable_reason.is_some() {
+            let connected = conn.as_ref().is_some_and(|c| c.credentials_json != "{}");
+            let status = if unavailable_reason.is_some() || (connected && !enabled) {
                 String::from("paused")
             } else {
                 conn.as_ref()
@@ -1297,10 +1346,12 @@ impl ScrobbleQueueService {
 
             out.push(ScrobbleConnectionStatus {
                 provider,
+                configured,
                 available: unavailable_reason.is_none(),
                 unavailable_reason,
+                connected,
                 enabled,
-                username: enabled.then(|| conn.as_ref().map(|c| c.username.clone())).flatten(),
+                username: connected.then(|| conn.as_ref().map(|c| c.username.clone())).flatten(),
                 status,
                 last_successful_scrobble: epoch_ms_to_iso(
                     conn.as_ref().and_then(|c| c.last_success_at),

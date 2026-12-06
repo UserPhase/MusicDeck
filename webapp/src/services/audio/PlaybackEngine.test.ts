@@ -484,6 +484,60 @@ describe("verified offline sources", () => {
     expect(audios.every((audio) => audio.paused)).toBe(true);
     engine.destroy();
   });
+
+  test("a gain or trim update during offline lookup does not cancel the selected track", async () => {
+    const { engine, audios } = setup();
+    await engine.load(track("previous"));
+    jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({ tracks: [{ track_id: "one", status: "verified" }] as any, jobs: [], collections: [], error: null });
+    let finish!: (url: string) => void;
+    jest.spyOn(offlineDownloadEngine, "localPlaybackUrl").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+
+    const pending = engine.load({ ...track("saved"), offlineTrackId: "one", offlineOnly: true });
+    expect(audios.every(audio => audio.paused)).toBe(true);
+    engine.updateTrack("saved", { gain: .5, trimEnd: 120 });
+    finish("blob:saved-audio");
+    await pending;
+
+    expect(engine.getSnapshot().key).toBe("saved");
+    expect(audios.filter(audio => !audio.paused).map(audio => audio.src)).toEqual(["blob:saved-audio"]);
+    expect(engine.getAudioDiagnostics().gainDb).toBeCloseTo(-6.02, 2);
+    engine.destroy();
+  });
+
+  test("a newer selection supersedes an unfinished offline lookup", async () => {
+    const { engine, audios } = setup();
+    jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({ tracks: [{ track_id: "one", status: "verified" }] as any, jobs: [], collections: [], error: null });
+    let finish!: (url: string) => void;
+    jest.spyOn(offlineDownloadEngine, "localPlaybackUrl").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+
+    const pending = engine.load({ ...track("saved"), offlineTrackId: "one" });
+    await engine.load(track("new"));
+    finish("blob:stale");
+    await pending;
+
+    expect(engine.getSnapshot().key).toBe("new");
+    expect(audios.filter(audio => !audio.paused).map(audio => audio.src)).toEqual(["/stream/new"]);
+    engine.destroy();
+  });
+
+  test("preloads the next saved track even when its gain changes during lookup", async () => {
+    const { engine, audios } = setup({ transitionMode: "gapless" });
+    await engine.load(track("previous"));
+    const [outgoing, incoming] = audios;
+    outgoing.loaded(100);
+    jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({ tracks: [{ track_id: "one", status: "verified" }] as any, jobs: [], collections: [], error: null });
+    let finish!: (url: string) => void;
+    jest.spyOn(offlineDownloadEngine, "localPlaybackUrl").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+
+    engine.setUpcoming({ ...track("saved"), offlineTrackId: "one", offlineOnly: true });
+    engine.updateTrack("saved", { gain: .5 });
+    finish("blob:saved-audio");
+    await flush();
+    outgoing.progress(90);
+
+    expect(incoming.src).toBe("blob:saved-audio");
+    engine.destroy();
+  });
 });
 
 describe("PlaybackEngine basics", () => {

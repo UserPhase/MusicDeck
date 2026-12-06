@@ -1,26 +1,24 @@
 import Player from "../../Player";
-import { usePlayer } from "../../../context/PlayerContext";
 
 /**
- * YouTube Music-style floating player bar. Expanding it opens the Now
- * Playing panel, which this shell presents as a bottom sheet over the page.
+ * The YouTube Music player opens the shared Now Playing view.
  */
-function DrawerPlayerBar() {
-  const { activeSidebar, setActiveSidebar } = usePlayer();
-  const isExpanded = activeSidebar === "now-playing";
-
+function DrawerPlayerBar({ expanded, queueOpen, onToggleQueue, queueButtonRef, onToggleExpand, expandButtonRef, expandDisabled }) {
   return (
     <Player
       variant="drawer"
-      isQueueSidebarOpen={activeSidebar === "queue"}
-      onToggleQueueSidebar={() => setActiveSidebar((current) => current === "queue" ? "none" : "queue")}
+      isQueueSidebarOpen={queueOpen}
+      onToggleQueueSidebar={onToggleQueue}
+      queueToggleRef={queueButtonRef}
       actions={(
         <button
           type="button"
-          className={`player-expand-button${isExpanded ? " active" : ""}`}
-          onClick={() => setActiveSidebar(isExpanded ? "none" : "now-playing")}
-          aria-label={isExpanded ? "Collapse player" : "Expand player"}
-          aria-expanded={isExpanded}
+          ref={expandButtonRef}
+          className={`player-expand-button${expanded ? " active" : ""}`}
+          onClick={onToggleExpand}
+          disabled={expandDisabled}
+          aria-label={expanded ? "Collapse player" : "Expand player"}
+          aria-expanded={expanded}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="m6 15 6-6 6 6" />

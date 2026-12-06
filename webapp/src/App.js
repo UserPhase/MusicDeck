@@ -22,7 +22,7 @@ import {
   getUserSettings,
   USER_SETTINGS_CHANGED_EVENT,
 } from "./api/musicdeck";
-import { normalizeTheme, THEME_SETTING_KEY } from "./utils/theme";
+import { normalizeTheme, readStoredTheme, THEME_SETTING_KEY, THEME_STORAGE_KEY } from "./utils/theme";
 import {
   LAYOUT_PRESET_SETTING_KEY,
   LAYOUT_PRESET_STORAGE_KEY,
@@ -144,13 +144,7 @@ function AuthenticatedApp() {
   } = usePlayer();
   const lastAudibleVolumeRef = useRef(0.7);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
-  const [theme, setTheme] = useState(() => {
-    try {
-      return localStorage.getItem("musicdeckTheme") === "light" ? "light" : "dark";
-    } catch {
-      return "dark";
-    }
-  });
+  const [theme, setTheme] = useState(readStoredTheme);
   const [layoutPreset, setLayoutPreset] = useState(readStoredLayoutPreset);
   const isAdminRoute = location.pathname.startsWith("/admin");
 
@@ -217,7 +211,7 @@ function AuthenticatedApp() {
     }
     root.dataset.theme = theme;
     try {
-      localStorage.setItem("musicdeckTheme", theme);
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
       // Theme persistence is optional when storage is unavailable.
     }
@@ -291,7 +285,7 @@ function AuthenticatedApp() {
             <AppLayout preset={layoutPreset}>
               <RouteBoundary>
                 <Routes>
-                  <Route path="/" element={<Home />} />
+                  <Route path="/" element={<Home soundcloud={layoutPreset === "soundcloud"} />} />
                   <Route path="/login" element={<Navigate to="/" replace />} />
                   <Route path="/library" element={<Library />}>
                     <Route index element={<Navigate to="playlists" replace />} />
@@ -313,7 +307,7 @@ function AuthenticatedApp() {
                   <Route path="/playlist-share" element={<PlaylistInvitationView />} />
                   <Route path="/listening-activity" element={<ListeningActivity />} />
                   <Route path="/search" element={<Search />} />
-                  <Route path="/explore" element={<Explore />} />
+                  <Route path="/explore" element={<Explore soundcloud={layoutPreset === "soundcloud"} />} />
                   <Route path="/saved-discoveries" element={<SavedDiscoveriesView />} />
                   <Route path="/profile" element={<Profile />} />
                   <Route path="/settings" element={<Settings />} />

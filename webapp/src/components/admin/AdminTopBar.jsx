@@ -30,7 +30,7 @@ function AdminTopBar() {
         <span className="brand-name">{appName} <span className="admin-brand-caption">Admin</span></span>
       </Link>
 
-      <div className="admin-topbar-profile" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+      <div className="admin-topbar-profile">
         <button
           type="button"
           className="admin-profile-button"

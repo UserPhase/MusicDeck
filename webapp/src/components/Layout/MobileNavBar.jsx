@@ -8,7 +8,7 @@ const MOBILE_NAV_ITEMS = [
   { id: "library", label: "Library", icon: "M4 5v14m5-14v14m5-14 5 14" },
 ];
 
-function MobileNavBar() {
+function MobileNavBar({ soundcloud = false }) {
   const { entry, libraryTo } = useMobileNavigation();
   const destinations = { library: libraryTo, search: entry.searchTo };
 
@@ -26,7 +26,7 @@ function MobileNavBar() {
             <span className="mobile-nav-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d={icon} /></svg>
             </span>
-            <span className="mobile-nav-label">{label}</span>
+            <span className="mobile-nav-label">{soundcloud && id === "discover" ? "Feed" : label}</span>
           </Link>
         );
       })}

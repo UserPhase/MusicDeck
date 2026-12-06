@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import BrandMark from "../components/BrandMark";
 import "../styles/android-connection.css";
 
 const SETTINGS_KEY = "musicdeck:android:connection";
@@ -69,7 +70,7 @@ export default function AndroidConnection() {
 
   return <main className="android-connection">
     <form onSubmit={submit} aria-busy={busy}>
-      <img src="/musicdeck-192.png" width="56" height="56" alt="" />
+      <BrandMark size={56} />
       <h1>Connect to MusicDeck</h1>
       <label htmlFor="android-server-url">Server URL</label>
       <input id="android-server-url" type="url" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false}

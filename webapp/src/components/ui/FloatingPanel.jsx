@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { useMobileLayout } from "../Layout/MobileNavigation";
 import { getVisualViewportBounds, observeVisualViewport, useVisualViewportBounds } from "../../hooks/useVisualViewportBounds";
-import { MOBILE_LAYOUT_QUERY } from "../../utils/layoutPreset";
 
 function menuItems(panel) {
   return [...(panel?.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]') || [])]
@@ -22,9 +21,10 @@ function moveMenuFocus(event, panel) {
 
 export default function FloatingPanel({
   anchorRef, children, className = "", onClose, matchWidth = false,
-  role = "menu", ...props
+  keepOpenWithinRef = /** @type {import("react").RefObject<HTMLElement | null> | undefined} */ (undefined),
+  role = "menu", placement = "below", ...props
 }) {
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const panelRef = useRef(null);
   const sheetRef = useRef(null);
   const closeRef = useRef(onClose);
@@ -47,10 +47,13 @@ export default function FloatingPanel({
       const right = viewport.left + viewport.width - 12;
       const bottom = viewport.top + viewport.height - 12;
       const below = rect.bottom + 8;
-      const top = below + height <= bottom ? below : rect.top - height - 8;
+      const beside = placement === "beside";
+      const top = beside ? rect.top : below + height <= bottom ? below : rect.top - height - 8;
+      const left = beside ? (keepOpenWithinRef?.current?.getBoundingClientRect().right ?? rect.right) + 8
+        : matchWidth ? rect.left : rect.right - width;
       setPosition({
         visibility: "visible",
-        left: Math.max(viewport.left + 12, Math.min(matchWidth ? rect.left : rect.right - width, right - width)),
+        left: Math.max(viewport.left + 12, Math.min(left, right - width)),
         top: Math.max(viewport.top + 12, Math.min(top, bottom - height)),
         ...(viewport.width < window.innerWidth ? { maxWidth: availableWidth } : {}),
         ...(viewport.height < window.innerHeight ? { maxHeight: availableHeight, overflowY: "auto" } : {}),
@@ -67,7 +70,7 @@ export default function FloatingPanel({
       disconnectViewport();
       window.removeEventListener("scroll", positionPanel, true);
     };
-  }, [anchorRef, matchWidth, mobile]);
+  }, [anchorRef, keepOpenWithinRef, matchWidth, mobile, placement]);
 
   useLayoutEffect(() => {
     const sheet = sheetRef.current;
@@ -89,7 +92,8 @@ export default function FloatingPanel({
     }
     if (mobile) return;
     function dismiss(event) {
-      if (!panelRef.current?.contains(event.target) && !anchor?.contains(event.target)) closeRef.current?.();
+      if (!panelRef.current?.contains(event.target) && !anchor?.contains(event.target) &&
+        !keepOpenWithinRef?.current?.contains(event.target)) closeRef.current?.();
     }
     function keyboard(event) {
       if (event.key === "Escape") {
@@ -107,7 +111,7 @@ export default function FloatingPanel({
       document.removeEventListener("mousedown", dismiss, true);
       document.removeEventListener("keydown", keyboard);
     };
-  }, [anchorRef, mobile, role]);
+  }, [anchorRef, keepOpenWithinRef, mobile, role]);
 
   if (mobile) return createPortal(
     <dialog ref={sheetRef} className="floating-panel-sheet"

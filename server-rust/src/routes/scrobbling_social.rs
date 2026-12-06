@@ -5,6 +5,7 @@
 //! - `POST /api/v1/scrobble/lastfm/authorize`
 //! - `GET /api/v1/scrobble/lastfm/callback`
 //! - `PUT /api/v1/scrobble/:provider`
+//! - `PATCH /api/v1/scrobble/:provider`
 //! - `DELETE /api/v1/scrobble/:provider`
 //! - `POST /api/v1/scrobble/:provider/test`
 //! - `POST /api/v1/scrobble/:provider/retry`
@@ -104,7 +105,9 @@ pub fn scrobbling_and_social_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/scrobble/:provider",
-            put(put_scrobble_connection_handler).delete(delete_scrobble_connection_handler),
+            put(put_scrobble_connection_handler)
+                .patch(set_scrobble_enabled_handler)
+                .delete(delete_scrobble_connection_handler),
         )
         .route(
             "/api/v1/scrobble/:provider/test",
@@ -391,6 +394,44 @@ async fn put_scrobble_connection_handler(
             (header::CACHE_CONTROL, "private, no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
+        Json(json!({ "connections": connections })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ScrobbleEnabledRequest {
+    enabled: bool,
+}
+
+async fn set_scrobble_enabled_handler(
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+    Path(provider_raw): Path<String>,
+    ApiJson(body): ApiJson<ScrobbleEnabledRequest>,
+) -> Response {
+    let Some(provider) = ScrobbleProvider::parse(&provider_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "Choose a supported scrobble provider."
+                }
+            })),
+        )
+            .into_response();
+    };
+    if let Err(error) = state
+        .scrobble_queue()
+        .set_enabled(&auth.user.id, provider, body.enabled)
+        .await
+    {
+        return scrobble_error_response(error);
+    }
+    let connections = state.scrobble_queue().statuses(&auth.user.id).await;
+    (
+        [(header::CACHE_CONTROL, "private, no-store")],
         Json(json!({ "connections": connections })),
     )
         .into_response()

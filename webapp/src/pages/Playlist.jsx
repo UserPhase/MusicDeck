@@ -19,8 +19,7 @@ import VirtualizedTrackList from "../components/VirtualizedTrackList";
 import PlaylistRecommendations from "../components/PlaylistRecommendations";
 import { useTrackSelection } from "../hooks/useTrackSelection";
 import { usePlaylistUndo } from "../hooks/usePlaylistUndo";
-import { useMediaQuery } from "../hooks/useMediaQuery";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { reorderPlaylistEntries } from "../utils/playlistEditing";
 
 import PlaylistDetailsDialog from "../components/PlaylistDetailsDialog";
@@ -49,13 +48,15 @@ function PlaylistDescription({ description, mobile }) {
   const [expanded, setExpanded] = useState(false);
   const [clipped, setClipped] = useState(false);
   const trimmed = description.trim();
-  const preview = trimmed.replace(/(^|\n)Imported from Spotify: https:\/\/open\.spotify\.com\/playlist\/\S+$/i, "$1Imported from Spotify");
+  const preview = mobile
+    ? trimmed.replace(/(^|\n)Imported from Spotify: https:\/\/open\.spotify\.com\/playlist\/\S+$/i, "$1Imported from Spotify")
+    : trimmed;
   const hasHiddenContent = preview !== trimmed || /[\r\n]/.test(preview);
 
   useLayoutEffect(() => {
     const text = textRef.current;
     const container = text?.parentElement;
-    if (!mobile || expanded || hasHiddenContent || !container) return undefined;
+    if (expanded || hasHiddenContent || !container) return undefined;
     // Measure against the full row so the toggle's own width cannot keep it visible.
     const measure = () => setClipped(text.scrollWidth > container.clientWidth);
     measure();
@@ -66,11 +67,11 @@ function PlaylistDescription({ description, mobile }) {
     }
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [mobile, expanded, hasHiddenContent, preview]);
+  }, [expanded, hasHiddenContent, preview]);
 
   return <div className={`playlist-description-block${expanded ? " is-expanded" : ""}`}>
-    <p id={id} ref={textRef} className="playlist-description">{mobile && !expanded ? preview : description}</p>
-    {mobile && (expanded || hasHiddenContent || clipped) && <button type="button" className="playlist-description-toggle"
+    <p id={id} ref={textRef} className="playlist-description">{expanded ? description : preview}</p>
+    {(expanded || hasHiddenContent || clipped) && <button type="button" className="playlist-description-toggle"
       aria-controls={id} aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
       {expanded ? "See less" : "See more"}
     </button>}
@@ -80,7 +81,7 @@ function PlaylistDescription({ description, mobile }) {
 function Playlist() {
 
   const { id } = useParams();
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
 
 
   const [playlist, setPlaylist] =

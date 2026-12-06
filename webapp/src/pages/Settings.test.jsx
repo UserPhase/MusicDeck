@@ -1,4 +1,6 @@
-import { within, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, within, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+import { MemoryRouter } from "react-router-dom";
 
 import Settings from "./Settings";
 import {
@@ -40,7 +42,13 @@ jest.mock("../services/storage/StorageManager", () => ({
 }));
 
 
+function renderSettings() {
+  return render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><Settings /></MemoryRouter>);
+}
+
 beforeEach(() => {
+  localStorage.clear();
+  Object.defineProperty(window, "caches", { configurable: true, value: {} });
   jest.clearAllMocks();
   getDataExportSummary.mockResolvedValue({
     playlists: [], counts: { playlists: 0, playlistTracks: 0, history: 0, favorites: 0, feedback: 0, ratings: 0, settings: 0, smartPlaylists: 0, savedDiscoveries: 0 },
@@ -59,34 +67,31 @@ test("loads smart shuffle, applies mode changes locally and includes the choice 
   localStorage.removeItem("playerShuffleMode");
   getUserSettings.mockResolvedValue([{ key: "playback.shuffleMode", value: '"smart"' }]);
   updateUserSettings.mockResolvedValue([]);
-  render(<Settings />);
+  renderSettings();
   expect(await screen.findByRole("radio", { name: "Smart Shuffle" })).toBeChecked();
   fireEvent.click(screen.getByRole("radio", { name: "Standard Shuffle" }));
   expect(localStorage.getItem("playerShuffleMode")).toBe("standard");
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(updateUserSettings).toHaveBeenCalledWith(expect.objectContaining({ "playback.shuffleMode": "standard" })));
 });
 
 test("loads album awareness and persists the changed policy locally and to the account", async () => {
   getUserSettings.mockResolvedValue([{ key: "playback.albumAware", value: "true" }]);
   updateUserSettings.mockResolvedValue([]);
-  render(<Settings />);
+  renderSettings();
   const toggle = await screen.findByRole("checkbox", { name: "Album-aware playback" });
   await waitFor(() => expect(toggle).toBeChecked());
   fireEvent.click(toggle);
   expect(localStorage.getItem("playerAlbumAware")).toBe("false");
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(updateUserSettings).toHaveBeenCalledWith(expect.objectContaining({ "playback.albumAware": false })));
 });
 
 test("loads an account loudness target and saves the selected preset", async () => {
   getUserSettings.mockResolvedValue([{ key: "playback.normalization.targetLufs", value: "-18" }]);
   updateUserSettings.mockResolvedValue([]);
-  render(<Settings />);
+  renderSettings();
   const target = await screen.findByRole("combobox", { name: "Loudness target" });
   expect(target).toHaveValue("-18");
   fireEvent.change(target, { target: { value: "-14" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(updateUserSettings).toHaveBeenCalledWith(expect.objectContaining({ "playback.normalization.targetLufs": -14 })));
 });
 
@@ -96,7 +101,7 @@ test("groups loudness controls under normalization and disables them independent
     { key: "playback.normalization.targetLufs", value: "-18" },
     { key: "playback.silenceTrim.enabled", value: "true" },
   ]);
-  render(<Settings />);
+  renderSettings();
   const group = await screen.findByRole("group", { name: "Volume normalization options" });
   const target = screen.getByRole("combobox", { name: "Loudness target" });
   const scan = screen.getByRole("button", { name: "Scan all tracks" });
@@ -138,13 +143,15 @@ test("loads and updates user settings", async () => {
   ]);
   updateUserSettings.mockResolvedValue([]);
 
-  render(<Settings />);
+  renderSettings();
 
   expect(await screen.findByRole("heading", { name: /settings/i })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: /audio & playback/i })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: /interface & layout/i })).toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: /data & storage/i })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: /backup & data portability/i })).toBeInTheDocument();
 
+  const savedSilence = jest.fn();
+  window.addEventListener(USER_SETTINGS_CHANGED_EVENT, savedSilence, { once: true });
   fireEvent.click(screen.getByRole("checkbox", { name: /automatic silence trimming/i }));
   fireEvent.change(screen.getByRole("slider", { name: /crossfade duration/i }), {
     target: { value: "7" },
@@ -173,32 +180,23 @@ test("loads and updates user settings", async () => {
   fireEvent.click(endless);
   expect(localStorage.getItem("playerAutoOpenSidebar")).toBe("true");
   expect(localStorage.getItem("playerAutoplayEnabled")).toBe("true");
-  const savedSilence = jest.fn();
-  window.addEventListener(USER_SETTINGS_CHANGED_EVENT, savedSilence, { once: true });
-  fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
 
   await waitFor(() => {
     expect(updateUserSettings).toHaveBeenCalledWith({
       "playback.silenceTrim.enabled": true,
-      "playback.silenceTrim.thresholdDb": -35,
-      "playback.silenceTrim.minSilenceSeconds": 0.5,
       "playback.crossfadeDuration": 7,
-      "playback.transitionMode": "crossfade",
-      "playback.shuffleMode": "standard",
-      "playback.albumAware": false,
       "playback.streamQuality": "320",
       "playback.downloadQuality": "256kbps",
       "playback.normalization.enabled": true,
-      "playback.normalization.targetLufs": -16,
       "ui.layoutDensity": "compact",
       "ui.accentColor": "#10B981",
       "ui.autoOpenSidebar": true,
       "playback.autoplay.enabled": true,
     });
   });
-  expect(await screen.findByText(/settings saved/i)).toBeInTheDocument();
+  expect(await screen.findByText(/preferences saved/i)).toBeInTheDocument();
   expect(savedSilence).toHaveBeenCalledWith(expect.objectContaining({
-    detail: { "playback.silenceTrim.enabled": true, "playback.silenceTrim.thresholdDb": -35, "playback.silenceTrim.minSilenceSeconds": 0.5 },
+    detail: { "playback.silenceTrim.enabled": true },
   }));
 });
 
@@ -210,7 +208,7 @@ test("transition mode loads from the account, gates the crossfade slider, and sa
     { key: "playback.transitionMode", value: "\"gapless\"" },
   ]);
   updateUserSettings.mockResolvedValue([]);
-  render(<Settings />);
+  renderSettings();
 
   const gapless = await screen.findByRole("radio", { name: "Gapless" });
   await waitFor(() => expect(gapless).toBeChecked());
@@ -226,7 +224,6 @@ test("transition mode loads from the account, gates the crossfade slider, and sa
 
   fireEvent.click(screen.getByRole("radio", { name: "Off" }));
   expect(slider).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
   await waitFor(() => expect(updateUserSettings).toHaveBeenCalledWith(expect.objectContaining({
     "playback.transitionMode": "none",
     "playback.crossfadeDuration": 10,
@@ -241,7 +238,7 @@ test("theme selector reflects the saved theme and applies changes instantly", as
   const themeEvents = jest.fn();
   window.addEventListener("musicdeck:user-settings-changed", themeEvents);
 
-  render(<Settings />);
+  renderSettings();
 
   const themeGroup = await screen.findByRole("radiogroup", { name: "Theme" });
   await waitFor(() => expect(screen.getByRole("radio", { name: "Light" })).toHaveAttribute("aria-checked", "true"));
@@ -253,9 +250,35 @@ test("theme selector reflects the saved theme and applies changes instantly", as
   await waitFor(() => expect(updateUserSettings).toHaveBeenCalledWith({ "ui.theme": "dark" }));
   expect(screen.getByRole("radio", { name: "Dark" })).toHaveAttribute("aria-checked", "true");
 
-  window.dispatchEvent(new CustomEvent("musicdeck:user-settings-changed", { detail: { "ui.theme": "light" } }));
+  act(() => {
+    window.dispatchEvent(new CustomEvent("musicdeck:user-settings-changed", { detail: { "ui.theme": "light" } }));
+  });
   await waitFor(() => expect(screen.getByRole("radio", { name: "Light" })).toHaveAttribute("aria-checked", "true"));
   window.removeEventListener("musicdeck:user-settings-changed", themeEvents);
+});
+
+test("the section navigation follows the visible settings and links to the dedicated profile", async () => {
+  getUserSettings.mockResolvedValue([]);
+  renderSettings();
+  const nav = await screen.findByRole("navigation", { name: "Settings sections" });
+  expect(within(nav).getAllByRole("link").map(link => link.textContent)).toEqual([
+    "Interface & Layout", "Audio & Playback", "Downloads & Offline Storage",
+    "Backup & Data Portability", "Account & Profile",
+  ]);
+  expect(screen.queryByRole("heading", { name: "Desktop App Behavior" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Save settings" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Manage avatar, username, and password" })).toHaveAttribute("href", "/profile");
+});
+
+test("keeps a failed autosave available for retry", async () => {
+  getUserSettings.mockResolvedValue([]);
+  updateUserSettings.mockRejectedValueOnce(new Error("Sync interrupted")).mockResolvedValue([]);
+  renderSettings();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Endless Playback" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Sync interrupted");
+  fireEvent.click(screen.getByRole("button", { name: "Retry sync" }));
+  expect(await screen.findByText("Preferences saved.")).toBeVisible();
+  expect(updateUserSettings).toHaveBeenNthCalledWith(2, { "playback.autoplay.enabled": true });
 });
 
 
@@ -264,7 +287,7 @@ test("theme selector restores the previous theme when saving fails", async () =>
   getUserSettings.mockResolvedValue([]);
   updateUserSettings.mockRejectedValue(new Error("Offline"));
 
-  render(<Settings />);
+  renderSettings();
 
   fireEvent.click(await screen.findByRole("radio", { name: "Light" }));
 
@@ -280,12 +303,12 @@ test("layout style selector reflects the saved preset and applies changes instan
   const settingsEvents = jest.fn();
   window.addEventListener("musicdeck:user-settings-changed", settingsEvents);
 
-  render(<Settings />);
+  renderSettings();
 
   const presetGroup = await screen.findByRole("radiogroup", { name: "Layout Style" });
   await waitFor(() => expect(screen.getByRole("radio", { name: "SoundCloud" })).toHaveAttribute("aria-checked", "true"));
   expect(within(presetGroup).getAllByRole("radio")).toHaveLength(4);
-  expect(screen.getByRole("radio", { name: "YouTube Music" })).toHaveAccessibleDescription(/header navigation/i);
+  expect(screen.getByRole("radio", { name: "YouTube Music" })).toHaveAccessibleDescription(/adaptive library sidebar/i);
 
   fireEvent.click(screen.getByRole("radio", { name: "Apple Music" }));
 
@@ -304,7 +327,7 @@ test("layout style maps the retired Tidal preset to the Spotify / Tidal archetyp
   delete document.documentElement.dataset.layoutPreset;
   getUserSettings.mockResolvedValue([{ key: "ui.layoutPreset", value: "\"tidal\"" }]);
 
-  render(<Settings />);
+  renderSettings();
 
   await waitFor(() => expect(screen.getByRole("radio", { name: "Spotify / Tidal" })).toHaveAttribute("aria-checked", "true"));
 });
@@ -315,7 +338,7 @@ test("layout style restores the previous preset when saving fails", async () => 
   getUserSettings.mockResolvedValue([]);
   updateUserSettings.mockRejectedValue(new Error("Offline"));
 
-  render(<Settings />);
+  renderSettings();
 
   fireEvent.click(await screen.findByRole("radio", { name: "YouTube Music" }));
 
@@ -328,7 +351,7 @@ test("layout style restores the previous preset when saving fails", async () => 
 test("shows API errors when settings fail to load", async () => {
   getUserSettings.mockRejectedValue(new Error("Settings unavailable"));
 
-  render(<Settings />);
+  renderSettings();
 
   expect(await screen.findByText(/settings unavailable/i)).toBeInTheDocument();
 });
@@ -337,7 +360,7 @@ test("shows API errors when settings fail to load", async () => {
 test("silence trim re-analyze button is disabled without a current song", async () => {
   getUserSettings.mockResolvedValue([]);
 
-  render(<Settings />);
+  renderSettings();
 
   expect(await screen.findByRole("heading", { name: /settings/i })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: /re-analyze current track/i })).toBeDisabled();
@@ -345,8 +368,9 @@ test("silence trim re-analyze button is disabled without a current song", async 
 
 test("shows storage usage and clears only the local media cache", async () => {
   getUserSettings.mockResolvedValue([]);
+  clearImageCache.mockResolvedValue(1);
 
-  render(<Settings />);
+  renderSettings();
 
   expect(await screen.findByRole("progressbar", { name: /local browser storage usage/i })).toHaveAttribute(
     "aria-valuenow",
@@ -358,5 +382,5 @@ test("shows storage usage and clears only the local media cache", async () => {
     expect(clearImageCache).toHaveBeenCalledTimes(1);
   });
   await waitFor(() => expect(calculateStorageUsage).toHaveBeenCalledTimes(2));
-  expect(await screen.findByText(/preferences and login are unchanged/i)).toBeInTheDocument();
+  expect(await screen.findByText(/1 cache buckets removed/i)).toBeInTheDocument();
 });

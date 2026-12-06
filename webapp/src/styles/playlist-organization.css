@@ -18,9 +18,8 @@
 .folder-playlist.is-current > .folder-tree-row a { color: var(--accent-text, #c9b4e9); }
 .folder-tree-row a { flex: 1; min-width: 0; text-decoration: none; color: var(--text); padding: var(--space-1) 0; }
 .folder-playlist > .folder-tree-row { min-height: 54px; gap: var(--space-2); }
-.folder-tree-symbol { flex: 0 0 40px; text-align: center; color: var(--text-muted); }
-.folder-tree-symbol img, .folder-tree-symbol .playlist-cover { display: block; width: 40px; height: 40px; border-radius: 4px; object-fit: cover; }
-.folder-tree-symbol .nav-icon-playlist-placeholder { display: grid; width: 40px; height: 40px; place-items: center; border-radius: 4px; background: var(--card-hover); }
+.folder-playlist > .folder-tree-row > a { display: flex; align-items: center; gap: var(--space-2); }
+.folder-playlist-copy { flex: 1; min-width: 0; }
 .folder-playlist-name, .folder-playlist-meta > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-playlist-name { font-size: 13px; font-weight: 600; }
 .folder-playlist-title { display: flex; align-items: center; gap: var(--space-1); }
@@ -53,6 +52,29 @@
 .folder-tree-error { color: #e8aaa3; line-height: 1.6; overflow-wrap: anywhere; }
 .folder-editor { display: flex; flex-wrap: wrap; gap: var(--space-1); padding: var(--space-2) 0; }
 .folder-editor label { width: 100%; display: grid; gap: var(--space-1); }
+.sidebar-rail-popover { width: min(250px, calc(100vw - 24px)); padding: var(--space-2); }
+.sidebar-rail-popover .sidebar-playlist-search { margin: 0; }
+.sidebar-rail-popover :is(.sidebar-playlist-search, .folder-editor) input { width: 100%; }
+[data-library-rail] .sidebar .playlist-folder-tree { padding-inline: 0; }
+[data-library-rail] .sidebar .playlist-folder-tree ul[role="group"] { margin: 0; padding: 0; border: 0; }
+[data-library-rail] .sidebar .folder-tree-row { position: relative; justify-content: center; min-height: var(--sidebar-tile-row-size); padding: 0; border-top: 0; }
+[data-library-rail] .sidebar .folder-playlist-copy { display: contents; }
+[data-library-rail] .sidebar :is(.folder-playlist-name, .folder-playlist-meta, .folder-toggle > span:not(.nav-icon-playlist), .folder-pin) { display: none; }
+[data-library-rail] .sidebar .folder-tree-row :is(.folder-toggle, a) { justify-content: center; min-height: var(--sidebar-tile-row-size); padding: 0; gap: 0; }
+[data-library-rail] .sidebar [role="tree"]:focus-visible [role="treeitem"][aria-selected="true"] > .folder-tree-row { outline: var(--focus-ring); outline-offset: -2px; }
+[data-library-rail] .sidebar [aria-expanded="true"] > .folder-tree-row .folder-toggle svg { color: var(--accent-text); }
+[data-library-rail] .sidebar .folder-tree-row > .folder-actions-trigger {
+  position: absolute;
+  inset: 0 0 auto auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  background: var(--aside-surface);
+  line-height: 1;
+  opacity: 0;
+}
+[data-library-rail] .sidebar .folder-tree-row:is(:hover, :focus-within) > .folder-actions-trigger,
+[data-library-rail] .sidebar .folder-tree-row > .folder-actions-trigger[aria-expanded="true"] { opacity: 1; }
 .playlist-folder-tree button:disabled, .playlist-folder-tree select:disabled { cursor: default; opacity: .4; }
 .playlist-folder-tree button:focus-visible, .folder-editor input:focus-visible { outline: 2px solid var(--accent, #c4a8e9); outline-offset: 2px; }
 .playlist-folder-tree .playlist-track-search button:focus-visible { outline: none; }
@@ -83,11 +105,10 @@
     --track-grid-columns: var(--track-number-column) minmax(0, 4fr) minmax(0, 3fr) 7rem var(--track-duration-column) 4.5rem;
   }
 }
-@media (max-width: 48rem) {
+@container main-pane (max-width: 46rem) {
   .playlist-track-tools:has(.playlist-track-search) { flex: 1 1 100%; }
   .playlist-track-search { flex: 1; }
   .playlist-track-search input { width: 100%; }
-  .playlist-track-list .track-date-added { display: none; }
 }
 .playlist-trash-backdrop { position: fixed; inset: 0; z-index: 2500; display: grid; place-items: center; padding: var(--space-5); background: rgb(0 0 0 / 68%); }
 .playlist-trash-dialog { width: min(600px, 100%); max-height: min(75dvh, 720px); overflow-y: auto; background: var(--bg-card, #19191f); border: 1px solid var(--border, #41414b); border-radius: 12px; padding: var(--space-6); color: var(--text, #eee); outline: none; }

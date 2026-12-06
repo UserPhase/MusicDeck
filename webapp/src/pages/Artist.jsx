@@ -22,9 +22,8 @@ import InLibraryBadge from "../components/InLibraryBadge";
 import { useArtistBiography } from "../hooks/useArtistBiography";
 import { useMergedAlbums } from "../hooks/useMergedAlbums";
 import { useArtistTopTracks } from "../hooks/useArtistTopTracks";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { useUniversalArtist } from "../hooks/useUniversalArtist";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 
 import TrackListHeader from "../components/TrackListHeader";
 import TrackRow from "../components/TrackRow";
@@ -82,7 +81,7 @@ function ArtistBiographySection({ artist, songs }) {
 function Artist() {
 
   const { id } = useParams();
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const userId = useAuth()?.session?.id;
   const universalArtist = useUniversalArtist(id, userId);
   const topTracksQuery = useArtistTopTracks(universalArtist.apiId, userId);

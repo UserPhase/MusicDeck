@@ -152,6 +152,7 @@ async fn request(
         .merge(crate::routes::playlist_collaboration::playlist_collaboration_routes())
         .merge(crate::routes::external_discovery::external_discovery_routes())
         .merge(crate::routes::taste_and_recommendation_routes())
+        .merge(crate::routes::scrobbling_social::scrobbling_and_social_routes())
         .with_state(state.clone())
         .oneshot(
             Request::builder()
@@ -3244,6 +3245,48 @@ async fn queue_count(db: &DbPool) -> i64 {
         .fetch_one(db.inner())
         .await
         .expect("queue count")
+}
+
+#[tokio::test]
+async fn scrobble_preferences_preserve_connection_and_queue_on_pause() {
+    let (db, state, session) = playback_state(false).await;
+    sqlx::query("UPDATE scrobble_connections SET credentials_json = ? WHERE provider = 'listenbrainz'")
+        .bind(r#"{"token":"fixture-token"}"#)
+        .execute(db.inner())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE plugin_configs SET enabled = 0 WHERE plugin_id = 'lastfm'")
+        .execute(db.inner())
+        .await
+        .unwrap();
+
+    assert_eq!(report(&state, &session, &playback_event(180.0, true)).await.0, StatusCode::OK);
+    assert_eq!(queue_count(&db).await, 1);
+    for enabled in [false, true] {
+        let response = request(
+            &state,
+            &session,
+            "PATCH",
+            "/api/v1/scrobble/listenbrainz",
+            Some(&json!({"enabled": enabled})),
+        )
+        .await;
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let connections = body["connections"].as_array().unwrap();
+        assert_eq!(connections[0]["configured"], false);
+        assert_eq!(connections[1]["configured"], true);
+        assert_eq!(connections[1]["connected"], true);
+        assert_eq!(connections[1]["username"], "listener");
+        assert_eq!(connections[1]["enabled"], enabled);
+        assert_eq!(connections[1]["pending"], 1);
+        if !enabled {
+            let mut other_listen = playback_event(180.0, true);
+            other_listen["playbackSessionId"] = json!("paused-session");
+            assert_eq!(report(&state, &session, &other_listen).await.0, StatusCode::OK);
+            assert_eq!(queue_count(&db).await, 1);
+        }
+    }
 }
 
 #[tokio::test]

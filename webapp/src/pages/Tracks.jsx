@@ -5,19 +5,18 @@ import { getTrackPage, trackLibraryFilters } from "../api/musicdeck";
 import TrackListHeader from "../components/TrackListHeader";
 import VirtualizedTrackList from "../components/VirtualizedTrackList";
 import { usePagedLibrary } from "../hooks/usePagedLibrary";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import LibraryBrowseControls from "../components/LibraryBrowseControls";
 import { useViewStateValue } from "../hooks/useViewStateStore";
 import { useServerDeletion } from "../context/ServerDeletionContext";
 import { normalizePlaylistSearch } from "../utils/playlistSearch";
 import { libraryTrackSorts } from "../types/libraryTracks";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 import { EmptyState, ErrorState, LoadingState } from "../components/ui/PageState";
 
 const PAGE_SIZE = 100;
 
 function Tracks() {
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const { playLibraryTracks } = usePlayerActions();
   const deletion = useServerDeletion();
   const deletedTracks = deletion?.deletedTracks;

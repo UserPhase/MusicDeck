@@ -23,10 +23,19 @@ import {
  * or the artwork request fails.
  */
 
+function playlistInitials(name) {
+  const words = name?.trim().split(/\s+/).filter(Boolean) ?? [];
+  const letters = words.length > 1
+    ? words.slice(0, 2).map(word => Array.from(word)[0])
+    : Array.from(words[0] ?? "").slice(0, 2);
+  return letters.join("").toLocaleUpperCase();
+}
+
 function PlaylistCover({
   playlist,
   size,
   placeholderClassName = "playlist-cover-icon",
+  initialsFallback = false,
 }) {
 
   const [
@@ -64,6 +73,7 @@ function PlaylistCover({
 
 
   if (!url) {
+    const initials = initialsFallback ? playlistInitials(playlist?.name || playlist?.title) : "";
 
     return (
 
@@ -71,7 +81,7 @@ function PlaylistCover({
         className={placeholderClassName}
         aria-hidden="true"
       >
-        ♫
+        {initials || "♫"}
       </div>
 
     );

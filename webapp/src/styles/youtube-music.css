@@ -1,0 +1,123 @@
+.topbar--youtube-music { grid-template-columns: auto minmax(0, 1fr) auto; }
+.topbar--youtube-music.topbar--compact { grid-template-columns: minmax(0, 1fr) auto auto; }
+.topbar--youtube-music .topbar-center { justify-content: center; }
+.topbar--youtube-music .search-wrapper { max-width: 36rem; }
+
+[data-youtube-music] .sidebar .nav-icon svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+[data-youtube-music] .youtube-new-playlist { background: var(--control-surface); }
+[data-youtube-music] .youtube-new-playlist:hover { background: var(--nav-hover); }
+[data-youtube-music] .sidebar[data-youtube-rail] { padding-inline: 5px; }
+[data-youtube-music] .sidebar[data-youtube-rail] .nav-section-heading { display: none; }
+[data-youtube-music] .sidebar[data-youtube-rail] .nav-item {
+  min-height: 56px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 0;
+}
+[data-youtube-music] .sidebar[data-youtube-rail] .nav-label { font-size: .6875rem; line-height: 1.15; }
+:root[data-layout-shell="ytmusic"] .main .main-content--wide { --main-rail-share: 100%; }
+
+@container main-pane (max-width: 70rem) {
+  [data-youtube-music] .main :is(.explore-album-row, .explore-skeletons--squares, .release-grid) {
+    --shelf-visible: 5;
+  }
+}
+@container main-pane (max-width: 52rem) {
+  [data-youtube-music] .main :is(.explore-album-row, .explore-skeletons--squares, .release-grid) {
+    --shelf-visible: 4;
+  }
+}
+@container main-pane (max-width: 42rem) {
+  [data-youtube-music] .main :is(.explore-album-row, .explore-skeletons--squares, .release-grid) {
+    --shelf-visible: 3;
+  }
+  [data-youtube-music] .main :is(.home-continue .home-continue-grid, .explore-pulse) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container main-pane (max-width: 29rem) {
+  [data-youtube-music] .main :is(.explore-album-row, .explore-skeletons--squares, .release-grid) {
+    --shelf-visible: 2;
+  }
+}
+
+.player.player--drawer {
+  grid-template-columns: minmax(0, 1fr) max-content minmax(0, 1fr);
+  gap: clamp(6px, 1.3vw, 24px);
+  padding: 6px clamp(10px, 1.5vw, 24px) 0;
+}
+.player--drawer .now-cover { width: clamp(36px, 5vw, 56px); height: auto; aspect-ratio: 1; }
+.player--drawer .controls {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  gap: clamp(4px, .75vw, 12px);
+}
+.player--drawer .control-buttons { grid-column: 2; grid-row: 1; gap: clamp(2px, 1vw, 16px); }
+.player--drawer .skip-control { width: 32px; height: 32px; padding: 0; }
+.player--drawer .progress-container { display: contents; }
+.player--drawer .time { grid-column: 1; grid-row: 1; width: auto; min-width: 2rem; font-variant-numeric: tabular-nums; }
+.player--drawer .time:last-child { grid-column: 3; }
+.player--drawer .progress {
+  position: absolute;
+  inset: 0 12px auto;
+  width: calc(100% - 24px);
+  height: 12px;
+  background: transparent;
+}
+.player--drawer .progress::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(to right, var(--accent) var(--range-progress), var(--border-hover) var(--range-progress));
+}
+.player--drawer .progress::-webkit-slider-thumb { margin-top: -4px; }
+.player--drawer .player-modes { display: flex; align-items: center; gap: 4px; }
+.player--drawer .player-modes .control { width: 28px; height: 32px; }
+.player--drawer .player-queue-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+}
+.player--drawer .player-queue-button[aria-expanded="true"] { color: var(--accent-text); }
+.player--drawer .player-expand-button:disabled { opacity: .5; cursor: default; }
+.player--drawer .player-queue-button svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+}
+.player--drawer .volume input { width: clamp(44px, 6vw, 100px); }
+
+@media (max-width: 1024px) {
+  .player--drawer .player-right { gap: 4px; }
+  .player--drawer .player-queue { gap: 2px; }
+  .player--drawer .player-streaming-controls { display: none; }
+  .player--drawer :is(.player-queue-button, .player-mute-button, .player-modes .control) { width: 26px; }
+  .player--drawer .player-expand-button { width: 30px; height: 30px; }
+  .player--drawer .heart { margin-inline-start: 6px; }
+  .player--drawer .now-info { margin-inline-start: 8px; }
+}
+
+:root[data-layout-shell="mobile"]:has([data-youtube-music]) { --mobile-nav: var(--mobile-safe-bottom); }
+
+@media (max-width: 440px) {
+  :root[data-layout-shell="mobile"] .topbar--youtube-music {
+    padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+  }
+  .topbar--youtube-music .topbar-end { gap: 2px; }
+  .topbar--youtube-music .desktop-window-controls { margin-inline-start: 0; }
+  .topbar--youtube-music:has(.desktop-window-controls) .brand-name { display: none; }
+}

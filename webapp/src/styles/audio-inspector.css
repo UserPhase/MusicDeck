@@ -1,4 +1,6 @@
 .audio-quality-badge { flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 24px; padding: 3px 6px; color: var(--text-secondary); background: rgb(var(--tint-rgb) / 6%); border: 1px solid var(--border); border-radius: 5px; font-family: inherit; font-size: 9px; font-weight: 700; line-height: 1.2; letter-spacing: .07em; cursor: pointer; }
+.optional-title-badge { display: inline-flex; flex: none; white-space: nowrap; }
+.optional-title-badge[data-title-badge-hidden] { position: fixed; inset: 0 auto auto 0; visibility: hidden; pointer-events: none; }
 .now-title .audio-quality-badge, .header-player-title-row .audio-quality-badge { margin-inline-start: 8px; }
 .audio-quality-badge.is-lossless { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .audio-quality-badge:hover { border-color: var(--accent); }

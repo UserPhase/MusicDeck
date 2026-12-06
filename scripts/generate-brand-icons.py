@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate MusicDeck application icons from the repository's logo.svg."""
+"""Generate MusicDeck system icons and the light-theme brand mark."""
 
 import argparse
 import shutil
@@ -7,10 +7,12 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DARK_LOGO = ROOT / "logo-2-inkscape.svg"
+LIGHT_LOGO = ROOT / "transparent-bg-logo.svg"
 WEB = ROOT / "webapp/public"
 DESKTOP = ROOT / "Desktop-App/src-tauri/icons"
 ANDROID = ROOT / "Android App/src-tauri"
@@ -21,7 +23,7 @@ def generate_app_icons(image):
     def square(size):
         return image.resize((size, size), Image.Resampling.LANCZOS)
 
-    shutil.copyfile(ROOT / "logo.svg", WEB / "musicdeck-icon.svg")
+    shutil.copyfile(DARK_LOGO, WEB / "musicdeck-icon.svg")
     for size in (192, 512):
         icon = square(size)
         icon.save(WEB / f"musicdeck-{size}.png")
@@ -43,7 +45,7 @@ def generate_app_icons(image):
         icon.save(folder / "ic_launcher.png")
         mask = Image.new("L", (size * 4, size * 4))
         ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
-        icon.putalpha(mask.resize(icon.size, Image.Resampling.LANCZOS))
+        icon.putalpha(ImageChops.multiply(icon.getchannel("A"), mask.resize(icon.size, Image.Resampling.LANCZOS)))
         icon.save(folder / "ic_launcher_round.png")
         adaptive_size = size * 9 // 4
         # Android masks the adaptive layer to a central safe zone.
@@ -75,22 +77,29 @@ def generate_taskbar_icons():
         icon.resize((16, 16), Image.Resampling.LANCZOS).save(folder / f"{name}.png")
 
 
+def load_logo(svg, raster, temporary, parser):
+    if raster is None:
+        raster = Path(temporary) / f"{svg.stem}.png"
+        subprocess.run(
+            ["inkscape", str(svg), "--export-width=1024", f"--export-filename={raster}"],
+            check=True,
+        )
+    with Image.open(raster) as source:
+        if source.width != source.height or source.width < 1024:
+            parser.error(f"the raster for {svg.name} must be square and at least 1024px")
+        return source.convert("RGBA")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raster", type=Path, help="PNG already rendered directly from logo.svg at 1024px or larger")
+    parser.add_argument("--raster", type=Path, help=f"PNG rendered from {DARK_LOGO.name} at 1024px or larger")
+    parser.add_argument("--light-raster", type=Path, help=f"PNG rendered from {LIGHT_LOGO.name} at 1024px or larger")
     args = parser.parse_args()
     with TemporaryDirectory() as temporary:
-        raster = args.raster
-        if raster is None:
-            raster = Path(temporary) / "logo.png"
-            subprocess.run(
-                ["inkscape", str(ROOT / "logo.svg"), "--export-width=1024", f"--export-filename={raster}"],
-                check=True,
-            )
-        with Image.open(raster) as source:
-            if source.width != source.height or source.width < 1024:
-                parser.error("the source raster must be square and at least 1024px")
-            generate_app_icons(source.convert("RGBA"))
+        dark = load_logo(DARK_LOGO, args.raster, temporary, parser)
+        light = load_logo(LIGHT_LOGO, args.light_raster, temporary, parser)
+        generate_app_icons(dark)
+        light.resize((192, 192), Image.Resampling.LANCZOS).save(WEB / "musicdeck-light-192.png")
     generate_taskbar_icons()
 
 

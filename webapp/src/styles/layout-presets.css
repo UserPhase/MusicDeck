@@ -1,9 +1,9 @@
 /*
  * Layout shells, driven by <html data-layout-shell> (components/Layout/AppLayout).
- * Four structural archetypes plus a unified mobile fallback (< 768px):
+ * Four structural archetypes plus the shared compact shell:
  *   spotify     sidebar + content + right panel + docked bottom player (default)
  *   apple       sidebar + header player/search + full-height right panel
- *   ytmusic     top navigation + drawer sidebar + full-bleed content + floating player
+ *   ytmusic     adaptive sidebar + full-bleed content + docked player
  *   soundcloud  top header + feed with inline widget column + full-width player
  *   mobile      compact header + drawer + mini player + bottom tab bar
  * Every shell keeps the same routes, panels and controls.
@@ -15,7 +15,7 @@
 
 /* ---------- Shared header pieces ---------- */
 .topbar-primary-nav { display: flex; align-items: center; gap: 2px; min-width: 0; padding: 3px; border: 1px solid var(--layout-divider); border-radius: var(--radius-pill); background: var(--control-surface); }
-.topbar-primary-link { padding: 6px 12px; border-radius: var(--radius-pill); color: var(--nav-item-text); font-size: 13px; font-weight: 600; line-height: 1.2; text-decoration: none; white-space: nowrap; transition: background 150ms ease, color 150ms ease; }
+.topbar-primary-link { flex: none; padding: 6px clamp(6px, .75vw, 12px); border-radius: var(--radius-pill); color: var(--nav-item-text); font-size: 13px; font-weight: 600; line-height: 1.2; text-decoration: none; white-space: nowrap; transition: background 150ms ease, color 150ms ease; }
 .topbar-primary-link:hover { background: var(--nav-hover); color: var(--nav-hover-text); }
 .topbar-primary-link.active { background: var(--nav-active-fill); color: var(--nav-active-text); box-shadow: var(--nav-active-shadow); }
 .topbar-primary-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -25,52 +25,25 @@
 .topbar-drawer-toggle:hover, .topbar-drawer-toggle.active { background: var(--nav-hover); color: var(--nav-hover-text); }
 .topbar-drawer-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-.topbar--topnav { grid-template-columns: auto minmax(0, 1fr) auto; gap: 18px; }
+.topbar--topnav { grid-template-columns: auto minmax(var(--topbar-search-min), 1fr) auto; }
+.topbar--topnav.topbar--compact { grid-template-columns: minmax(0, 1fr) auto auto; }
 .topbar--topnav .topbar-center { justify-content: center; min-width: 0; }
-.topbar--topnav .homebutton { display: none; }
-.topbar--topnav .search-wrapper { display: flex; justify-content: center; min-width: 0; }
-.topbar--topnav .search { width: min(460px, 100%); }
-
-.nav-drawer-scrim { position: fixed; inset: 72px 0 0; z-index: 35; background: rgb(0 0 0 / 42%); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); animation: shell-fade-in 180ms ease both; }
-
-/* Desktop panels share the same state whether docked or over the page. */
-:root[data-playback-overlay] { --desktop-overlay-bottom: var(--player-height); }
-:root[data-layout-shell="apple"] { --desktop-overlay-bottom: 0px; }
-:root[data-playback-overlay] .main.sidebar-open { right: var(--frame); }
-:root[data-playback-overlay] :is(.right-sidebar, .queue-sidebar) {
-  z-index: 18;
-  width: min(var(--right-sidebar-width), calc(100% - 2 * var(--frame)));
-  animation: playback-drawer-in 220ms var(--drawer-ease) both;
-}
-.playback-overlay-scrim {
-  position: fixed;
-  inset: 72px 0 var(--desktop-overlay-bottom);
-  z-index: 15;
-  background: rgb(0 0 0 / 40%);
-  animation: shell-fade-in 160ms ease both;
-}
-:root[data-library-drawer] .main { left: var(--frame); --main-padding-x: clamp(16px, 3vw, 28px); }
-:root[data-library-drawer] .nav-drawer-scrim { bottom: var(--desktop-overlay-bottom); }
-:root:is([data-layout-shell="ytmusic"], [data-library-drawer]) .sidebar {
-  z-index: 40;
-  visibility: hidden;
-  transform: translateX(calc(-100% - var(--frame) * 2));
-  transition: transform 260ms var(--drawer-ease), visibility 0s linear 260ms;
-}
-:root:is([data-layout-shell="ytmusic"], [data-library-drawer])[data-nav-drawer="open"] .sidebar {
-  visibility: visible;
-  transform: none;
-  box-shadow: 0 24px 60px rgb(0 0 0 / 38%);
-  transition: transform 260ms var(--drawer-ease), visibility 0s;
-}
+.topbar--topnav .search-wrapper { max-width: 460px; }
 
 /* ---------- Apple Music: header player ---------- */
-.topbar--player { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 16px; }
-.topbar--player .homebutton { display: none; }
-.topbar--player .search { width: clamp(150px, 16vw, 240px); }
-.topbar--player .search-wrapper { max-width: 240px; }
+.topbar--player { --topbar-player-min: 340px; grid-template-columns: auto minmax(var(--topbar-player-min), 1fr) minmax(var(--topbar-search-min), max(var(--topbar-search-min), min(14vw, 240px))) auto; }
+.topbar--player.topbar--compact { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.topbar--player:has(.header-player--condensed) { --topbar-player-min: 320px; }
+:is(.topbar:has(.header-player--condensed), .topbar--apple-compact) .topbar-brand-group { gap: 8px; }
+:is(.topbar:has(.header-player--condensed), .topbar--apple-compact) .brand-name {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+.topbar--apple-compact .profile { padding-inline: 0; gap: 4px; }
 
-.header-player { position: relative; display: flex; align-items: center; justify-content: center; gap: 14px; min-width: 0; }
+.header-player { position: relative; display: flex; align-items: center; justify-content: center; gap: clamp(8px, 1vw, 14px); min-width: 0; container: header-transport / inline-size; }
 .header-player-transport, .header-player-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .header-player-button { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: none; border-radius: 10px; background: transparent; color: var(--text-secondary); cursor: pointer; transition: background 150ms ease, color 150ms ease, transform 150ms ease; }
 .header-player-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
@@ -86,11 +59,14 @@
 .header-player-play:hover:not(:disabled) { background: var(--accent-hover); color: var(--bg-app); transform: scale(1.05); }
 
 /* The "LCD": a recessed glass readout, the visual anchor of the Apple shell. */
-.header-player-lcd { flex: 1 1 520px; max-width: 560px; min-width: 0; height: 54px; display: flex; align-items: center; gap: 10px; padding: 4px 10px 4px 4px; border: 1px solid var(--layout-divider); border-radius: 12px; background: linear-gradient(180deg, rgb(var(--tint-rgb) / 4%), rgb(var(--tint-rgb) / 1.5%)), var(--control-surface); box-shadow: inset 0 1px 2px rgb(0 0 0 / 18%); }
+.header-player-lcd { flex: 1 1 520px; max-width: 560px; min-width: 0; height: 54px; display: flex; align-items: center; gap: 10px; padding: 4px 10px 4px 4px; border: 1px solid var(--layout-divider); border-radius: 12px; background: linear-gradient(180deg, rgb(var(--tint-rgb) / 4%), rgb(var(--tint-rgb) / 1.5%)), var(--control-surface); box-shadow: inset 0 1px 2px rgb(0 0 0 / 18%); container: header-track / inline-size; }
 .header-player-cover { width: 46px; height: 46px; flex: 0 0 46px; display: grid; place-items: center; overflow: hidden; border-radius: 8px; background: var(--placeholder-surface); color: var(--text-muted); }
 .header-player-cover img { width: 100%; height: 100%; object-fit: cover; }
+@container header-track (max-width: 110px) {
+  .header-player-cover { display: none; }
+}
 .header-player-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 1px; text-align: center; }
-.header-player-title-row { display: flex; align-items: center; justify-content: center; min-width: 0; max-width: 100%; }
+.header-player-title-row { display: flex; align-items: center; justify-content: center; width: 100%; min-width: 0; }
 .header-player-title { min-width: 0; overflow: hidden; color: var(--text); font-size: 12.5px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .header-player-artist { max-width: 100%; overflow: hidden; color: var(--text-secondary); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
 .header-player-scrubber { width: 100%; display: flex; align-items: center; gap: 8px; }
@@ -102,7 +78,52 @@
 .header-player-like:hover, .header-player-like.liked { color: var(--accent-text); }
 .header-player-volume { display: flex; align-items: center; gap: 6px; margin-right: 4px; color: var(--text-muted); font-size: 13px; }
 .header-player-volume input { width: 84px; }
+@container header-transport (max-width: 650px) {
+  .header-player-volume input { width: 48px; }
+}
 .header-player-toast { position: absolute; top: calc(100% + 12px); left: 50%; max-width: min(380px, calc(100vw - 32px)); padding: 9px 13px; border: 1px solid var(--border-hover); border-radius: 8px; background: color-mix(in srgb, var(--card) 94%, transparent); color: var(--text-secondary); box-shadow: 0 10px 28px rgb(0 0 0 / 34%); font-size: 12px; transform: translateX(-50%); }
+
+.header-player--condensed .header-player-lcd { gap: 6px; padding: 2px 6px 2px 3px; }
+.header-player--condensed .header-player-cover { display: grid; width: 36px; height: 36px; flex-basis: 36px; }
+.header-player--condensed .header-player-meta { align-items: flex-start; text-align: start; }
+.header-player--condensed .header-player-title-row { justify-content: flex-start; }
+.header-player--condensed .header-player-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.15;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.header-player--condensed .header-player-time,
+.header-player--condensed .header-player-mode { display: none; }
+@container header-transport (max-width: 370px) {
+  .header-player--condensed .header-player-previous { display: none; }
+}
+@container header-transport (max-width: 260px) {
+  .header-player--condensed .header-player-cover { display: none; }
+}
+.apple-playback-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+.library-drawer-scrim {
+  position: fixed;
+  inset: var(--mobile-header, 72px) 0 0;
+  z-index: 31;
+  background: rgb(0 0 0 / 46%);
+}
+:root[data-layout-shell] .sidebar.sidebar--drawer:not([hidden]) {
+  display: flex;
+  position: fixed;
+  inset: calc(var(--mobile-header, 72px) + 8px) auto max(8px, env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px));
+  width: min(280px, calc(100% - 24px));
+  margin: 0;
+  z-index: 32;
+}
+.sidebar--drawer:focus { outline: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar--drawer { animation: apple-library-enter 180ms ease-out; }
+}
+@keyframes apple-library-enter { from { transform: translateX(-100%); } to { transform: translateX(0); } }
 
 :root[data-layout-shell="apple"] .sidebar,
 :root[data-layout-shell="apple"] .right-sidebar,
@@ -110,31 +131,19 @@
 :root[data-layout-shell="apple"] .main { bottom: var(--frame); }
 :root[data-layout-shell="apple"] .now-playing-sidebar .right-sidebar-lyrics--synced { max-height: min(30rem, 56vh); }
 
-@media (max-width: 1360px) {
+@container header-transport (max-width: 520px) {
   .header-player-volume { display: none; }
 }
-@media (max-width: 1180px) {
+@container header-transport (max-width: 430px) {
   .header-player-mode, .header-player-time { display: none; }
   .header-player-lcd { flex-basis: 360px; }
-  .topbar--player .search { width: clamp(130px, 14vw, 180px); }
 }
-@media (max-width: 960px) {
-  .topbar--player { gap: 10px; padding: 0 14px; }
-  .header-player { gap: 8px; }
-  .header-player-cover { display: none; }
-  .topbar--player .logo { display: none; }
+@media (max-width: 1000px) {
+  .header-player-transport, .header-player-actions { gap: 3px; }
+  .header-player-button { width: 30px; height: 32px; }
+  .header-player-play { width: 34px; height: 34px; }
 }
 
-/* ---------- YouTube Music: top nav + drawer + floating player ---------- */
-:root[data-layout-shell="ytmusic"] .main { left: var(--frame); }
-:root[data-layout-shell="ytmusic"] .main.sidebar-open { right: var(--frame); }
-
-:root[data-layout-shell="ytmusic"] .player--drawer { left: var(--frame); right: var(--frame); bottom: var(--frame); height: calc(var(--player-height) - var(--frame) * 2); padding: 0 18px; grid-template-columns: auto minmax(0, 1fr) auto; gap: 22px; border: 1px solid var(--panel-border); border-radius: 18px; box-shadow: var(--panel-shadow); }
-:root[data-layout-shell="ytmusic"] .player--drawer .controls { order: -1; }
-:root[data-layout-shell="ytmusic"] .player--drawer .now-playing { justify-content: center; }
-:root[data-layout-shell="ytmusic"] .player--drawer .progress-container { position: absolute; top: -1px; left: 18px; right: 18px; width: auto; }
-:root[data-layout-shell="ytmusic"] .player--drawer .progress-container .time { display: none; }
-:root[data-layout-shell="ytmusic"] .player--drawer .progress { height: 3px; }
 .player-queue { gap: 6px; }
 .player-expand-button { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: 1px solid var(--layout-divider); border-radius: 50%; background: var(--control-surface); color: var(--text-secondary); cursor: pointer; transition: background 150ms ease, color 150ms ease; }
 .player-expand-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; transition: transform 220ms var(--drawer-ease); }
@@ -142,23 +151,15 @@
 .player-expand-button.active svg { transform: rotate(180deg); }
 .player-expand-button:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
 
-/* Now Playing / Queue open as a bottom sheet that rises from the player. */
-:root[data-layout-shell="ytmusic"] .right-sidebar,
-:root[data-layout-shell="ytmusic"] .queue-sidebar { top: 88px; bottom: calc(var(--player-height) + 2px); left: max(var(--frame), calc(50% - 520px)); right: max(var(--frame), calc(50% - 520px)); width: auto; z-index: 25; animation: shell-sheet-in 280ms var(--drawer-ease) both; }
-
-@media (max-width: 1100px) {
-  :root[data-layout-shell="ytmusic"] .topbar-primary-nav { display: none; }
-}
-@media (max-width: 960px) {
-  :root[data-layout-shell="ytmusic"] .player--drawer .volume { display: none; }
-}
-
 /* ---------- SoundCloud: top header + feed with widget column ---------- */
-:root[data-layout-shell="soundcloud"] .sidebar { display: none; }
-:root[data-layout-shell="soundcloud"] .main { left: var(--frame); }
-
 .main-shell { min-width: 0; }
-.main-shell--widgets { display: grid; grid-template-columns: minmax(0, 1fr) 300px; align-items: start; gap: 24px; padding-right: 24px; }
+.main-shell--widgets {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(220px, 23cqi, 300px);
+  align-items: start;
+  gap: clamp(12px, 1.6cqi, 24px);
+  padding-inline-end: var(--main-padding-x);
+}
 .main-shell--widgets > .main-content { min-width: 0; }
 .main.sidebar-open .main-shell--widgets { display: block; padding-right: 0; }
 .main.sidebar-open .widget-sidebar { display: none; }
@@ -182,30 +183,123 @@
 .widget-track-artist { overflow: hidden; color: var(--text-secondary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .widget-empty { margin: 0; color: var(--text-secondary); font-size: 12.5px; line-height: 1.45; }
 
-@media (max-width: 1180px) {
+@container main-pane (max-width: 60rem) {
   .main-shell--widgets { display: block; padding-right: 0; }
   .widget-sidebar { display: none; }
 }
-
-/* Too narrow for full header navigation. */
-@media (max-width: 960px) {
-  :root[data-layout-shell="soundcloud"] .topbar-primary-link { padding: 6px 9px; font-size: 12px; }
+@container main-pane (max-width: 56rem) {
+  [data-apple-layout] .main :is(.home-continue .home-continue-grid, .home-discovery-split, .home-deep-cuts, .recent-list) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [data-apple-layout] .main [aria-labelledby="recent-albums-title"] > .explore-album-row {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 9rem), 1fr));
+  }
 }
-@media (max-width: 880px) {
-  :root[data-layout-shell="soundcloud"] .logo { display: none; }
+
+.app-layout--docked {
+  --dock-library-gap: 0px;
+  --dock-playback-gap: 0px;
+  --dock-reserved-playback: 0px;
+  --dock-side-room: max(0px, calc(100% - var(--dock-center-min) - var(--dock-library-gap) - var(--dock-playback-gap)));
+  --dock-library-track: min(var(--dock-library-width), max(0px, calc(var(--dock-side-room) - var(--dock-reserved-playback))));
+  --dock-playback-track: min(var(--dock-playback-width), max(0px, calc(var(--dock-side-room) - var(--dock-library-track))));
+  --pane-bottom-gap: var(--frame);
+  position: absolute;
+  inset: 72px var(--dock-gap) var(--player-height);
+  display: grid;
+  grid-template: minmax(0, 1fr) / var(--dock-library-track) minmax(0, 1fr) var(--dock-playback-track);
+}
+.app-layout--docked[data-library-open] { --dock-library-gap: var(--dock-gap); }
+.app-layout--docked[data-panel-open] {
+  --dock-playback-gap: var(--dock-gap);
+  --dock-reserved-playback: var(--dock-playback-min);
+}
+:root[data-layout-shell="apple"] .app-layout--docked { bottom: var(--frame); --pane-bottom-gap: 0px; }
+.app-layout--docked > .app-layout-body { display: contents; }
+.app-layout--docked > .app-layout-body > :is(.sidebar, .main, .queue-sidebar),
+.app-layout--docked[data-panel-open] > .right-sidebar {
+  position: relative;
+  inset: auto;
+  grid-row: 1;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+}
+.app-layout--docked > .app-layout-body > .sidebar { grid-column: 1; overflow-x: hidden; }
+.app-layout--docked > .app-layout-body > .main { grid-column: 2; margin-inline: var(--dock-library-gap) var(--dock-playback-gap); }
+.app-layout--docked > .app-layout-body > .queue-sidebar,
+.app-layout--docked > .right-sidebar { grid-column: 3; }
+.app-layout--docked :is(.sidebar, .right-sidebar, .queue-sidebar) { margin-block: var(--frame) var(--pane-bottom-gap); }
+.app-layout--docked .main-shell { --main-padding-x: clamp(16px, 2cqi, 32px); }
+
+.app-layout--docked[data-playback-overlay] > .app-layout-body > .queue-sidebar,
+.app-layout--docked[data-playback-overlay] > .right-sidebar {
+  position: fixed;
+  inset: 80px var(--frame) calc(var(--player-height) + var(--frame)) auto;
+  width: min(23rem, calc(100% - 2 * var(--frame)));
+  margin: 0;
+  z-index: 25;
+}
+.app-layout--docked[data-playback-overlay] > .right-sidebar.is-covered { visibility: hidden; }
+.app-layout--docked[data-playback-overlay] .mobile-queue-scrim { inset: 72px 0 var(--player-height); }
+
+.sidebar-resize {
+  position: relative;
+  z-index: 12;
+  grid-row: 1;
+  width: 12px;
+  margin-block: var(--frame) var(--pane-bottom-gap);
+  cursor: col-resize;
+  touch-action: none;
+}
+.sidebar-resize--library { grid-column: 1; justify-self: end; margin-inline-end: calc(-1 * (var(--dock-gap) + 12px) / 2); }
+.sidebar-resize--playback { grid-column: 3; justify-self: start; margin-inline-start: calc(-1 * (var(--dock-gap) + 12px) / 2); }
+.sidebar-resize::before { position: absolute; inset: 0 5px; border-radius: 2px; background: var(--accent); opacity: 0; content: ""; }
+.sidebar-resize:is(:hover, :focus-visible)::before,
+[data-sidebar-dragging="library"] .sidebar-resize--library::before,
+[data-sidebar-dragging="playback"] .sidebar-resize--playback::before { opacity: 1; }
+.sidebar-resize:focus-visible { outline: none; }
+.app-layout--docked[data-sidebar-dragging] { user-select: none; cursor: col-resize; }
+
+.sidebar-library-toggle {
+  display: grid;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.sidebar-library-toggle:hover { background: var(--nav-hover); color: var(--text); }
+.sidebar-library-toggle:focus-visible { outline: var(--focus-ring); outline-offset: -2px; }
+.sidebar-library-toggle[aria-disabled="true"] { opacity: .6; cursor: default; }
+.app-layout--docked[data-library-rail] .sidebar { --sidebar-tile-size: 44px; --sidebar-tile-row-size: calc(var(--sidebar-tile-size) + 6px); padding-inline: 5px; }
+.app-layout--docked[data-library-rail] .sidebar :is(.nav-section-heading, .nav-item) { justify-content: center; padding-inline: 0; }
+.app-layout--docked[data-library-rail] .sidebar :is(.nav-title, .nav-label, .folder-tree-empty) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.app-layout--docked[data-library-rail] .sidebar .nav-item { min-height: var(--sidebar-tile-size); gap: 0; }
+.app-layout--docked[data-library-rail] .sidebar .playlist-nav-item { min-height: var(--sidebar-tile-row-size); margin-block: 0; padding-block: 0; }
+.app-layout--docked[data-library-rail] .sidebar .sidebar-playlist-indicator { position: absolute; right: 0; bottom: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-visual-active="false"]) .app-layout--docked:not([data-library-rail]) .sidebar :is(.nav-label, .folder-playlist-copy) { animation: shell-fade-in 140ms ease both; }
 }
 
 /* Only the default shell shows the floating "Now Playing" reopen button. */
 :root[data-layout-shell]:not([data-layout-shell="spotify"]) .main-now-playing-toggle { display: none; }
 
 @keyframes shell-fade-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes shell-sheet-in { from { opacity: 0; transform: translateY(24px); } to { opacity: 1; transform: none; } }
-@keyframes playback-drawer-in { from { opacity: 0; transform: translateX(var(--space-4)); } to { opacity: 1; transform: none; } }
-
 @media (prefers-reduced-motion: reduce) {
   .topbar-primary-link, .topbar-drawer-toggle, .header-player-button, .widget-track, .widget-playlist, .player-expand-button, .player-expand-button svg { transition: none; }
   :root[data-layout-shell] .sidebar { transition: none; }
-  .nav-drawer-scrim, .playback-overlay-scrim,
   :root[data-layout-shell] .right-sidebar,
   :root[data-layout-shell] .queue-sidebar { animation: none; }
 }

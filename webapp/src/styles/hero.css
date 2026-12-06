@@ -133,19 +133,14 @@
   .artist-header .artist-page-cover { width: 7.5rem; height: 7.5rem; }
   .artist-header .full-hero-copy h1 { font-size: var(--font-library-heading); font-weight: var(--weight-bold); }
 }
-@media (min-width: 90rem) {
-  .main-content:not(.main-content--detail) { --hero-inline-bleed: 5.5556%; }
-  .main-content--wide { --hero-inline-bleed: 21.4286%; }
-  .main-content.main-content--full-bleed-hero { width: 100%; padding-inline: 0; }
-  .main-content--full-bleed-hero .page-hero-gradient { margin-right: 0; margin-left: 0; padding-right: 0; padding-left: 0; }
-  .main-content--full-bleed-hero .search-page { width: 100%; max-width: none; margin: 0; }
-  .main-content.main-content--home .home-hero-gradient > .home-greeting {
-    width: 100%;
-    margin-right: 0;
-    margin-left: 0;
-    padding-right: calc((100% - var(--content-rail-width)) / 2);
-    padding-left: calc((100% - var(--content-rail-width)) / 2);
-  }
+:root[data-layout-shell]:not([data-layout-shell="mobile"]) .main-content--full-bleed-hero .page-hero-gradient {
+  margin-inline: 0;
+  padding-inline: 0;
+}
+:root[data-layout-shell]:not([data-layout-shell="mobile"]) .main-content--home .home-hero-gradient > .home-greeting {
+  width: 100%;
+  margin-inline: 0;
+  padding-inline: calc((100% - var(--content-rail-width)) / 2);
 }
 @media (prefers-reduced-motion: reduce) {
   .artist-cover { transition: none; }

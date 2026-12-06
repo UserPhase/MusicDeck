@@ -9,6 +9,7 @@ export interface StorageUsage {
   quota: number | null;
   offlineTracks: number | null;
   offlineBytes: number | null;
+  cacheBytes?: number;
 }
 
 async function inspectOfflineTracks(): Promise<{ count: number | null; bytes: number | null }> {
@@ -50,7 +51,9 @@ export async function calculateStorageUsage(): Promise<StorageUsage> {
   ]);
   const usage = metric(estimate.usage);
   const quota = metric(estimate.quota);
-  return { supported: usage !== null && quota !== null, usage, quota, offlineTracks: tracks.count, offlineBytes: tracks.bytes };
+  const cacheBytes = metric((estimate as StorageEstimate & { usageDetails?: { caches?: number } }).usageDetails?.caches);
+  return { supported: usage !== null && quota !== null, usage, quota, offlineTracks: tracks.count, offlineBytes: tracks.bytes,
+    ...(cacheBytes === null ? {} : { cacheBytes }) };
 }
 
 async function clearManagedCaches(command: "MUSICDECK_CLEAR_IMAGES" | "MUSICDECK_PURGE_STALE"): Promise<number> {

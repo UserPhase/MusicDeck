@@ -81,19 +81,6 @@ function PlayerSettings({
 
   return (
     <>
-      <article className="settings-row">
-        <div className="settings-row-copy">
-          <h3>Album-Aware Playback</h3>
-          <p id={`${id}-album-hint`}>For ordered album playback, use Album ReplayGain, preserve recorded pauses, and prefer gapless transitions. Shuffle and other queues use your usual settings. Missing album gain leaves the original dynamics unchanged.</p>
-        </div>
-        <label className="settings-switch">
-          <input type="checkbox" checked={isAlbumAware} disabled={!onAlbumAwareChange}
-            aria-label="Album-aware playback"
-            aria-describedby={`${id}-album-hint`} onChange={(event) => onAlbumAwareChange?.(event.target.checked)} />
-          <span aria-hidden="true" />
-        </label>
-      </article>
-
       <article className="settings-row settings-transition-row">
         <div className="settings-row-copy">
           <h3>Shuffle Mode</h3>
@@ -164,6 +151,19 @@ function PlayerSettings({
           />
           <output htmlFor={sliderId}>{seconds} s</output>
         </div>
+      </article>
+
+      <article className="settings-row">
+        <div className="settings-row-copy">
+          <h3>Album-Aware Playback</h3>
+          <p id={`${id}-album-hint`}>For ordered album playback, use Album ReplayGain, preserve recorded pauses, and prefer gapless transitions. Shuffle and other queues use your usual settings. Missing album gain leaves the original dynamics unchanged.</p>
+        </div>
+        <label className="settings-switch">
+          <input type="checkbox" checked={isAlbumAware} disabled={!onAlbumAwareChange}
+            aria-label="Album-aware playback"
+            aria-describedby={`${id}-album-hint`} onChange={(event) => onAlbumAwareChange?.(event.target.checked)} />
+          <span aria-hidden="true" />
+        </label>
       </article>
     </>
   );

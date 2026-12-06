@@ -7,6 +7,7 @@ import { updateUserSettings, USER_SETTINGS_CHANGED_EVENT } from "../api/musicdec
  * the <html data-theme> attribute and other open views stay in sync.
  */
 export const THEME_SETTING_KEY = "ui.theme";
+export const THEME_STORAGE_KEY = "musicdeckTheme";
 
 export const THEME_OPTIONS = [
   { value: "dark", label: "Dark" },
@@ -19,6 +20,14 @@ export function normalizeTheme(value) {
 
 export function getActiveTheme() {
   return normalizeTheme(document.documentElement.dataset.theme) || "dark";
+}
+
+export function readStoredTheme() {
+  try {
+    return normalizeTheme(localStorage.getItem(THEME_STORAGE_KEY)) || "dark";
+  } catch {
+    return "dark";
+  }
 }
 
 export function broadcastTheme(theme) {

@@ -1,6 +1,6 @@
 export type ScrobbleProvider = "lastfm" | "listenbrainz";
 export interface ScrobbleConnection {
-  provider: ScrobbleProvider; available: boolean; unavailableReason: string | null; enabled: boolean;
+  provider: ScrobbleProvider; configured?: boolean; connected?: boolean; available: boolean; unavailableReason: string | null; enabled: boolean;
   username: string | null; status: string; lastSuccessfulScrobble: string | null; lastListenedAt: string | null;
   lastCheckedAt: string | null; nextRetryAt: string | null; pending: number; failed: number;
   error: { code: string; message: string; httpStatus: number | null } | null;
@@ -31,3 +31,5 @@ export const connectScrobble = (provider: ScrobbleProvider, credential: string, 
 });
 export const scrobbleAction = (provider: ScrobbleProvider, action: "test" | "retry" | "disconnect", signal?: AbortSignal) => call<{ connections: ScrobbleConnection[] }>(
   `/${provider}${action === "disconnect" ? "" : `/${action}`}`, { method: action === "disconnect" ? "DELETE" : "POST", signal });
+export const setScrobbleEnabled = (provider: ScrobbleProvider, enabled: boolean, signal?: AbortSignal) => call<{ connections: ScrobbleConnection[] }>(
+  `/${provider}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled }), signal });

@@ -1,12 +1,11 @@
 import { memo, ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAlbumArtwork } from "../hooks/useAlbumArtwork";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "./Layout/MobileNavigation";
 import { useVirtualWindow } from "../hooks/useVirtualWindow";
 import { usePlayer } from "../context/PlayerContext";
 import { useServerDeletion } from "../context/ServerDeletionContext";
 import { toAlbumRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 import { AlbumOfflineBadge } from "./OfflineAvailabilityBadge";
 import { EditionBadges } from "./common/EditionBadges";
 import AlbumDeleteButton from "./AlbumDeleteButton";
@@ -67,7 +66,7 @@ function AlbumGrid({ itemCount, getItem, onRangeChange }: {
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const player = usePlayer(!mobile);
   const currentAlbumId = mobile ? toTrackAlbumRouteId(player?.currentSong) : "";
   useLayoutEffect(() => {

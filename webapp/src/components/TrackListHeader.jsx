@@ -32,8 +32,8 @@ function TrackListHeader({ showAlbum = true, sort = undefined, showDateAdded = B
       <div className={`track-list-header${isStuck ? " is-stuck" : ""}`} role="row">
         {column("custom", "Track number", "#")}
         {column("title", "Title")}
-        {showAlbum ? column("album", "Album") : <span role="columnheader" />}
-        {showDateAdded ? column("added", "Date added", "Date added", "track-date-added") : <div aria-hidden="true" />}
+        {showAlbum ? column("album", "Album", "Album", "track-list-header-album") : <span className="track-list-header-album" role="columnheader" />}
+        {showDateAdded ? column("added", "Date added", "Date added", "track-date-added") : <div className="track-server-status" aria-hidden="true" />}
         {column("duration", "Duration", "⏱", "track-list-header-duration")}
         <div aria-hidden="true" />
       </div>

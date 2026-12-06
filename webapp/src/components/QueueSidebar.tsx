@@ -75,8 +75,8 @@ function CompactTrackRow({ song, index, variant = "queue", reorder, showHandle }
 }
 
 
-function QueueSidebar({ isOpen, onClose, closeButtonRef }: {
-  isOpen: boolean; onClose(): void; closeButtonRef?: Ref<HTMLButtonElement>;
+function QueueSidebar({ id, isOpen, onClose, closeButtonRef }: {
+  id?: string; isOpen: boolean; onClose(): void; closeButtonRef?: Ref<HTMLButtonElement>;
 }) {
   const [activeTab, setActiveTab] = useState("queue");
   const [showFullQueue, setShowFullQueue] = useState(false);
@@ -124,7 +124,7 @@ function QueueSidebar({ isOpen, onClose, closeButtonRef }: {
   const sectionTitle = isQueueTab ? "Up next" : "Recently played";
 
   return (
-    <aside
+    <aside id={id}
       className={`queue-sidebar sidebar-panel queue-sidebar-density-${layoutDensity}${showTouchHandle ? " queue-sidebar-touch-capable" : ""}${drag ? " queue-sidebar-is-dragging" : ""}`}
       aria-label="Playback queue"
     >

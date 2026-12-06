@@ -1,4 +1,5 @@
 pub mod config;
+mod offline_storage;
 pub mod proxy;
 #[cfg(target_os = "windows")]
 mod taskbar;
@@ -581,6 +582,7 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("musicdeck-desktop"));
             let initial_config = load_config(&config_dir);
+            app.manage(offline_storage::OfflineStorage::open(&config_dir));
             let start_minimized = initial_config.start_minimized;
             let connection = Arc::new(Mutex::new(DesktopConnection::new(initial_config)));
             let http_client = reqwest::Client::builder()
@@ -646,6 +648,11 @@ pub fn run() {
             desktop_cancel_api_fetch,
             desktop_update_playback,
             desktop_window_action,
+            offline_storage::desktop_offline_location,
+            offline_storage::desktop_choose_offline_location,
+            offline_storage::desktop_write_offline_file,
+            offline_storage::desktop_read_offline_file,
+            offline_storage::desktop_remove_offline_file,
             updater::desktop_update_environment
         ])
         .run(tauri::generate_context!())

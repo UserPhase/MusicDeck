@@ -38,13 +38,14 @@ function writePreference(key: string, value: unknown) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Preferences remain usable in memory. */ }
 }
 
-export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlaylist, extraItems, loading = false, activePlaylistId, isPlaying = false }: {
+export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlaylist, extraItems, loading = false, activePlaylistId, isPlaying = false, compact = false }: {
   playlists?: Playlist[];
   onAddPlaylist?: (trigger: HTMLButtonElement) => void;
   extraItems?: (tokens: readonly string[]) => ReactNode[];
   loading?: boolean;
   activePlaylistId?: string | null;
   isPlaying?: boolean;
+  compact?: boolean;
 }) {
   const auth = useAuth(), owner = auth?.session?.id ? String(auth.session.id) : null;
   const location = useLocation(), navigate = useNavigate(), prefix = useId();
@@ -64,6 +65,8 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   const recentRanks = useMemo(() => new Map((recents?.owner === owner ? recents?.ids ?? [] : []).map((id, index) => [id, index])), [owner, recents]);
   const [searchOpen, setSearchOpen] = useState(false);
   const treeRoot = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const editorInput = useRef<HTMLInputElement>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set()), [active, setActive] = useState("");
   const [menu, setMenu] = useState("");
   const [choosingFolder, setChoosingFolder] = useState(false);
@@ -78,7 +81,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   const [collectionMenu, setCollectionMenu] = useState<"actions" | "sort" | null>(null);
   const closeSearch = () => { setSearchOpen(false); setQuery(""); };
   useEffect(() => {
-    if (!searchOpen) return;
+    if (!searchOpen || compact) return;
     const dismiss = (event: PointerEvent) => {
       if (event.target instanceof Node && !treeRoot.current?.contains(event.target)) {
         setSearchOpen(false);
@@ -87,7 +90,12 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
     };
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
-  }, [searchOpen]);
+  }, [compact, searchOpen]);
+  const editingFolder = Boolean(editor);
+  useEffect(() => {
+    if (compact && searchOpen) searchInput.current?.focus({ preventScroll: true });
+    if (compact && editingFolder) editorInput.current?.focus({ preventScroll: true });
+  }, [compact, editingFolder, searchOpen]);
   currentOwner.current = owner;
   useEffect(() => {
     const value = readPreference<Sort>(sortKey, "recent");
@@ -291,7 +299,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
       void mutate(folder ? { kind: "folder", id: item.id, parentId: destination } : { kind: "playlist", id: item.id, folderId: destination });
     };
     return <>{folder && <button type="button" className="folder-actions-trigger" ref={menu === key ? actionsAnchor : undefined}
-      tabIndex={active === key ? 0 : -1} disabled={busy} aria-label={`Actions for ${item.name}`} aria-haspopup="menu" aria-expanded={menu === key}
+      tabIndex={active === key ? 0 : -1} disabled={busy} aria-label={`Actions for ${item.name}`} title={`Actions for ${item.name}`} aria-haspopup="menu" aria-expanded={menu === key}
       onClick={event => { event.stopPropagation(); setActive(key); setMenu(menu === key ? "" : key); }}>⋯</button>}
       {menu === key && <FloatingPanel key={choosingFolder ? "destinations" : "actions"} anchorRef={folder ? actionsAnchor : playlistActionsAnchor}
         className="folder-sort-menu folder-item-menu" aria-label={choosingFolder ? `Move ${item.name} to folder` : `${item.name} actions`} onClose={() => setMenu("")}>
@@ -324,15 +332,18 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
       onContextMenu={event => { if (data && !busy) { event.preventDefault(); event.stopPropagation(); setActive(key); setMenu(key); } }}>
       <div className="folder-tree-row" data-sidebar-drop={dropMarker?.id === playlist.id ? dropMarker.edge : undefined}
         draggable={!busy} onDragStart={event => onDragStart(event, "playlist", playlist.id)} onDragEnd={finishDrag}>
-        <span className="folder-tree-symbol"><PlaylistCover playlist={{ name: playlist.name, coverArt }} size={64} placeholderClassName="nav-icon-playlist-placeholder" /></span>
         <Link to={href} ref={menu === key ? playlistActionsAnchor : undefined} draggable={false} tabIndex={-1} aria-current={selected ? "page" : undefined} aria-label={playlist.name} title={playlist.name} onClick={() => setActive(key)}
           aria-description={playingFromPlaylist ? isPlaying ? "Now playing" : "Playback paused" : undefined}>
-          <span className="folder-playlist-title">
-            <span className="folder-playlist-name"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
-            {playingFromPlaylist && <span className="sidebar-playlist-indicator" aria-hidden="true"><TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} /></span>}
-          </span>
-          <span className="folder-playlist-meta">{playlist.pinned && <svg role="img" aria-label="Pinned playlist" viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="m16 3 5 5-2 1-3 3v4l-1 1-4-4-6 6-1-1 6-6-4-4 1-1h4l3-3z" /></svg>}
-            <span>Playlist{playlist.creator ? ` · ${playlist.creator}` : ""}</span>
+          <span className="nav-icon-playlist"><PlaylistCover playlist={{ name: playlist.name, coverArt }} size={64}
+            initialsFallback placeholderClassName="nav-icon-playlist-placeholder" /></span>
+          <span className="folder-playlist-copy">
+            <span className="folder-playlist-title">
+              <span className="folder-playlist-name"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
+              {playingFromPlaylist && <span className="sidebar-playlist-indicator" aria-hidden="true"><TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} /></span>}
+            </span>
+            <span className="folder-playlist-meta">{playlist.pinned && <svg role="img" aria-label="Pinned playlist" viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="m16 3 5 5-2 1-3 3v4l-1 1-4-4-6 6-1-1 6-6-4-4 1-1h4l3-3z" /></svg>}
+              <span>Playlist{playlist.creator ? ` · ${playlist.creator}` : ""}</span>
+            </span>
           </span>
         </Link>
         {actions(playlist, "playlist", key)}
@@ -349,8 +360,12 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
         }}>
         <div className="folder-tree-row" data-sidebar-drop={dropMarker?.id === folder.id ? dropMarker.edge : undefined}
           draggable={!busy} onDragStart={event => onDragStart(event, "folder", folder.id)} onDragEnd={finishDrag}>
-          <button type="button" className="folder-toggle" tabIndex={-1} aria-label={`${open ? "Collapse" : "Expand"} ${folder.name}`} onClick={() => { setActive(key); toggle(folder.id); }}>
-            <span aria-hidden="true">{open ? "⌄" : "›"}</span><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M3 7V5h6l2 2h10v13H3Z" /></svg><span><PlaylistSearchHighlight text={folder.name} tokens={tokens} /></span>
+          <button type="button" className="folder-toggle" tabIndex={-1} aria-label={`${open ? "Collapse" : "Expand"} ${folder.name}`} title={folder.name} onClick={() => { setActive(key); toggle(folder.id); }}>
+            <span aria-hidden="true">{open ? "⌄" : "›"}</span>
+            <span className="nav-icon-playlist" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M3 7V5h6l2 2h10v13H3Z" /></svg>
+            </span>
+            <span><PlaylistSearchHighlight text={folder.name} tokens={tokens} /></span>
           </button>{folder.pinned && <span className="folder-pin" aria-label="Pinned folder">◆</span>}{actions(folder, "folder", key)}
         </div>{open && <ul role="group">{renderBranch(folder.id, includeAll || (searching && matches(folder.name)))}</ul>}
       </li>;
@@ -374,6 +389,15 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   };
   const closeTrash = () => { if (!busy) { setTrashOpen(false); collectionTrigger.current?.focus(); } };
   const extras = extraItems?.(tokens) ?? [];
+  const search = <div className="playlist-track-search sidebar-playlist-search">
+    <input ref={searchInput} type="search" aria-label="Search playlists and folders" placeholder="Find playlists" value={query}
+      onChange={event => setQuery(event.target.value)} autoComplete="off" autoFocus />
+    <button type="button" aria-label="Close playlist search" onClick={() => { closeSearch(); collectionTrigger.current?.focus(); }}>×</button>
+  </div>;
+  const folderEditor = editor && <form className="folder-editor" onSubmit={event => { event.preventDefault(); if (editor.name.trim()) void mutate(editor.id ? { kind: "folder", id: editor.id, name: editor.name.trim() } : { kind: "createFolder", name: editor.name.trim(), parentId: editor.parentId }); }}>
+    <label>{editor.id ? "Rename folder" : `New folder${editor.parentId ? ` in ${parentPath(editor.parentId)}` : ""}`}<input ref={editorInput} aria-label="Folder name" value={editor.name} maxLength={200} required autoFocus onChange={event => setEditor({ ...editor, name: event.target.value })} /></label>
+    <button type="submit" disabled={busy || !editor.name.trim()}>Save folder</button><button type="button" disabled={busy} onClick={() => { setEditor(null); if (compact) collectionTrigger.current?.focus(); }}>Cancel</button>
+  </form>;
   return <div className="playlist-folder-tree" ref={treeRoot} aria-busy={busy}
     onClick={event => { if (searchOpen && event.target instanceof Element && event.target.closest("a[href]")) closeSearch(); }}
     onKeyDown={event => {
@@ -384,7 +408,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
     <div className="nav-section-heading">
       <h2 className="nav-title">Playlists</h2>
       <button type="button" className="folder-actions-trigger" ref={collectionTrigger}
-        aria-label="Playlist collection options" aria-haspopup="menu" aria-expanded={collectionMenu !== null}
+        aria-label="Playlist collection options" title="Playlist collection options" aria-haspopup="menu" aria-expanded={collectionMenu !== null}
         onClick={() => setCollectionMenu(collectionMenu ? null : "actions")}>⋯</button>
       {collectionMenu === "actions" && <FloatingPanel anchorRef={collectionTrigger} className="folder-sort-menu" aria-label="Playlist collection options"
         onClose={() => setCollectionMenu(null)}>
@@ -410,21 +434,16 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
         </button>)}
       </FloatingPanel>}
     </div>
-    {searchOpen && <div className="playlist-track-search sidebar-playlist-search">
-      <input type="search" aria-label="Search playlists and folders" placeholder="Find playlists" value={query}
-        onChange={event => setQuery(event.target.value)} autoComplete="off" autoFocus />
-      <button type="button" aria-label="Close playlist search" onClick={() => { closeSearch(); collectionTrigger.current?.focus(); }}>×</button>
-    </div>}
+    {searchOpen && (compact ? <FloatingPanel anchorRef={collectionTrigger} role="group" placement="beside" aria-label="Playlist search"
+      keepOpenWithinRef={treeRoot} className="sidebar-rail-popover" onClose={closeSearch}>{search}</FloatingPanel> : search)}
     {ownerVisible && error && <p role={data ? "alert" : "status"} className="folder-tree-error">{error} <button type="button" onClick={() => { void reload(); }}>Refresh</button></p>}
-    {ownerVisible && editor && <form className="folder-editor" onSubmit={event => { event.preventDefault(); if (editor.name.trim()) void mutate(editor.id ? { kind: "folder", id: editor.id, name: editor.name.trim() } : { kind: "createFolder", name: editor.name.trim(), parentId: editor.parentId }); }}>
-      <label>{editor.id ? "Rename folder" : `New folder${editor.parentId ? ` in ${parentPath(editor.parentId)}` : ""}`}<input aria-label="Folder name" value={editor.name} maxLength={200} required autoFocus onChange={event => setEditor({ ...editor, name: event.target.value })} /></label>
-      <button type="submit" disabled={busy || !editor.name.trim()}>Save folder</button><button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button>
-    </form>}
+    {ownerVisible && editor && (compact ? <FloatingPanel anchorRef={collectionTrigger} role="group" placement="beside" aria-label="Folder editor"
+      className="sidebar-rail-popover" onClose={() => { if (!busy) setEditor(null); }}>{folderEditor}</FloatingPanel> : folderEditor)}
     <ul role="tree" aria-label="Playlist folders" tabIndex={0} aria-activedescendant={visible.some(row => row.key === active) ? `${prefix}-${active}` : visible[0] ? `${prefix}-${visible[0].key}` : undefined} onKeyDown={keydown}>{content}</ul>
     {extras}
     {loading && !data && <p className="nav-loading">Loading playlists…</p>}
     {!loading && !visible.length && !extras.length && <p className="folder-tree-empty">{searching ? "No matching playlists or folders." : "Your folders and playlists appear here."}</p>}
-    {onAddPlaylist && <button className="nav-item add-playlist" type="button" onClick={event => onAddPlaylist(event.currentTarget)}>
+    {onAddPlaylist && <button className="nav-item add-playlist" type="button" title="Add playlist" onClick={event => onAddPlaylist(event.currentTarget)}>
       <span className="nav-icon add-icon" aria-hidden="true">+</span><span className="nav-label">Add playlist</span>
     </button>}
     {trashOpen && trashOwner === owner && createPortal(<div className="playlist-trash-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) closeTrash(); }}>

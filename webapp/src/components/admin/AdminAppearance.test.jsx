@@ -149,7 +149,7 @@ describe("Appearance navigation and branding", () => {
     const input = await screen.findByRole("textbox", { name: /application name/i });
     await waitFor(() => expect(input).toHaveValue("MusicDeck"));
     expect(
-      screen.getByText("This name will appear in the sidebar logo, header, and browser window title.")
+      screen.getByText("This name will appear in the app header and browser window title.")
     ).toBeInTheDocument();
 
     const save = screen.getByRole("button", { name: /^save$/i });

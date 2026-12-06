@@ -14,8 +14,7 @@ import { LikedSongsCover } from "../components/PlaylistCover";
 import TrackRow from "../components/TrackRow";
 import CollectionDownloadButton from "../components/CollectionDownloadButton";
 import FloatingPanel from "../components/ui/FloatingPanel";
-import { useMediaQuery } from "../hooks/useMediaQuery";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 
 
 import {
@@ -23,7 +22,7 @@ import {
 } from "../context/PlayerContext";
 
 function Liked() {
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
 
   const [
     songs,

@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 
 import PlaylistFolderTree from "./playlists/PlaylistFolderTree";
-import BrandMark from "./BrandMark";
+import PlaylistCover from "./PlaylistCover";
 import PlaylistSearchHighlight from "./playlists/PlaylistSearchHighlight";
 import TrackPlaybackIndicator from "./TrackPlaybackIndicator";
 import MixBuilderModal from "./discovery/MixBuilderModal";
@@ -32,6 +32,12 @@ const navigation = [
   { to: "/liked", label: "Liked Songs", icon: "♡" },
 ];
 const navigationItems = navigation.map(item => ({ ...item, id: item.to }));
+const youtubeNavigation = [
+  { to: "/", label: "Home", icon: "m3 10 9-7 9 7v10H3zM9 20v-6h6v6" },
+  { to: "/explore", label: "Explore", icon: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18Zm4 5-2 6-6 2 2-6z" },
+  { to: "/library/playlists", label: "Library", icon: "M4 5v14m5-14v14m5-14 5 14" },
+  { to: "/new-releases", label: "New Releases", icon: "M12 3v18M3 12h18m-15-6 12 12M6 18 18 6" },
+];
 const selectPlaylistPlayback = ({ activePlaylistId, isPlaying }) => ({
   activePlaylistId, isPlaying: Boolean(activePlaylistId && isPlaying),
 });
@@ -119,7 +125,7 @@ export function isSpotifyPlaylistUrl(value) {
   }
 }
 
-function Sidebar({ id }) {
+function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, youtubeMusic, youtubeRail }) {
   const { canImport } = usePrivacy();
   const { selected: { activePlaylistId, isPlaying } } = usePlayerItemSelector(selectPlaylistPlayback);
   const likedAlbums = useLikedAlbums();
@@ -380,30 +386,62 @@ function Sidebar({ id }) {
   }
 
 
+  const railLabel = paneLayout?.compact ? "Expand Library" : "Collapse Library";
+  const navItems = youtubeMusic ? youtubeNavigation.slice(0, youtubeRail ? 3 : undefined) : orderedNavigation.items;
+
   return (
 
-    <aside id={id} className="sidebar" aria-label="Main navigation">
+    <aside id={id} ref={drawerRef} className={onDismiss ? "sidebar sidebar--drawer" : "sidebar"}
+      data-youtube-rail={youtubeRail || undefined}
+      aria-label={onDismiss && !youtubeMusic ? "Your Library" : "Main navigation"} hidden={hidden}
+      tabIndex={onDismiss ? -1 : undefined}
+      onClick={onDismiss ? event => {
+        if (event.target instanceof Element && event.currentTarget.contains(event.target) && event.target.closest("a[href]")) onDismiss();
+      } : undefined}>
       <section className="nav-section" aria-labelledby="library-navigation">
-        <h2 className="nav-title brand-heading" id="library-navigation"><BrandMark size={20} />Your Library</h2>
+        {paneLayout && !youtubeMusic ? <div className="nav-section-heading sidebar-library-heading">
+          <h2 className="nav-title" id="library-navigation">Your Library</h2>
+          <button type="button" className="sidebar-library-toggle" aria-label={railLabel} aria-controls={id}
+            aria-expanded={!paneLayout.compact} aria-disabled={!paneLayout.canExpand || undefined}
+            title={paneLayout.canExpand ? railLabel : "Widen the window to expand Library"} onClick={onToggleRail}>
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+              strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" />
+              <path d={paneLayout.compact ? "m13 9 3 3-3 3" : "m16 9-3 3 3 3"} />
+            </svg>
+          </button>
+        </div> : <div className="nav-section-heading">
+          <h2 className="nav-title" id="library-navigation">{youtubeMusic ? "Browse" : "Your Library"}</h2>
+          {onDismiss && <button type="button" className="sidebar-library-toggle"
+            aria-label={youtubeMusic ? "Close navigation drawer" : "Close Library drawer"}
+            onClick={onDismiss}>&times;</button>}
+        </div>}
 
-        {orderedNavigation.items.map(({ to: path, label, icon }) => {
+        {navItems.map(({ to: path, label, icon }) => {
           const active = path === "/library/playlists" ? location.pathname.startsWith("/library") : location.pathname === path;
-          return <Link key={path} to={path} className={`nav-item sidebar-reorderable${active ? " active" : ""}`}
-            aria-current={active ? "page" : undefined} {...orderedNavigation.dragProps(path)}>
-            <span className="nav-icon" aria-hidden="true">{icon}</span>
+          return <Link key={path} to={path} className={`nav-item${youtubeMusic ? "" : " sidebar-reorderable"}${active ? " active" : ""}`}
+            aria-current={active ? "page" : undefined} title={label} {...(youtubeMusic ? {} : orderedNavigation.dragProps(path))}>
+            <span className="nav-icon" aria-hidden="true">{youtubeMusic
+              ? <svg viewBox="0 0 24 24"><path d={icon} /></svg>
+              : icon}</span>
             <span className="nav-label">{label}</span>
           </Link>;
         })}
       </section>
 
-      <section className="nav-section playlists-section" aria-label="Playlists">
+      <section className="nav-section playlists-section" aria-label="Playlists" hidden={youtubeRail}>
+        {youtubeMusic && <button type="button" className="nav-item add-playlist youtube-new-playlist"
+          onClick={event => handleAddPlaylist(event.currentTarget)}>
+          <span className="nav-icon add-icon" aria-hidden="true">+</span><span className="nav-label">New Playlist</span>
+        </button>}
         <div className="playlist-list">
           <PlaylistFolderTree
+            compact={!youtubeMusic && paneLayout?.compact}
             loading={loading}
             playlists={playlists}
             activePlaylistId={activePlaylistId}
             isPlaying={isPlaying}
-            onAddPlaylist={handleAddPlaylist}
+            onAddPlaylist={youtubeMusic ? undefined : handleAddPlaylist}
             extraItems={tokens => {
               const matches = item => {
                 const name = normalizePlaylistSearch(item.name || "");
@@ -420,7 +458,11 @@ function Sidebar({ id }) {
                   return <Link key={playlist.id} to={href} className={`nav-item playlist-nav-item sidebar-reorderable${selected ? " active" : ""}${playingFromPlaylist ? " is-playback-source" : ""}`}
                     aria-current={selected ? "page" : undefined} aria-description={playingFromPlaylist ? isPlaying ? "Now playing" : "Playback paused" : undefined}
                     title={`${playlist.name} · Smart playlist`} {...orderedSmart.dragProps(playlist.id)}>
-                    <span className="nav-icon nav-icon-playlist smart-playlist-mark" aria-hidden="true">✦</span>
+                    <span className="nav-icon-playlist smart-playlist-mark" aria-hidden="true">
+                      {paneLayout?.compact
+                        ? <PlaylistCover playlist={playlist} size={64} initialsFallback placeholderClassName="nav-icon-playlist-placeholder" />
+                        : "✦"}
+                    </span>
                     <span className="nav-label"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
                     {playingFromPlaylist && <span className="sidebar-playlist-indicator" aria-hidden="true"><TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} /></span>}
                   </Link>;
@@ -429,7 +471,7 @@ function Sidebar({ id }) {
                   const href = `/album/${encodeURIComponent(album.id)}`;
                   return <Link key={`album:${album.id}`} to={href} className={`nav-item playlist-nav-item sidebar-reorderable ${location.pathname === href ? "active" : ""}`}
                     aria-current={location.pathname === href ? "page" : undefined} title={`${album.name} · Album`} {...orderedAlbums.dragProps(album.id)}>
-                    <span className="nav-icon nav-icon-playlist" aria-hidden="true"><DiscoveryArtwork item={album} /></span>
+                    <span className="nav-icon-playlist" aria-hidden="true"><DiscoveryArtwork item={album} /></span>
                     <span className="nav-label"><PlaylistSearchHighlight text={album.name} tokens={tokens} /></span>
                   </Link>;
                 }),

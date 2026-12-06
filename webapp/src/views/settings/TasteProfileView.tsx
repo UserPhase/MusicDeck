@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
 import { useTasteProfile } from "../../hooks/useTasteProfile";
 import { tasteProfileStore, TASTE_CHANGED, type TastePreferences } from "../../services/TasteProfileStore";
+import SettingsConfirmation from "../../components/settings/SettingsConfirmation";
 import "../../styles/taste-profile.css";
 
 interface HiddenItem { id: string; type: "track" | "artist" | "album"; title: string; artist: string; album: string; aliases: number }
@@ -37,9 +38,9 @@ function TasteDashboard({ embedded }: { embedded: boolean }) {
   }
   const filtered = (data?.hidden ?? []).filter(item => (type === "all" || item.type === type) && folded(`${item.title} ${item.artist} ${item.album}`).includes(folded(query.trim())));
   return <section className={`taste-profile-view${embedded ? " is-embedded" : ""}`} aria-label="Taste and feedback manager">
-    <header className="taste-heading"><div><span className="taste-eyebrow">MUSICDECK / YOUR SIGNAL</span>{embedded ? <h2>Taste &amp; feedback</h2> : <h1>Taste &amp; feedback</h1>}<p>Keep the listening that feels like you. Leave the rest out of your recommendations.</p></div>
+    <header className="taste-heading"><div>{!embedded && <h1>Taste &amp; feedback</h1>}<p>Choose which listening activity shapes your recommendations.</p></div>
       <button type="button" disabled={Boolean(busy) || loading} onClick={() => { setLoading(true); void load(); }}>Refresh</button></header>
-    {error && <p role="alert" className="taste-error">{error}</p>}{notice && <p role="status" className="taste-notice">{notice}</p>}
+    {error && !confirming && <p role="alert" className="taste-error">{error}</p>}{notice && <p role="status" className="taste-notice">{notice}</p>}
     <article className="taste-private-card"><div><span className="taste-eyebrow">PRIVATE LISTENING</span><h3>Listen without shaping your taste.</h3><p>History and enabled scrobbling keep working. Private sessions stay out of recommendations, smart listening counts, and automatic queue extensions.</p></div>
       <div><button type="button" role="switch" aria-label="Private listening mode" aria-checked={preferences.privateListening} className="taste-switch" onClick={() => { void preferences.setPrivate(!preferences.privateListening).catch(reason => setError(reason instanceof Error ? reason.message : "Could not update private listening.")); }}><span aria-hidden="true" />{preferences.privateListening ? "On" : "Off"}</button>
         {preferences.pending && <small role="status">Saved on this device. Waiting to sync.</small>}{preferences.error && <small role="status" className="taste-error">{preferences.error}</small>}</div></article>
@@ -58,8 +59,18 @@ function TasteDashboard({ embedded }: { embedded: boolean }) {
       <p className="taste-help">A listening session that becomes private stays excluded for that whole session, including offline retries. Turning privacy off applies to new sessions.</p>
     </section>
     <section className="taste-reset-panel"><div><span className="taste-eyebrow">A FRESH START</span><h3>Reset taste profile history</h3><p>Clear past listening influence for your account. Your full history, scrobbles, playlists, favorites, and hidden-item choices stay saved. New listening can build your taste again.</p>{data?.resetBefore && <small>Last reset: {new Date(data.resetBefore).toLocaleString()}</small>}</div>
-      {!confirming ? <button type="button" disabled={Boolean(busy) || !data} onClick={() => setConfirming(true)}>Reset listening influence</button> : <form onSubmit={event => { event.preventDefault(); if (data && confirmation === "RESET") void mutate("reset", "/reset", { revision: data.revision, confirmation }, "Past listening influence has been reset. Your saved music and history are preserved."); }}>
-        <label>Type RESET to confirm<input aria-label="Confirm taste reset" value={confirmation} autoComplete="off" onChange={event => setConfirmation(event.target.value)} /></label><div><button type="submit" disabled={Boolean(busy) || confirmation !== "RESET"}>Confirm reset</button><button type="button" disabled={Boolean(busy)} onClick={() => { setConfirming(false); setConfirmation(""); }}>Cancel</button></div></form>}
+      <button type="button" disabled={Boolean(busy) || !data} onClick={() => { setError(""); setConfirming(true); }}>Reset listening influence</button>
+      {confirming && <SettingsConfirmation titleId="confirm-taste-reset" busy={Boolean(busy)}
+        onCancel={() => { setConfirming(false); setConfirmation(""); }}>
+        <h3 id="confirm-taste-reset">Reset taste profile history?</h3>
+        <p>This clears your past listening influence on recommendations.</p>
+        {error && <p role="alert" className="taste-error">{error}</p>}
+        <form onSubmit={event => { event.preventDefault(); if (data && confirmation === "RESET") void mutate("reset", "/reset", { revision: data.revision, confirmation }, "Past listening influence has been reset. Your saved music and history are preserved."); }}>
+          <label>Type RESET to confirm<input aria-label="Confirm taste reset" value={confirmation} autoComplete="off" onChange={event => setConfirmation(event.target.value)} /></label>
+          <div className="settings-confirmation-actions"><button type="button" disabled={Boolean(busy)} onClick={() => { setConfirming(false); setConfirmation(""); }}>Cancel</button>
+            <button type="submit" disabled={Boolean(busy) || confirmation !== "RESET"}>Confirm reset</button></div>
+        </form>
+      </SettingsConfirmation>}
     </section>
   </section>;
 }

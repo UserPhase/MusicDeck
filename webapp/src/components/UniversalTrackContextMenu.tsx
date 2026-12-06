@@ -9,8 +9,7 @@ import { isLibraryActionTrack, useTrackActions, type TrackActionName } from "../
 import type { Track } from "./TrackRow";
 import RecommendationMenuItems from "./RecommendationMenuItems";
 import MobileTrackActionSheet from "./MobileTrackActionSheet";
-import { useMediaQuery } from "../hooks/useMediaQuery";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
+import { useMobileLayout } from "./Layout/MobileNavigation";
 import { downloadQualityLabel } from "../utils/deviceAudio";
 import { toArtistRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
 import "../styles/track-actions.css";
@@ -29,7 +28,7 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
   onRequestClose, onDoneSelecting, actionsDisabled = false, children, downloadQuality = "320kbps", offlineStatus, offlineError,
   onOfflineDownload, onAddToQueue, onSpotdlDownload, onActionError }: UniversalTrackContextMenuProps) {
   const actions = useTrackActions(targets || song);
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const menuId = useId();
   const count = targetCount ?? targets?.length ?? 1;
   const batch = count > 1;

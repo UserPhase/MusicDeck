@@ -7,14 +7,13 @@ import LightHero from "../components/Layout/LightHero";
 import PlaylistCover from "../components/PlaylistCover";
 import { NewReleasesShelf } from "../views/NewReleasesView";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { getAlbum, getAlbums, getArtists, getRecentlyAddedSongs, getRecommendations, LISTENING_ACTIVITY_CHANGED_EVENT } from "../api/musicdeck";
 import { getRecentlyPlayedPlaylists } from "../api/playlists";
 import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
 import { startVisualPolling } from "../services/visualActivity";
 import { toUnifiedTrack } from "../types/track";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 import { uniqueTracks } from "../utils/uniqueTracks";
 
 
@@ -65,14 +64,14 @@ function HomeTracks({ tracks, className = "", ...props }) {
   return <DiscoveryTrackList tracks={songs} className={`home-track-list ${className}`} {...props} />;
 }
 
-function CompactTrackList({ title, id, tracks, loading, error, onPlay, to, mobile }) {
+function CompactTrackList({ title, id, tracks, loading, error, onPlay, to, mobile, soundcloud }) {
   return (
     <section className="home-track-panel" aria-labelledby={id}>
       <SectionHeader id={id} title={title} to={to} />
       {loading ? <SectionSkeleton variant="tracks" count={mobile ? MOBILE_DISCOVERY_TRACK_LIMIT : TRACK_LIMIT} /> : error ? (
         <p className="home-section-state">{error}</p>
       ) : tracks.length ? (
-        <HomeTracks tracks={tracks} onPlay={onPlay} listId={id} mobile={mobile} />
+        <HomeTracks tracks={tracks} onPlay={onPlay} listId={id} mobile={mobile} soundcloud={soundcloud} />
       ) : <p className="home-section-state">Nothing to show yet.</p>}
     </section>
   );
@@ -141,7 +140,7 @@ function RecentlyPlayedPlaylists() {
   );
 }
 
-function Home() {
+function Home({ soundcloud = false }) {
   const [recentAlbums, setRecentAlbums] = useState({ items: [], loading: true, error: null });
   const [recentTracks, setRecentTracks] = useState({ items: [], loading: true, error: null });
   const [discoverTracks, setDiscoverTracks] = useState({ items: [], loading: true, error: null });
@@ -152,7 +151,7 @@ function Home() {
 
   const { playSong, playQueue, recentlyPlayed, currentSong, isPlaying, togglePlay } = usePlayer();
   const { session } = useAuth();
-  const isMobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const isMobile = useMobileLayout();
   const { albumState, artistState } = useDiscoveryPlayback(currentSong, isPlaying, isMobile);
 
   async function playAlbum(album) {
@@ -204,7 +203,7 @@ function Home() {
   const continueTracks = useMemo(() => uniqueTracks(recentlyPlayed, HERO_LIMIT), [recentlyPlayed]);
   const recentSongs = <CompactTrackList id="recent-tracks-title" title="Recently Added Songs"
     tracks={recentTracks.items} loading={recentTracks.loading} error={recentTracks.error}
-    onPlay={playSong} to="/library/tracks" mobile={isMobile} />;
+    onPlay={playSong} to="/library/tracks" mobile={isMobile} soundcloud={soundcloud} />;
 
   return (
     <div className="home-page home-hero-gradient">
@@ -219,7 +218,7 @@ function Home() {
         <SectionHeader id="continue-listening-title" title="Continue Listening" />
         {continueTracks.length ? (
           <HomeTracks tracks={continueTracks} onPlay={playSong} listId="continue" className="home-continue-grid"
-            showArtwork compactTile={isMobile} />
+            showArtwork compactTile={isMobile} soundcloud={soundcloud} />
         ) : <p className="home-section-state">Start listening and your recent music will appear here.</p>}
       </section>
 
@@ -246,7 +245,8 @@ function Home() {
 
       <section className="home-section home-discovery-split" aria-label="Track discovery">
         {!isMobile && recentSongs}
-        <CompactTrackList id="discover-tracks-title" title="Discover Tracks" tracks={discoverTracks.items} loading={discoverTracks.loading} error={discoverTracks.error} onPlay={playSong} to="/explore" mobile={isMobile} />
+        <CompactTrackList id="discover-tracks-title" title="Discover Tracks" tracks={discoverTracks.items} loading={discoverTracks.loading}
+          error={discoverTracks.error} onPlay={playSong} to="/explore" mobile={isMobile} soundcloud={soundcloud} />
       </section>
 
       <section className="home-section" aria-labelledby="discover-albums-title">
@@ -270,7 +270,8 @@ function Home() {
         {deepCuts.loading ? <SectionSkeleton variant={isMobile ? "tracks" : "deep-cuts"} count={isMobile ? MOBILE_DISCOVERY_TRACK_LIMIT : TRACK_LIMIT} /> : deepCuts.error ? (
           <p className="home-section-state">{deepCuts.error}</p>
         ) : deepCuts.items.length ? (
-          <HomeTracks tracks={deepCuts.items} onPlay={playSong} listId="deep-cuts" className="home-deep-cuts" mobile={isMobile} />
+          <HomeTracks tracks={deepCuts.items} onPlay={playSong} listId="deep-cuts" className="home-deep-cuts"
+            mobile={isMobile} soundcloud={soundcloud} />
         ) : <p className="home-section-state">Keep listening to uncover deep cuts from your library.</p>}
       </section>
     </div>

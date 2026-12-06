@@ -15,7 +15,10 @@ function size(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export default function DataExportPanel() {
+export default function DataExportPanel({ embedded = false }: { embedded?: boolean } = {}) {
+  const Container = embedded ? "div" : "section";
+  const Heading = embedded ? "h3" : "h2";
+  const CardHeading = embedded ? "h4" : "h3";
   const [summary, setSummary] = useState<ExportSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<ExportKind | null>(null);
@@ -91,9 +94,9 @@ export default function DataExportPanel() {
     <button type="button" className="settings-storage-refresh data-export-download" disabled={disabled || empty}
       onClick={() => { void download(kind, format); }}>{busy === kind ? "Preparing download..." : label}</button>;
 
-  return <section className="settings-section data-export-panel" aria-labelledby="data-export-title" aria-busy={loading || Boolean(busy)}>
+  return <Container className={embedded ? "data-export-panel" : "settings-section data-export-panel"} aria-busy={loading || Boolean(busy)}>
     <div className="data-export-heading">
-      <div><span className="data-export-eyebrow">PORTABLE BY DESIGN</span><h2 id="data-export-title">Your data, on your terms</h2>
+      <div><Heading>Portable by Design</Heading>
         <p>Open formats for another player, a fresh start, or a copy you control.</p></div>
       <button type="button" className="settings-storage-refresh" disabled={loading || Boolean(busy)} onClick={() => { void load(); }}>Refresh counts</button>
     </div>
@@ -102,7 +105,7 @@ export default function DataExportPanel() {
       <button type="button" className="settings-storage-refresh" disabled={loading || Boolean(busy)} onClick={() => { void load(); }}>Retry export details</button></div>}
     {summary && <div className="data-export-grid">
       <article className="data-export-card">
-        <span className="data-export-index" aria-hidden="true">01 / COLLECTIONS</span><h3>Playlists</h3>
+        <CardHeading>Playlists</CardHeading>
         <p>Keep the sequence, track lengths, and credits. Individual files or all playlists in a ZIP.</p>
         <div className="data-export-selects">
           <label>Playlist<select disabled={disabled} value={playlistId} onChange={(event) => setPlaylistId(event.target.value)}>
@@ -118,19 +121,19 @@ export default function DataExportPanel() {
         {button("playlists", playlistFormat, "Download playlists", summary.counts.playlists === 0)}
       </article>
       <article className="data-export-card">
-        <span className="data-export-index" aria-hidden="true">02 / LISTENING</span><h3>Listening history</h3>
+        <CardHeading>Listening history</CardHeading>
         <p>A CSV of every recorded listen, including partial listens, timestamps, credits, listening time and client names.</p>
         {metric(summary.counts.history, summary.estimatedBytes.history)}
         {button("history", "csv", "Download history CSV", summary.counts.history === 0)}
       </article>
       <article className="data-export-card">
-        <span className="data-export-index" aria-hidden="true">03 / YOUR TASTE</span><h3>Favorites &amp; scores</h3>
+        <CardHeading>Favorites &amp; scores</CardHeading>
         <p>Favorites, recommendation feedback, hidden items, and any legacy ratings in structured JSON.</p>
         {metric(summary.counts.favorites + summary.counts.feedback + summary.counts.ratings, summary.estimatedBytes.favorites)}
         {button("favorites", "json", "Download favorites JSON")}
       </article>
       <article className="data-export-card data-export-bundle">
-        <span className="data-export-index" aria-hidden="true">04 / THE COMPLETE SET</span><h3>Full account bundle</h3>
+        <CardHeading>Full account bundle</CardHeading>
         <p>Playlists, history, favorites, scores, saved account settings, smart playlist rules and saved discoveries. No audio files or login secrets.</p>
         <label>Bundle format<select disabled={disabled} value={bundleFormat} onChange={(event) => setBundleFormat(event.target.value === "json" ? "json" : "zip")}>
           <option value="zip">ZIP archive + individual open-format files</option><option value="json">Unified JSON</option>
@@ -146,8 +149,8 @@ export default function DataExportPanel() {
     </div>}
     {message && <p className="data-export-message" role="status">{message}</p>}
     {summary && <details className="data-export-notes"><summary>Portability &amp; what is included</summary>
-      <ul>{summary.notes.map((note) => <li key={note}>{note}</li>)}</ul>
-      <p>CSV text cells are protected against spreadsheet formulas. Save settings before exporting; use the existing preference backup for device-only values.</p>
+      <p>The full bundle includes playlists, listening history, favorites and scores, saved account settings, smart playlist rules, and saved discoveries.</p>
+      <p>Use Export Backup for device-only preferences.</p>
     </details>}
-  </section>;
+  </Container>;
 }

@@ -2,7 +2,10 @@ import { createEvent, fireEvent, render, screen, waitFor } from "@testing-librar
 import { invoke } from "@tauri-apps/api/core";
 import AndroidConnection from "./AndroidConnection";
 
-jest.mock("@tauri-apps/api/core", () => ({ invoke: jest.fn() }));
+jest.mock("@tauri-apps/api/core", () => ({
+  ...jest.requireActual("@tauri-apps/api/core"),
+  invoke: jest.fn(),
+}));
 
 const settingsKey = "musicdeck:android:connection";
 const gateway = "http://192.168.1.50:8080";

@@ -1,5 +1,10 @@
 import { deviceAudioFromHeaders, getDeviceDownloadUrl, normalizeDownloadQuality as qualityOf, type DeviceAudioProcessing, type DeviceSourceAudio } from "../../utils/deviceAudio";
 import { downloadKey, downloadTransaction, listDownloads, readDownload } from "./offlineDatabase";
+import { isDesktopRuntime } from "../desktop/desktopRuntime";
+import {
+  desktopOfflineLocation, readDesktopOfflineFile, removeDesktopOfflineFile, writeDesktopOfflineFile,
+  type DesktopOfflineFile,
+} from "./desktopOfflineFiles";
 
 export interface DownloadTrack {
   id: string | number;
@@ -25,7 +30,8 @@ export interface OfflineManifest {
   content_type: string;
   status: "verified" | "corrupt" | "missing";
 }
-interface MediaRecord { key: string; owner: string; blob: Blob }
+interface MediaRecord { key: string; owner: string; blob?: Blob; desktopFile?: DesktopOfflineFile }
+interface PendingDesktopRemoval { key: string; owner: string; removeDesktopFile: DesktopOfflineFile }
 export interface DownloadJob {
   key: string;
   owner: string;
@@ -49,7 +55,7 @@ export interface OfflineCollection {
   name: string; trackIds: string[];
 }
 export interface DownloadSnapshot { tracks: OfflineManifest[]; jobs: DownloadJob[]; collections: OfflineCollection[]; error: string | null }
-export interface StorageBoundary { mode: "web"; usage: number | null; quota: number | null; persistent: boolean }
+export interface StorageBoundary { mode: "web" | "desktop"; usage: number | null; quota: number | null; persistent: boolean; directory?: string }
 const EMPTY: DownloadSnapshot = { tracks: [], jobs: [], collections: [], error: null };
 const MAX_TRACK_BYTES = 512 * 1024 * 1024;
 const LEASE_MS = 90_000;
@@ -78,17 +84,38 @@ export function permitsAutomaticDownload(allowUnknown = false): boolean {
   return connection?.type === "wifi" || connection?.type === "ethernet" || connection?.metered === false || allowUnknown;
 }
 export async function storageBoundary(): Promise<StorageBoundary> {
-  const [estimateResult, persistentResult] = await Promise.allSettled([
+  const [estimateResult, persistentResult, desktopResult] = await Promise.allSettled([
     navigator.storage?.estimate?.() ?? Promise.resolve({} as StorageEstimate),
     navigator.storage?.persisted?.() ?? Promise.resolve(false),
+    desktopOfflineLocation(),
   ]);
   const estimate = estimateResult.status === "fulfilled" ? estimateResult.value : {} as StorageEstimate;
   const persistent = persistentResult.status === "fulfilled" ? persistentResult.value : false;
-  return { mode: "web", usage: estimate.usage ?? null, quota: estimate.quota ?? null, persistent };
+  const directory = desktopResult.status === "fulfilled" ? desktopResult.value?.directory : undefined;
+  return { mode: directory ? "desktop" : "web", directory: directory ?? undefined, usage: estimate.usage ?? null, quota: estimate.quota ?? null, persistent };
 }
 
-/** Browser implementation. Native builds must supply their own file-store adapter;
- * installing the PWA never changes this implementation's storage guarantees. */
+function queueDesktopRemoval(tx: IDBTransaction, media: MediaRecord | undefined): void {
+  if (!media?.desktopFile) return;
+  const file = media.desktopFile;
+  tx.objectStore("settings").put({ key: `desktop-offline-removal:${file.fileId}`, owner: media.owner,
+    removeDesktopFile: file } satisfies PendingDesktopRemoval);
+}
+
+async function finishDesktopRemovals(owner: string): Promise<void> {
+  const records = await listDownloads<PendingDesktopRemoval>("settings", owner);
+  let pending = false;
+  for (const record of records) {
+    if (!record.removeDesktopFile) continue;
+    try {
+      await removeDesktopOfflineFile(record.removeDesktopFile);
+      await downloadTransaction<void>(["settings"], "readwrite", tx => { tx.objectStore("settings").delete(record.key); });
+    } catch { pending = true; }
+  }
+  if (pending) throw new Error("Some audio files could not be removed from disk. Reconnect their storage drive and reopen MusicDeck to finish the removal.");
+}
+
+/** IndexedDB owns the download queue and metadata. Desktop can store completed audio in a selected folder. */
 export class OfflineDownloadEngine {
   private owner: string | null = null;
   private networkEnabled = false;
@@ -128,6 +155,7 @@ export class OfflineDownloadEngine {
     }
     if (broadcastIdentity && (networkEnabled || owner === null)) this.channel?.postMessage({ type: "owner-change", owner });
     await this.refresh();
+    if (owner && isDesktopRuntime()) void finishDesktopRemovals(owner).catch(() => undefined);
     if (networkEnabled) this.kick();
   }
 
@@ -222,18 +250,21 @@ export class OfflineDownloadEngine {
     await this.changed();
   }
   async purgeDownloadedTrack(trackId: string): Promise<void> {
-    const key = downloadKey(this.requireOwner(), trackId);
+    const owner = this.requireOwner(), key = downloadKey(owner, trackId);
     this.controllers.get(key)?.abort();
-    await downloadTransaction<void>(["queue", "media", "manifest"], "readwrite", (tx) => {
+    await downloadTransaction<void>(["queue", "media", "manifest", "settings"], "readwrite", (tx) => {
+      const media = tx.objectStore("media").get(key);
+      media.onsuccess = () => queueDesktopRemoval(tx, media.result);
       for (const name of ["queue", "media", "manifest"]) tx.objectStore(name).delete(key);
     });
     const url = this.urls.get(key); if (url) URL.revokeObjectURL(url.url); this.urls.delete(key);
     await this.changed(trackId, true);
+    if (isDesktopRuntime()) await finishDesktopRemovals(owner);
   }
   async purgeAll(): Promise<number> {
     const owner = this.requireOwner();
     this.controllers.forEach((controller) => controller.abort());
-    const count = await downloadTransaction<number>(["queue", "media", "manifest", "collections"], "readwrite", (tx, done) => {
+    const count = await downloadTransaction<number>(["queue", "media", "manifest", "collections", "settings"], "readwrite", (tx, done) => {
       const removed = { count: 0 };
       for (const name of ["queue", "media", "manifest", "collections"]) {
         const request = tx.objectStore(name).index("owner").openCursor(owner);
@@ -241,12 +272,15 @@ export class OfflineDownloadEngine {
           const cursor = request.result;
           if (!cursor) { if (name === "manifest") done(removed.count); return; }
           if (name === "manifest") removed.count++;
+          if (name === "media") queueDesktopRemoval(tx, cursor.value);
           cursor.delete(); cursor.continue();
         };
       }
     });
     this.urls.forEach(({ url }) => URL.revokeObjectURL(url)); this.urls.clear();
-    await this.changed(undefined, true); return count;
+    await this.changed(undefined, true);
+    if (isDesktopRuntime()) await finishDesktopRemovals(owner);
+    return count;
   }
   async saveCollection(collection: Omit<OfflineCollection, "owner" | "key">): Promise<void> {
     const owner = this.requireOwner();
@@ -287,11 +321,16 @@ export class OfflineDownloadEngine {
       media.onsuccess = () => { result.media = media.result; done(result); };
     });
     if (!manifest) return null;
+    let blob = media?.blob;
+    if (media?.desktopFile) {
+      try { blob = await readDesktopOfflineFile(media.desktopFile, manifest.content_type) ?? undefined; }
+      catch { return null; } // The selected drive can be temporarily unavailable.
+    }
     let status: OfflineManifest["status"] = "verified";
-    if (!media?.blob) status = "missing";
+    if (!blob) status = "missing";
     else {
       try {
-        if (media.blob.size !== manifest.file_size || !media.blob.size || await checksumBlob(media.blob) !== manifest.checksum) status = "corrupt";
+        if (blob.size !== manifest.file_size || !blob.size || await checksumBlob(blob) !== manifest.checksum) status = "corrupt";
       } catch { status = "corrupt"; }
     }
     if (owner !== this.owner) return null;
@@ -304,8 +343,8 @@ export class OfflineDownloadEngine {
       });
       await this.changed();
     }
-    if (status !== "verified" || !media) return null;
-    return { ...manifest, status, blob: media.blob, trackId, size: manifest.file_size };
+    if (status !== "verified" || !blob) return null;
+    return { ...manifest, status, blob, trackId, size: manifest.file_size };
   }
   async verifyIntegrity(): Promise<{ verified: number; damaged: number }> {
     const owner = this.requireOwner();
@@ -466,16 +505,45 @@ export class OfflineDownloadEngine {
       const manifest: OfflineManifest = { key: job.key, owner: job.owner, track_id: String(job.track.id), track: job.track,
         file_size: blob.size, ...deviceAudioFromHeaders(response.headers), quality: job.quality,
         downloaded_at: new Date().toISOString(), checksum, content_type: type, status: "verified" };
-      // This is the only publication point: media + manifest + queue removal commit together.
-      await downloadTransaction<void>(["queue", "media", "manifest"], "readwrite", (tx) => {
-        const queue = tx.objectStore("queue"), request = queue.get(job.key);
-        request.onsuccess = () => {
-          if (request.result?.token !== job.token || signal.aborted) return;
-          tx.objectStore("media").put({ key: job.key, owner: job.owner, blob } satisfies MediaRecord);
-          tx.objectStore("manifest").put(manifest); queue.delete(job.key);
+      await this.publishDownload(job, signal, manifest, blob);
+    } finally { clearTimeout(timeout); }
+  }
+
+  private async publishDownload(job: DownloadJob, signal: AbortSignal, manifest: OfflineManifest, blob: Blob): Promise<void> {
+    const desktopFile = await writeDesktopOfflineFile(blob);
+    const media: MediaRecord = { key: job.key, owner: job.owner, ...(desktopFile ? { desktopFile } : { blob }) };
+    let cleanupNeeded: boolean;
+    try {
+      // Only publish the media and manifest once the native write and the queue claim have both succeeded.
+      cleanupNeeded = await downloadTransaction<boolean>(["queue", "media", "manifest", "settings"], "readwrite", (tx, done) => {
+        const queue = tx.objectStore("queue"), claimed = queue.get(job.key), files = tx.objectStore("media");
+        done(false);
+        claimed.onsuccess = () => {
+          if (claimed.result?.token !== job.token || signal.aborted) {
+            queueDesktopRemoval(tx, media);
+            done(Boolean(desktopFile));
+            return;
+          }
+          const previous = files.get(job.key);
+          previous.onsuccess = () => {
+            if (signal.aborted) {
+              queueDesktopRemoval(tx, media);
+              done(Boolean(desktopFile));
+              return;
+            }
+            queueDesktopRemoval(tx, previous.result);
+            done(Boolean(previous.result?.desktopFile));
+            files.put(media);
+            tx.objectStore("manifest").put(manifest);
+            queue.delete(job.key);
+          };
         };
       });
-    } finally { clearTimeout(timeout); }
+    } catch (error) {
+      if (desktopFile) await removeDesktopOfflineFile(desktopFile).catch(() => undefined);
+      throw error;
+    }
+    if (cleanupNeeded) await finishDesktopRemovals(job.owner).catch(() => undefined);
   }
 }
 export const offlineDownloadEngine = new OfflineDownloadEngine();

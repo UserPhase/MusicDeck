@@ -1,5 +1,7 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef } from "react";
 import { Link, useLocation, useNavigate, useNavigationType } from "react-router-dom";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { MOBILE_LAYOUT_QUERY } from "../../utils/layoutPreset";
 
 const MobileNavigationContext = createContext(null);
 const LIBRARY_START = "/library/playlists";
@@ -63,6 +65,12 @@ export function MobileNavigationProvider({ mobile, children }) {
 
 export function useMobileNavigation() {
   return useContext(MobileNavigationContext);
+}
+
+export function useMobileLayout() {
+  const navigation = useMobileNavigation();
+  const fallback = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  return navigation?.mobile ?? fallback;
 }
 
 export function DetailBackLink({ fallback, children, ...props }) {

@@ -511,7 +511,12 @@ test("renders the playlist description in the hero and saves edited details", as
   };
   renderPlaylist(playlist);
 
-  expect(await screen.findByText(/Spotify playlist notes/)).toHaveTextContent("Imported from Spotify");
+  const heroDescription = await screen.findByText(/Spotify playlist notes/);
+  expect(heroDescription).toHaveTextContent("Imported from Spotify");
+  const seeMore = screen.getByRole("button", { name: "See more" });
+  expect(seeMore).toHaveAttribute("aria-controls", heroDescription.id);
+  fireEvent.click(seeMore);
+  expect(screen.getByRole("button", { name: "See less" })).toHaveAttribute("aria-expanded", "true");
   fireEvent.click(screen.getByRole("button", { name: "More options" }));
   fireEvent.click(screen.getByRole("menuitem", { name: /Edit details/ }));
 

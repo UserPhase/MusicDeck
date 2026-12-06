@@ -5,11 +5,16 @@ export function useMobilePlaybackOverlays(enabled) {
   const location = useLocation();
   const navigate = useNavigate();
   const pendingEntry = useRef(null);
-  const entry = location.state?.musicdeckPlaybackOverlay;
+  const dismissedBaseKey = useRef(null);
+  const savedEntry = location.state?.musicdeckPlaybackOverlay;
+  const entry = savedEntry?.baseKey !== dismissedBaseKey.current ? savedEntry : null;
   const panels = enabled && entry ? entry.panels : [];
   const key = location.key;
 
   useLayoutEffect(() => { pendingEntry.current = null; }, [key]);
+  useLayoutEffect(() => {
+    if (!enabled && savedEntry) dismissedBaseKey.current = savedEntry.baseKey;
+  }, [enabled, savedEntry]);
 
   const open = useCallback((panel) => {
     const panels = entry?.panels ?? [];

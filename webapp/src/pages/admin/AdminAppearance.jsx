@@ -16,7 +16,6 @@ import {
   splitBrandName,
   useBranding,
 } from "../../context/BrandingContext";
-import BrandMark from "../../components/BrandMark";
 
 // Mirrors the server-side limit in config-routes.ts.
 const APP_NAME_MAX_LENGTH = 40;
@@ -33,7 +32,7 @@ function AdminAppearanceHome() {
       <div className="admin-link-grid">
         <NavLink to="/admin/appearance/branding" className="admin-link-card">
           <strong>Branding</strong>
-          <span>Application name shown in the header, sidebar and browser title.</span>
+          <span>Application name shown in the header and browser title.</span>
         </NavLink>
         <NavLink to="/admin/appearance/custom-css" className="admin-link-card">
           <strong>Custom CSS</strong>
@@ -114,17 +113,14 @@ function AdminAppearanceBranding() {
           />
         </label>
         <p id="admin-app-name-help" className="account-meta">
-          This name will appear in the sidebar logo, header, and browser window title.
+          This name will appear in the app header and browser window title.
         </p>
 
         <div className="admin-brand-preview" aria-hidden="true">
           <span className="admin-brand-preview-label">Preview</span>
-          <span className="logo admin-brand-preview-mark">
-            <BrandMark />
-            <span className="brand-name">{splitBrandName(trimmed || DEFAULT_APP_NAME).map((part, index) => (
-              index === 0 ? part : part && <span key="accent">{part}</span>
-            ))}</span>
-          </span>
+          <span className="brand-name admin-brand-preview-wordmark">{splitBrandName(trimmed || DEFAULT_APP_NAME).map((part, index) => (
+            index === 0 ? part : part && <span key="accent">{part}</span>
+          ))}</span>
         </div>
 
         <div className="admin-actions">

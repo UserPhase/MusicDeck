@@ -158,6 +158,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   private albumAware: boolean;
   private activeSourceTrack: PlayableTrack | null = null;
   private upcomingSourceTrack: PlayableTrack | null = null;
+  private offlineLookup: symbol | null = null;
+  private upcomingOfflineLookup: symbol | null = null;
   private stagedMode: TransitionMode | null = null;
   private crossfadeSeconds: number;
   private crossfadeCurve: CrossfadeCurve;
@@ -482,6 +484,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     if (previous) await previous.pause();
     this.detachRemote?.(); this.detachRemote = null;
     const generation = ++this.remoteGeneration;
+    this.offlineLookup = null;
+    this.upcomingOfflineLookup = null;
     this.cancelTransition("output-changed");
     this.recovery.cancel();
     this.gapless.discardPrepared(); this.crossfade.discardPrepared();
@@ -536,6 +540,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   async load(track: PlayableTrack, options: LoadOptions = {}): Promise<void> {
     if (this.destroyed) return;
+    this.offlineLookup = null;
     this.sleepStoppedKey = null;
     this.sleepTimer.updateBoundary(track.key, null, false);
     this.activeSourceTrack = track;
@@ -549,21 +554,40 @@ export class PlaybackEngine implements QueuePlaybackEngine {
       return;
     }
     if (track.offlineTrackId && offlineDownloadEngine.getSnapshot().tracks.some((item) => item.track_id === track.offlineTrackId && item.status === "verified")) {
-      const requested = track;
+      // Gain and trim updates can replace the track object during verification.
+      // Only a newer load or an output change can supersede this selection.
+      const request = Symbol();
+      this.offlineLookup = request;
       this.wantsPlayback = options.autoplay ?? true;
+      this.cancelTransition("superseded");
+      if (this.active && this.active.key !== track.key) {
+        const previous = this.active;
+        this.active = null;
+        this.pendingStartAt = null;
+        this.recovery.watch(null);
+        this.stopTicker();
+        previous.release();
+      }
+      this.setState(this.wantsPlayback ? "loading" : "paused");
+      let local: string | null = null;
+      let readError: unknown;
       try {
-        const local = await offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId);
-        if (this.destroyed || this.activeSourceTrack !== requested) return;
-        options = { ...options, autoplay: this.wantsPlayback };
-        if (local) track = { ...track, src: local };
-        else if (track.offlineOnly || navigator.onLine === false) throw new Error("This track has no verified offline audio. Download it again when connected.");
+        local = await offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId);
       } catch (error) {
-        if (this.destroyed || this.activeSourceTrack !== requested) return;
-        if (track.offlineOnly || navigator.onLine === false) {
-          this.active?.pause(); this.wantsPlayback = false; this.setState("error");
-          this.emit("error", { key: track.key, message: error instanceof Error ? error.message : "Could not read offline audio." });
-          return;
-        }
+        readError = error;
+      }
+      if (this.destroyed || this.offlineLookup !== request) return;
+      this.offlineLookup = null;
+      track = this.activeSourceTrack ?? track;
+      options = { ...options, autoplay: this.wantsPlayback };
+      if (local) track = { ...track, src: local };
+      else if (track.offlineOnly || navigator.onLine === false) {
+        this.active?.pause();
+        this.wantsPlayback = false;
+        this.setState("error");
+        this.emit("error", { key: track.key, message: readError instanceof Error ? readError.message
+          : "This track has no verified offline audio. Download it again when connected." });
+        return;
       }
     } else if (track.offlineOnly || (track.offlineTrackId && navigator.onLine === false)) {
       this.active?.pause(); this.wantsPlayback = false; this.setState("error");
@@ -637,6 +661,11 @@ export class PlaybackEngine implements QueuePlaybackEngine {
       try { await this.remoteOutput.play(); } catch (error) { this.remoteFailure(error); }
       return;
     }
+    if (this.offlineLookup) {
+      this.wantsPlayback = true;
+      this.setState("loading");
+      return;
+    }
     const output = this.active;
     if (!output || this.destroyed) return;
     if (this.sleepStoppedKey === output.key) {
@@ -677,7 +706,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     }
     this.active?.pause();
     this.cancelTransition("paused");
-    this.setState(this.active ? "paused" : "idle");
+    this.setState(this.active || this.offlineLookup ? "paused" : "idle");
   }
 
   seek(seconds: number): void {
@@ -707,18 +736,21 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   /** Tells the engine which entry follows the active one; `null` at the end of the queue. */
   setUpcoming(track: PlayableTrack | null): void {
+    this.upcomingOfflineLookup = null;
     this.upcomingSourceTrack = track;
     if (this.remoteOutput) { this.upcoming = null; return; }
     if (track?.offlineTrackId && offlineDownloadEngine.getSnapshot().tracks.some((item) => item.track_id === track?.offlineTrackId && item.status === "verified")) {
-      const requested = track;
       const cached = offlineDownloadEngine.cachedPlaybackUrl(track.offlineTrackId);
       if (cached) { this.installUpcoming({ ...track, src: cached }); return; }
+      const request = Symbol();
+      this.upcomingOfflineLookup = request;
       this.installUpcoming(null);
-      void offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId).then((local) => {
-        if (this.destroyed || this.upcomingSourceTrack !== requested) return;
-        this.installUpcoming(local ? { ...requested, src: local } : requested.offlineOnly || navigator.onLine === false ? null : requested);
-      }).catch(() => {
-        if (!this.destroyed && this.upcomingSourceTrack === requested && !requested.offlineOnly && navigator.onLine !== false) this.installUpcoming(requested);
+      void offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId).catch(() => null).then((local) => {
+        if (this.destroyed || this.upcomingOfflineLookup !== request) return;
+        this.upcomingOfflineLookup = null;
+        const upcoming = this.upcomingSourceTrack;
+        if (!upcoming) return;
+        this.installUpcoming(local ? { ...upcoming, src: local } : upcoming.offlineOnly || navigator.onLine === false ? null : upcoming);
       });
       return;
     }
@@ -918,7 +950,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     if (this.state === state || this.destroyed) return;
     this.state = state;
     this.updateSleepBoundary();
-    this.emit("stateChange", { key: this.remoteOutput ? this.activeSourceTrack?.key ?? null : this.active?.key ?? null, state });
+    const key = (this.remoteOutput || this.offlineLookup ? this.activeSourceTrack?.key : this.active?.key) ?? null;
+    this.emit("stateChange", { key, state });
     this.crossfade.replan();
   }
 

@@ -7,9 +7,8 @@ import LibraryBrowseControls from "../components/LibraryBrowseControls";
 import LikedAlbumsSection from "../components/LikedAlbumsSection";
 import SmartPlaylistShelf from "../components/SmartPlaylistShelf";
 import { usePlayer } from "../context/PlayerContext";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { useSmartPlaylists } from "../hooks/useSmartPlaylists";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 import { normalizePlaylistSearch } from "../utils/playlistSearch";
 import MobilePlaylists from "./MobilePlaylists";
 
@@ -73,7 +72,7 @@ export default function Playlists() {
   const [playlists, setPlaylists] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const smart = useSmartPlaylists();
   const player = usePlayer();
 

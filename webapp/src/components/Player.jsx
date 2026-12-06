@@ -56,7 +56,7 @@ function progressPercent(position, duration) {
   return duration > 0 && Number.isFinite(position) ? Math.min(100, Math.max(0, position / duration * 100)) : 0;
 }
 
-function PlayerProgress({ player, compact = false }) {
+function PlayerProgress({ player, compact = false, inline = false, label = "Song progress" }) {
   const { currentSong, isPlaying, isBuffering, isRemotePlayback, duration, seek, readPlaybackPosition } = player;
   const currentTime = usePlaybackDisplayPosition(player);
   const progressRef = useRef(null);
@@ -91,28 +91,39 @@ function PlayerProgress({ player, compact = false }) {
 
   if (compact) return <div className="mobile-player-progress" ref={progressRef} aria-hidden="true" />;
 
+  const scrubber = (
+    <input
+      ref={progressRef}
+      type="range"
+      min="0"
+      max="100"
+      step="any"
+      defaultValue={0}
+      onChange={(event) => {
+        const percent = event.currentTarget.valueAsNumber;
+        paintProgress(event.currentTarget, percent);
+        seek(percent);
+      }}
+      disabled={!currentSong || !(duration > 0)}
+      className={`progress tactile-slider${inline ? " progress--inline" : ""}`}
+      aria-label={label}
+    />
+  );
+
+  if (inline) return scrubber;
+
   return (
     <div className="progress-container">
       <span className="time">{formatTime(currentTime)}</span>
-      <input
-        ref={progressRef}
-        type="range"
-        min="0"
-        max="100"
-        step="any"
-        defaultValue={0}
-        onChange={(event) => {
-          const percent = event.currentTarget.valueAsNumber;
-          paintProgress(event.currentTarget, percent);
-          seek(percent);
-        }}
-        disabled={!currentSong || !(duration > 0)}
-        className="progress tactile-slider"
-        aria-label="Song progress"
-      />
+      {scrubber}
       <span className="time">{formatTime(duration)}</span>
     </div>
   );
+}
+
+export function TrackProgress({ title }) {
+  const player = usePlayer();
+  return <PlayerProgress player={player} inline label={`Seek ${title}`} />;
 }
 
 function LikeButton({ player: { toggleLike, isCurrentSongLiked } }) {
@@ -145,50 +156,60 @@ export function LyricsPlaybackControls({ player }) {
   </div>;
 }
 
-function PlaybackControls({ player, compact = false }) {
-  const { currentSong, nextSong, previousSong,
-    toggleShuffle, isShuffleEnabled, toggleLoop, isLooping, repeatMode } = player;
+function ShuffleControl({ player: { currentSong, toggleShuffle, isShuffleEnabled } }) {
+  return (
+    <button type="button" className={`control shuffle-control${isShuffleEnabled ? " active" : ""}`}
+      onClick={toggleShuffle} disabled={!currentSong}
+      aria-label={isShuffleEnabled ? "Turn off shuffle" : "Turn on shuffle"} aria-pressed={isShuffleEnabled}>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 7h3.2c1.3 0 2.5.6 3.3 1.6L17 17" />
+        <path d="m15 14 3 3-3 3" />
+        <path d="M3 17h3.2c1.3 0 2.5-.6 3.3-1.6L11 13" />
+        <path d="m15 4 3 3-3 3" />
+      </svg>
+    </button>
+  );
+}
+
+function RepeatControl({ player: { currentSong, toggleLoop, isLooping, repeatMode } }) {
+  return (
+    <button type="button" className={`control loop-control${isLooping ? " active" : ""}`}
+      onClick={toggleLoop} disabled={!currentSong}
+      aria-label={repeatMode === "all" ? "Repeat queue. Switch to repeat one"
+        : repeatMode === "one" ? "Repeat one. Turn off repeat" : "Turn on repeat"}
+      aria-pressed={isLooping}>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M17 3l4 4-4 4M3 7h18M7 21l-4-4 4-4M21 17H3" />
+        {repeatMode === "one" && <path d="M11 11l1-1v5m-1 0h2" />}
+      </svg>
+    </button>
+  );
+}
+
+function PlaybackControls({ player, compact = false, includePrevious = false }) {
+  const { currentSong, nextSong, previousSong } = player;
 
   return (
     <div className="control-buttons">
-      {!compact && <>
-        <button type="button" className={`control shuffle-control${isShuffleEnabled ? " active" : ""}`}
-          onClick={toggleShuffle} disabled={!currentSong}
-          aria-label={isShuffleEnabled ? "Turn off shuffle" : "Turn on shuffle"} aria-pressed={isShuffleEnabled}>
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 7h3.2c1.3 0 2.5.6 3.3 1.6L17 17" />
-            <path d="m15 14 3 3-3 3" />
-            <path d="M3 17h3.2c1.3 0 2.5-.6 3.3-1.6L11 13" />
-            <path d="m15 4 3 3-3 3" />
-          </svg>
-        </button>
+      {!compact && <ShuffleControl player={player} />}
+      {(!compact || includePrevious) && (
         <button type="button" className="control skip-control" onClick={previousSong}
           disabled={!currentSong} aria-label="Previous song">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h3v14H5zM19 5 8 12l11 7z" /></svg>
         </button>
-      </>}
+      )}
       <PlayPauseButton player={player} />
       <button type="button" className="control skip-control" onClick={nextSong}
         disabled={!currentSong} aria-label="Next song">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5h3v14h-3zM5 5l11 7-11 7z" /></svg>
       </button>
-      {!compact && (
-        <button type="button" className={`control loop-control${isLooping ? " active" : ""}`}
-          onClick={toggleLoop} disabled={!currentSong}
-          aria-label={repeatMode === "all" ? "Repeat queue. Switch to repeat one"
-            : repeatMode === "one" ? "Repeat one. Turn off repeat" : "Turn on repeat"}
-          aria-pressed={isLooping}>
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M17 3l4 4-4 4M3 7h18M7 21l-4-4 4-4M21 17H3" />
-            {repeatMode === "one" && <path d="M11 11l1-1v5m-1 0h2" />}
-          </svg>
-        </button>
-      )}
+      {!compact && <RepeatControl player={player} />}
     </div>
   );
 }
 
-function MobilePlayer({ hidden = false, onOpenNowPlaying, nowPlayingButtonRef }) {
+function MobilePlayer({ hidden = false, mini = false, soundcloud = false, hideDevice = false,
+  inert = false, onOpenNowPlaying, nowPlayingButtonRef }) {
   const player = usePlayer();
   const { currentSong, isPlaying, playbackMessage, playbackUnavailable, isPreview } = player;
   const { url: coverUrl, onError: onCoverError } = useAlbumArtwork(currentSong, 56);
@@ -198,8 +219,8 @@ function MobilePlayer({ hidden = false, onOpenNowPlaying, nowPlayingButtonRef })
   }
 
   return (
-    <footer className={`player mobile-player has-current-track${isPlaying ? " is-playing" : ""}`}
-      aria-label="Mini player" hidden={hidden}>
+    <footer className={`player mobile-player has-current-track${mini || soundcloud || hideDevice ? " mobile-player--minimal" : ""}${soundcloud ? " mobile-player--soundcloud" : ""}${isPlaying ? " is-playing" : ""}`}
+      aria-label="Mini player" hidden={hidden} inert={inert || undefined}>
       {playbackMessage && <div className="player-toast" role="status">{playbackMessage}</div>}
       <button type="button" className="mobile-player-track" ref={nowPlayingButtonRef} onClick={onOpenNowPlaying}
         aria-label={currentSong?.title ? `Open Now Playing: ${currentSong.title}` : "Open Now Playing"}
@@ -209,25 +230,25 @@ function MobilePlayer({ hidden = false, onOpenNowPlaying, nowPlayingButtonRef })
         </span>
         <span className="mobile-player-meta">
           <span className="now-title-text">{currentSong.title || "Unknown title"}</span>
-          <span className="now-artist">
+          {!mini && <span className="now-artist">
             {playbackUnavailable ? "Unavailable" : currentSong.artist || "Unknown artist"}
             {!playbackUnavailable && isPreview && " · Preview"}
-          </span>
+          </span>}
         </span>
-        <svg className="mobile-player-expand" viewBox="0 0 24 24" aria-hidden="true">
+        {!mini && <svg className="mobile-player-expand" viewBox="0 0 24 24" aria-hidden="true">
           <path d="m6 15 6-6 6 6" />
-        </svg>
+        </svg>}
       </button>
-      <div className="player-audio-tools-mobile">
+      {!mini && !soundcloud && !hideDevice && <div className="player-audio-tools-mobile">
         <DeviceSelectorButton compact />
-      </div>
-      <PlaybackControls player={player} compact />
-      {!hidden && <PlayerProgress player={player} compact />}
+      </div>}
+      <PlaybackControls player={player} compact includePrevious={soundcloud} />
+      {!hidden && !mini && <PlayerProgress player={player} compact={!soundcloud} inline={soundcloud} />}
     </footer>
   );
 }
 
-export function MobilePlaybackControls({ player, onOpenQueue, queueButtonRef }) {
+export function MobilePlaybackControls({ player, onOpenQueue, queueButtonRef, showVolume = false }) {
   return (
     <div className="mobile-playback">
       {player.currentSong && <>
@@ -242,6 +263,9 @@ export function MobilePlaybackControls({ player, onOpenQueue, queueButtonRef }) 
           Queue
         </button>
       </div>
+      {showVolume && <div className="mobile-playback-volume">
+        <VolumeControl volume={player.volume} changeVolume={player.changeVolume} />
+      </div>}
       {player.playbackMessage && <p className="mobile-playback-message" role="status">{player.playbackMessage}</p>}
     </div>
   );
@@ -268,37 +292,7 @@ export function MobileTrackActions({ player }) {
   );
 }
 
-/**
- * Docked player bar. `variant="drawer"` restyles it as the floating,
- * expandable bar used by the YouTube Music layout; `actions` renders extra
- * buttons (such as the drawer expand toggle) beside the queue button.
- */
-function DesktopPlayer({
-  isQueueSidebarOpen = false,
-  onToggleQueueSidebar,
-  variant = "bar",
-  actions = null,
-}) {
-
-  const player = usePlayer();
-  const {
-    currentSong,
-    isRemotePlayback,
-    isCasting,
-
-    volume,
-    changeVolume,
-
-    isPreview,
-    playbackUnavailable,
-    playbackMessage,
-
-  } = player;
-  const { url: coverUrl, onError: onCoverError } = useAlbumArtwork(currentSong, 56);
-  const { importLabel, isImportDisabled, importPreviewTrack } = usePreviewImport(currentSong);
-  const { canImport } = usePrivacy();
-
-
+function VolumeControl({ volume, changeVolume }) {
   const lastAudibleVolume = useRef(0.5);
   const isMuted = volume === 0;
   const muteLabel = isMuted ? "Unmute" : "Mute";
@@ -306,6 +300,47 @@ function DesktopPlayer({
   useLayoutEffect(() => {
     if (volume > 0) lastAudibleVolume.current = volume;
   }, [volume]);
+
+  return (
+    <div className="volume">
+      <button type="button" className="player-mute-button" aria-label={muteLabel} title={muteLabel}
+        onClick={() => changeVolume(isMuted ? lastAudibleVolume.current : 0)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M11 5 6 9H3v6h3l5 4V5Z" />
+          {isMuted ? <path d="m16 9 5 6m0-6-5 6" /> : <path d="M15 9a4 4 0 0 1 0 6m2.5-8.5a8 8 0 0 1 0 11" />}
+        </svg>
+      </button>
+      <input
+        className="player-volume tactile-slider"
+        style={{ "--range-progress": `${Math.min(100, Math.max(0, (Number(volume) || 0) * 100))}%` }}
+        type="range"
+        min="0"
+        max="1"
+        step="0.01"
+        value={volume}
+        onChange={(event) => changeVolume(event.currentTarget.valueAsNumber)}
+        aria-label="Volume"
+      />
+    </div>
+  );
+}
+
+/** Docked player bar, also used by the expandable YouTube Music player. */
+function DesktopPlayer({
+  isQueueSidebarOpen = false,
+  onToggleQueueSidebar,
+  queueToggleRef,
+  variant = "bar",
+  actions = null,
+}) {
+  const player = usePlayer();
+  const drawer = variant === "drawer";
+  const {
+    currentSong, isRemotePlayback, isCasting, volume, changeVolume, isPreview, playbackUnavailable, playbackMessage,
+  } = player;
+  const { url: coverUrl, onError: onCoverError } = useAlbumArtwork(currentSong, 56);
+  const { importLabel, isImportDisabled, importPreviewTrack } = usePreviewImport(currentSong);
+  const { canImport } = usePrivacy();
 
   return (
 
@@ -322,7 +357,7 @@ function DesktopPlayer({
       {/* NOW PLAYING */}
       {/* ================================================= */}
 
-      <div className="now-playing">
+      <div className="now-playing" data-title-fit-frame>
 
         {currentSong && (
 
@@ -350,7 +385,7 @@ function DesktopPlayer({
 
           <div className="now-title">
 
-            <span className="now-title-text">
+            <span className="now-title-text" data-title-fit-text>
               {currentSong
                 ? currentSong.title
                 : "Nothing playing"}
@@ -358,7 +393,7 @@ function DesktopPlayer({
 
 
             {isPreview && currentSong && <span className="audio-badge audio-badge-preview now-audio-badge">PREVIEW</span>}
-            {currentSong && !isPreview && !isRemotePlayback && !isCasting && <AudioQualityBadge />}
+            {currentSong && !isPreview && !isRemotePlayback && !isCasting && <AudioQualityBadge fitTitle />}
 
             {isPreview && currentSong && canImport && (
               <button
@@ -413,7 +448,7 @@ function DesktopPlayer({
       <div className="controls">
 
 
-        <PlaybackControls player={player} />
+        <PlaybackControls player={player} compact={drawer} includePrevious={drawer} />
 
         {/* PROGRESS */}
 
@@ -427,6 +462,10 @@ function DesktopPlayer({
       {/* ================================================= */}
 
       <div className="player-right">
+        {drawer && <div className="player-modes" role="group" aria-label="Playback modes">
+          <ShuffleControl player={player} />
+          <RepeatControl player={player} />
+        </div>}
 
 
         {/* QUEUE */}
@@ -436,6 +475,7 @@ function DesktopPlayer({
 
           <button
             className="player-queue-button"
+            ref={queueToggleRef}
 
             onClick={onToggleQueueSidebar}
 
@@ -443,7 +483,9 @@ function DesktopPlayer({
 
             aria-expanded={isQueueSidebarOpen}
           >
-            Queue
+            {drawer ? (
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" /></svg>
+            ) : "Queue"}
           </button>
 
           {actions}
@@ -460,43 +502,7 @@ function DesktopPlayer({
         {/* VOLUME */}
         {/* =============================== */}
 
-        <div className="volume">
-
-          <button type="button" className="player-mute-button" aria-label={muteLabel} title={muteLabel}
-            onClick={() => changeVolume(isMuted ? lastAudibleVolume.current : 0)}>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M11 5 6 9H3v6h3l5 4V5Z" />
-              {isMuted ? <path d="m16 9 5 6m0-6-5 6" /> : <path d="M15 9a4 4 0 0 1 0 6m2.5-8.5a8 8 0 0 1 0 11" />}
-            </svg>
-          </button>
-
-
-          <input
-            className="player-volume tactile-slider"
-
-            style={{ "--range-progress": `${Math.min(100, Math.max(0, (Number(volume) || 0) * 100))}%` }}
-
-            type="range"
-
-            min="0"
-            max="1"
-
-            step="0.01"
-
-            value={volume}
-
-            onChange={(event) =>
-              changeVolume(
-                Number(
-                  event.target.value
-                )
-              )
-            }
-
-            aria-label="Volume"
-          />
-
-        </div>
+        <VolumeControl volume={volume} changeVolume={changeVolume} />
 
 
       </div>

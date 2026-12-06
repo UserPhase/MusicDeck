@@ -18,7 +18,7 @@ import AvailabilityHint from "../components/AvailabilityHint";
 import PlaylistCover from "../components/PlaylistCover";
 import SourceIndicator from "../components/SourceIndicator";
 import LightHero from "../components/Layout/LightHero";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { useViewStateValue } from "../hooks/useViewStateStore";
 import InLibraryBadge from "../components/InLibraryBadge";
 import TrackListHeader from "../components/TrackListHeader";
@@ -26,7 +26,6 @@ import TrackRow from "../components/TrackRow";
 import { useServerDeletion } from "../context/ServerDeletionContext";
 import { usePrivacy } from "../context/PrivacyContext";
 import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idResolver";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 import TrackArtistLinks from "../components/TrackArtistLinks";
 import {
   EmptyState,
@@ -85,7 +84,7 @@ function SearchHero({ title, query, onSearch, isMobile, category, chooseCategory
 
 function Search() {
   const deletion = useServerDeletion();
-  const isMobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const isMobile = useMobileLayout();
 
   const [
     searchParams,

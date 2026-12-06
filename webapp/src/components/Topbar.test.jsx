@@ -1,5 +1,5 @@
 import { closestLayoutElement, layoutParent, queryLayoutElement } from "../test-utils/domLayout";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import Topbar from "./Topbar";
@@ -145,6 +145,39 @@ test("links to Downloads from the top bar", () => {
 
   expect(screen.getByRole("link", { name: "Downloads" })).toHaveAttribute("href", "/downloads");
   expect(screen.getByRole("link", { name: "Listening Activity" })).toHaveAttribute("href", "/listening-activity");
+});
+
+test("compact search opens on demand and leaves desktop window actions available", async () => {
+  const invoke = jest.fn(async () => {});
+  window.__TAURI__ = { core: { invoke } };
+  const bounds = jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function measure() {
+    const sizes = { topbar: 330, logo: 160, "desktop-window-controls": 112, avatar: 30 };
+    const width = Object.entries(sizes).find(([className]) => this.classList.contains(className))?.[1] ?? 60;
+    return { width, height: 32, left: 0, right: width, top: 0, bottom: 32 };
+  });
+  try {
+    renderTopbar({ username: "sam", displayName: "Sam", role: "user" }, { showPrimaryNav: true });
+    const search = screen.getByRole("button", { name: "Open search" });
+    expect(screen.queryByLabelText("Search your music")).not.toBeInTheDocument();
+    fireEvent.click(search);
+    expect(search).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() => expect(screen.getByLabelText("Search your music")).toHaveFocus());
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByLabelText("Search your music")).not.toBeInTheDocument();
+    expect(search).toHaveFocus();
+
+    fireEvent.click(screen.getByRole("button", { name: /sam/i }));
+    expect(screen.getByRole("menuitem", { name: "Discover" })).toHaveAttribute("href", "/explore");
+    expect(screen.getByRole("menuitem", { name: "Downloads" })).toHaveAttribute("href", "/downloads");
+    fireEvent.keyDown(document, { key: "Escape" });
+    for (const [label, action] of [["Minimize", "minimize"], ["Maximize", "toggle-maximize"], ["Close", "close"]]) {
+      fireEvent.click(screen.getByRole("button", { name: `${label} window` }));
+      expect(invoke).toHaveBeenCalledWith("desktop_window_action", { action });
+    }
+  } finally {
+    delete window.__TAURI__;
+    bounds.mockRestore();
+  }
 });
 
 test("puts the shared sleep timer next to the mobile profile badge", () => {

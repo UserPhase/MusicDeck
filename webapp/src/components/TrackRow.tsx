@@ -91,6 +91,7 @@ export interface TrackRowProps {
   menuAction?: (close: () => void) => ReactNode;
   showImportAction?: boolean;
   compactTile?: boolean;
+  playbackProgress?: ReactNode;
 }
 
 /** Links and controls keep their own click, text-editing and drag behavior. */
@@ -140,6 +141,7 @@ function TrackRow({
   menuAction,
   showImportAction = true,
   compactTile = false,
+  playbackProgress,
 }: TrackRowProps) {
   const mobileRow = mobile || compactTile;
   const scope = useTrackActionScope();
@@ -405,14 +407,14 @@ function TrackRow({
 
       <div className="track-info" role="cell">
         <div className={`track-title ${song.provider === "external" && song.inLibrary ? "track-title-with-library-badge" : ""}${isExternalTrack ? " track-title--bookmark" : ""}`}>
-          <span className="track-title-text"><PlaylistSearchHighlight text={song.title || "Unknown title"} tokens={searchTokens} /></span>
+          <span className="track-title-text" data-title-fit-text><PlaylistSearchHighlight text={song.title || "Unknown title"} tokens={searchTokens} /></span>
           {!compactTile && <>
             {song.showContributor && song.addedBy && <ContributorAvatar user={song.addedBy} label={`Added by ${song.addedBy.displayName}`} />}
             {offlineAudit.status === "verified" && <span className="offline-available-badge" title="Verified audio saved on this device">↓ Offline</span>}
             <InLibraryBadge visible={song.provider === "external" && song.inLibrary} />
             <AvailabilityHint availability={song.availability} />
             {showSourceIndicator && <SourceIndicator source={song.source} />}
-            {showQualityBadge && <EditionBadges item={song} formatOnly />}
+            {showQualityBadge && <EditionBadges item={song} formatOnly fitTitle />}
             {isExternalTrack && !mobile && <SaveDiscoveryButton compact kind="track" item={{ ...song, id: String(song.id) }} />}
           </>}
         </div>
@@ -441,14 +443,8 @@ function TrackRow({
         {song.playlistAddedAt && Number.isFinite(Date.parse(song.playlistAddedAt))
           ? <time dateTime={song.playlistAddedAt}>{addedDateFormat.format(new Date(song.playlistAddedAt))}</time>
           : <span aria-label="Date unavailable">—</span>}
-      </div> : <div className="track-server-status" role="cell">
-        {isServerSynced ? (
-          <span className="track-server-placeholder" aria-hidden="true">{"\u2063"}</span>
-        ) : isExternalTrack ? (
-          <span className="track-server-placeholder" aria-hidden="true">{"\u2063"}</span>
-        ) : (
-          <TrackDownloadButton song={song} completedPlaceholder />
-        )}
+      </div> : <div className="track-server-status" role="cell" aria-hidden="true">
+        <span className="track-server-placeholder">{"\u2063"}</span>
       </div>)}
 
       {(!compactTile || selectionMode) && <>
@@ -464,7 +460,8 @@ function TrackRow({
           onMouseDown={(event) => event.stopPropagation()}
         >
           {!compactTile && action}
-          {!mobileRow && showDateAdded && !isExternalTrack && !isServerSynced && <TrackDownloadButton song={song} completedPlaceholder />}
+          {!mobileRow && !isExternalTrack && !isServerSynced && <TrackDownloadButton song={song} completedPlaceholder
+            className={showDateAdded ? undefined : "track-row-server-download"} />}
           {!mobileRow && isExternalTrack && showImportAction && (
             <TrackDownloadButton
               song={song}
@@ -490,6 +487,10 @@ function TrackRow({
           </button>
         </div>
       </>}
+
+      {isCurrentTrack && playbackProgress && <div className="track-playback-progress" role="cell">
+        {playbackProgress}
+      </div>}
 
       {menuOpen && (
         <UniversalTrackContextMenu

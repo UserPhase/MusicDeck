@@ -93,3 +93,35 @@ test("polls live status and cancels the request on unmount", async () => {
     expect(api.getScrobbleConnections).toHaveBeenCalledTimes(2);
   } finally { jest.useRealTimers(); }
 });
+
+test("personal settings omit unconfigured providers and pause a linked account without disconnecting", async () => {
+  const visibility = jest.fn();
+  connections = [
+    status("lastfm", { configured: false, available: false }),
+    status("listenbrainz", { configured: true, connected: true, enabled: true, username: "listener", status: "connected" }),
+  ];
+  jest.mocked(api.setScrobbleEnabled).mockImplementation(async (_provider, enabled) => ({
+    connections: [connections[0], { ...connections[1], enabled, status: enabled ? "connected" : "paused" }],
+  }));
+  render(<ScrobbleSettingsPanel onVisibilityChange={visibility} />);
+  const toggle = await screen.findByRole("checkbox", { name: "Enable ListenBrainz scrobbling" });
+  expect(visibility).toHaveBeenLastCalledWith(true);
+  expect(screen.queryByRole("article", { name: "Last.fm" })).not.toBeInTheDocument();
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  expect(screen.getByText("Connected as listener")).toBeVisible();
+  expect(api.setScrobbleEnabled).toHaveBeenCalledWith("listenbrainz", false, expect.any(AbortSignal));
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+});
+
+test("personal settings report an invisible section when neither provider is configured", async () => {
+  const visibility = jest.fn();
+  connections = connections.map(connection => ({ ...connection, configured: false, available: false }));
+  render(<ScrobbleSettingsPanel onVisibilityChange={visibility} />);
+  await flushReactUpdates();
+  expect(api.getScrobbleConnections).toHaveBeenCalled();
+  expect(visibility).toHaveBeenLastCalledWith(false);
+  expect(screen.queryByRole("region", { name: "Connections & Scrobbling" })).not.toBeInTheDocument();
+});

@@ -14,10 +14,9 @@ import DiscoveryTrackList, { MOBILE_DISCOVERY_TRACK_LIMIT } from "../components/
 import ExternalAlbumCard from "../components/ExternalAlbumCard";
 import LightHero from "../components/Layout/LightHero";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useMobileLayout } from "../components/Layout/MobileNavigation";
 
 import { toAlbumRouteIdFromApiId } from "../utils/idResolver";
-import { MOBILE_LAYOUT_QUERY } from "../utils/layoutPreset";
 import { uniqueTracks } from "../utils/uniqueTracks";
 
 const SHELF_SIZE = 7;
@@ -74,17 +73,17 @@ function AlbumShelf({ id, title, subtitle, feed, limit = SHELF_SIZE, empty = "No
   </section>;
 }
 
-function TrackPanel({ id, title, subtitle, feed, onPlay, mobile }) {
+function TrackPanel({ id, title, subtitle, feed, onPlay, mobile, soundcloud }) {
   const tracks = useMemo(() => uniqueTracks(feed.items.map((song) => toUnifiedTrack(song, "explore")), TRACK_SIZE), [feed.items]);
   return <section className="explore-track-panel" aria-labelledby={id}>
     <Header id={id} title={title} subtitle={subtitle} />
     <FeedBody feed={feed} shape="tracks" count={mobile ? MOBILE_DISCOVERY_TRACK_LIMIT : TRACK_SIZE} empty="No songs to show yet.">
-      <DiscoveryTrackList tracks={tracks} listId={id} className="explore-track-list" onPlay={onPlay} mobile={mobile} />
+      <DiscoveryTrackList tracks={tracks} listId={id} className="explore-track-list" onPlay={onPlay} mobile={mobile} soundcloud={soundcloud} />
     </FeedBody>
   </section>;
 }
 
-function ExploreContent({ local = false }) {
+function ExploreContent({ local = false, soundcloud = false }) {
   const [feeds, setFeeds] = useState(initialFeeds);
   const [heroColor, setHeroColor] = useState(null);
   const [actionMessage, setActionMessage] = useState("");
@@ -92,7 +91,7 @@ function ExploreContent({ local = false }) {
   const discoverySubtitle = personalizedDiscovery ? "Favourite artists and new connections" : "Popular picks to get started";
 
   const { playSong, playQueue, audioEngine, currentSong, isPlaying, togglePlay } = usePlayer();
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+  const mobile = useMobileLayout();
   const { albumState, artistState } = useDiscoveryPlayback(currentSong, isPlaying, mobile);
   const playbackRequest = useRef(0);
   useEffect(() => () => { playbackRequest.current += 1; }, []);
@@ -242,29 +241,30 @@ function ExploreContent({ local = false }) {
 
   if (local) return <div className="explore-page" data-view-loading={localFeedKeys.some((key) => feeds[key].loading)}>
     <div className="page-hero-gradient">
-      <LightHero className="explore-page-heading" title="Discover" />
+      <LightHero className="explore-page-heading" title={soundcloud ? "Feed" : "Discover"} />
     </div>
     <p className="explore-local-note">From your library · External discovery is off</p>
     {actionMessage && <p className="explore-action-message" role="status">{actionMessage}</p>}
-    <TrackPanel id="explore-local-songs" title="Recently Added Songs" feed={feeds.discoverTracks} onPlay={playTrack} mobile={mobile} />
+    <TrackPanel id="explore-local-songs" title="Recently Added Songs" feed={feeds.discoverTracks}
+      onPlay={playTrack} mobile={mobile} soundcloud={soundcloud} />
     <AlbumShelf id="explore-local-albums" title="Recently Added Albums" feed={feeds.discoverAlbums} {...albumShelfProps} />
     <ArtistShelf id="explore-local-artists" title="Unexplored Artists" feed={feeds.discoverArtists} artistState={artistState} />
   </div>;
 
   const discoverSongs = <TrackPanel id="explore-discover-songs" title="Discover Songs" subtitle={discoverySubtitle}
-    feed={feeds.discoverTracks} onPlay={playTrack} mobile={mobile} />;
+    feed={feeds.discoverTracks} onPlay={playTrack} mobile={mobile} soundcloud={soundcloud} />;
 
   return <div className="explore-page" data-view-loading={Object.values(feeds).some((feed) => feed.loading)}>
     <div className="page-hero-gradient">
       <LightHero
         className="explore-page-heading"
-        eyebrow={mobile ? undefined : "MusicDeck / Discover"}
-        title={mobile ? "Discover" : "Find your next favorite"}
+        eyebrow={mobile || soundcloud ? undefined : "MusicDeck / Discover"}
+        title={soundcloud ? "Feed" : mobile ? "Discover" : "Find your next favorite"}
         subtitle={mobile ? undefined : "New music from favourite artists and new connections, alongside Deezer's current charts."}
       />
     </div>
     {actionMessage && <p className="explore-action-message" role="status">{actionMessage}</p>}
-    {mobile && discoverSongs}
+    {(mobile || soundcloud) && discoverSongs}
 
     {mobile ? <AlbumShelf id="explore-featured-title" title="Trending Now / Featured" subtitle="Current chart picks from Deezer"
       feed={feeds.featured} limit={3} empty="Featured albums are unavailable." {...albumShelfProps} /> : (
@@ -290,22 +290,23 @@ function ExploreContent({ local = false }) {
     <ArtistShelf id="explore-popular-artists" title="Artists Popular Externally" subtitle="Deezer charts" feed={feeds.popularArtists} artistState={artistState} />
     <AlbumShelf id="explore-popular-albums" title="Albums Popular Externally" subtitle="Deezer charts" feed={feeds.popularAlbums} {...albumShelfProps} />
     <div className="explore-pulse" aria-label="The Pulse: track discovery">
-      {!mobile && discoverSongs}
-      <TrackPanel id="explore-popular-songs" title="Songs Popular Externally" subtitle="Deezer charts" feed={feeds.popularTracks} onPlay={playTrack} mobile={mobile} />
+      {!mobile && !soundcloud && discoverSongs}
+      <TrackPanel id="explore-popular-songs" title="Songs Popular Externally" subtitle="Deezer charts"
+        feed={feeds.popularTracks} onPlay={playTrack} mobile={mobile} soundcloud={soundcloud} />
     </div>
     <ArtistShelf id="explore-discover-artists" title="Discover Artists" subtitle={personalizedDiscovery ? "New artists connected to your favourites" : "New artists to explore"} feed={feeds.discoverArtists} artistState={artistState} />
     <AlbumShelf id="explore-discover-albums" title="Discover Albums" subtitle={discoverySubtitle} feed={feeds.discoverAlbums} {...albumShelfProps} />
   </div>;
 }
 
-export default function Explore() {
+export default function Explore({ soundcloud = false }) {
   const { canMetadata, policy } = usePrivacy();
-  const mobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
-  if (!canMetadata && mobile) return <ExploreContent key="local" local />;
+  const mobile = useMobileLayout();
+  if (!canMetadata && (mobile || soundcloud)) return <ExploreContent key="local" local soundcloud={soundcloud} />;
   if (!canMetadata) return <section className="privacy-banner" role="status">
     <h1>{policy?.localOnly || policy?.enforcedByEnvironment ? "Local-Only Mode Enabled" : "External Discovery Disabled"}</h1>
     <p>{policy?.localOnly || policy?.enforcedByEnvironment ? "Local-Only Mode Enabled. Outbound metadata services are offline." : "Outbound metadata services are disabled by your administrator."}</p>
     <Link to="/albums">Browse your local albums</Link>
   </section>;
-  return <ExploreContent key="external" />;
+  return <ExploreContent key="external" soundcloud={soundcloud} />;
 }

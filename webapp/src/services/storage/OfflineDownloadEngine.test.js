@@ -24,6 +24,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const instance of instances.splice(0)) { await instance.activate(null, false); await instance.drain(); }
+  delete window.__MUSICDECK_DESKTOP__;
+  delete window.__TAURI__;
   jest.restoreAllMocks();
 });
 
@@ -47,6 +49,45 @@ test("records the actual source separately from the requested bitrate cap", asyn
   expect(await instance.readVerifiedTrack("one")).toMatchObject({
     bitrate: 128, processing: "original", sourceAudio: { codec: "aac", bitrateKbps: 128 },
   });
+});
+
+test("stores desktop downloads in the current folder and keeps earlier copies playable", async () => {
+  const native = new Map();
+  let directory = null;
+  const invoke = jest.fn(async (command, args) => {
+    if (command === "desktop_offline_location") return { supported: true, directory };
+    if (command === "desktop_write_offline_file") {
+      const file = { folderId: directory, fileId: String(native.size + 1) };
+      native.set(file.fileId, args.slice().buffer);
+      return file;
+    }
+    if (command === "desktop_read_offline_file") return native.get(args.file.fileId);
+    if (command === "desktop_remove_offline_file") native.delete(args.file.fileId);
+  });
+  window.__MUSICDECK_DESKTOP__ = true;
+  window.__TAURI__ = { core: { invoke } };
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload(track);
+  await instance.drain();
+
+  directory = "first";
+  await instance.enqueueDownload({ ...track, id: "two" });
+  await instance.drain();
+  directory = "second";
+  await instance.enqueueDownload({ ...track, id: "three" });
+  await instance.drain();
+
+  const media = await listDownloads("media", "alice");
+  expect(media.find(item => item.key === downloadKey("alice", "one")).blob.size).toBe(5);
+  expect(media.find(item => item.key === downloadKey("alice", "two"))).toEqual({
+    key: downloadKey("alice", "two"), owner: "alice", desktopFile: { folderId: "first", fileId: "1" },
+  });
+  expect(await (await instance.readVerifiedTrack("two")).blob.text()).toBe("audio");
+  expect(await instance.localPlaybackUrl("three")).toBe("blob:offline-audio");
+  expect(await instance.purgeAll()).toBe(3);
+  expect(native.size).toBe(0);
+  expect(await listDownloads("media", "alice")).toEqual([]);
 });
 test("Original stores genuine FLAC bytes without asking for a transcode", async () => {
   fetch.mockResolvedValue(response("fLaC", 200, {

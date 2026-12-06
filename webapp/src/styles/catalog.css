@@ -191,9 +191,11 @@
 	.home-greeting { min-height: auto; margin-bottom: 28px; }
 	.home-greeting h1 { font-size: 28px; }
 	.home-continue { margin-bottom: 3rem; }
+}
+@container main-pane (max-width: 44rem) {
 	.recent-list { grid-template-columns: 1fr; }
 	.search-results { grid-template-columns: 1fr; }
-	.search-page .album-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+	.search-page .album-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 8rem), 1fr)); gap: var(--space-3); }
 }
 @container (max-width: 40rem) {
   .home-discovery-split { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }

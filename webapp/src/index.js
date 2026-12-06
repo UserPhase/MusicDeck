@@ -16,9 +16,14 @@ import './styles/glassmorphic.css';
 import './styles/tactile.css';
 import './styles/theme.css';
 import './styles/mobile.css';
+import './styles/soundcloud.css';
+import './styles/youtube-music.css';
 import App from './App';
 import { initDesktopRuntime, isAndroidConnectionScreen, isDesktopRuntime } from './services/desktop/desktopRuntime';
 import { registerServiceWorker } from './services/serviceWorkerRegistration';
+import { readStoredTheme } from './utils/theme';
+
+document.documentElement.dataset.theme = readStoredTheme();
 
 function mountApp() {
   const root = ReactDOM.createRoot(document.getElementById('root'));
