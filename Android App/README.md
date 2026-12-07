@@ -61,7 +61,38 @@ To run the shell directly, start an Android emulator or connect a phone, then ru
 npm run android:dev
 ```
 
-## Signed release APK
+## GitHub Actions builds and releases
+
+**Build Android App (APK)** builds the web frontend and the Tauri APKs for ARM64 phones and x86-64 emulators. Pull requests that change the Android app, webapp, or Android workflow produce debug APKs. Run the workflow manually to get the same debug artifacts, or enable **Sign the APKs for upgrade testing** to get release-signed APKs. Both manual modes leave GitHub Releases alone.
+
+### Configure release signing
+
+In **Settings → Environments**, create `android-release`. Add these environment secrets using the keystore and key alias that signed the APK already distributed to users. Restrict signing to your trusted release tags and the branch you use for manual signed builds.
+
+| Secret | Value |
+| --- | --- |
+| `MUSICDECK_ANDROID_KEYSTORE_BASE64` | Base64 of the original keystore file |
+| `MUSICDECK_ANDROID_STORE_PASSWORD` | Keystore password |
+| `MUSICDECK_ANDROID_KEY_ALIAS` | Alias of the key that signed the previously distributed APK |
+| `MUSICDECK_ANDROID_KEY_PASSWORD` | Password for that key |
+
+With GitHub CLI authenticated, you can pipe the encoded keystore directly into the environment secret from PowerShell.
+
+```powershell
+$keystorePath = 'C:\path\to\existing-musicdeck-keystore.jks'
+[Convert]::ToBase64String([IO.File]::ReadAllBytes($keystorePath)) |
+    gh secret set --env android-release MUSICDECK_ANDROID_KEYSTORE_BASE64
+```
+
+Add the environment variable `MUSICDECK_ANDROID_SIGNING_CERT_SHA256` using the `Signer #1 certificate SHA-256 digest` from `apksigner verify --print-certs` on the previously distributed APK. You can also pull the installed APK from your phone using the ADB steps below. This public fingerprint is separate from the APK file checksum. CI rejects signed APKs whose certificate differs from it. If the previous public APK was debug-signed, use its original keystore. After verifying the candidate's certificate, install the first release APK over the debug build manually with `adb install -r`, since the in-app updater matches the installed build type.
+
+### Verify and publish
+
+1. Run a signed manual build from your trusted branch. Download and extract `musicdeck-android-signed` from the workflow run. Use the in-place upgrade steps below with the downloaded ARM64 APK to test it over the previous APK on a phone.
+2. Push a tag on a commit containing the workflow. Match the version in `src-tauri/tauri.conf.json`, such as `android-4.0.0` for `4.0.0`. A version ending in `-preview` uses the matching `android-<version>-preview` tag and publishes a prerelease.
+3. The workflow uploads `app-arm64-release.apk`, `app-x86_64-release.apk`, and `SHA256SUMS.txt` to the matching GitHub Release. It verifies the asset digests used by the in-app updater before publishing a new release. A rerun reuses identical assets and fails if an existing asset has a conflicting digest. Publishing uses GitHub Actions' built-in token and preserves the repository's current latest release.
+
+## Signed release APK (local build)
 
 From `Android App`, set the signing variables in the build environment using the release keystore. Keep these values out of the repository. Use the same keystore and alias for all release updates, and advance the app version so the Android `versionCode` increases.
 

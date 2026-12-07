@@ -1,0 +1,328 @@
+name: Build Android App (APK)
+
+on:
+  push:
+    tags: ["android-*"]
+  pull_request:
+    paths:
+      - "Android App/**"
+      - "webapp/**"
+      - ".github/workflows/android-app.yml"
+  workflow_dispatch:
+    inputs:
+      sign_apks:
+        description: Sign the APKs for upgrade testing
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_BUILD_TOOLS_VERSION: "36.0.0"
+  ANDROID_NDK_VERSION: "29.0.13846066"
+
+jobs:
+  build:
+    name: Build ARM64 and x86-64 APKs
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    env:
+      RELEASE_BUILD: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.sign_apks) }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            webapp/package-lock.json
+            Android App/package-lock.json
+
+      - name: Validate Android version
+        id: version
+        working-directory: Android App
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const config = require('./src-tauri/tauri.conf.json');
+          const version = config.version;
+          const parts = /^(\d+)\.(\d+)\.(\d+)(?:-preview)?$/.exec(version);
+          if (!parts) throw new Error('Use an Android version of X.Y.Z or X.Y.Z-preview.');
+          const [, major, minor, patch] = parts.map(Number);
+          const versionCode = config.bundle?.android?.versionCode ?? major * 1_000_000 + minor * 1_000 + patch;
+          if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 2_100_000_000) {
+            throw new Error('Invalid Android versionCode.');
+          }
+          if (process.env.GITHUB_EVENT_NAME === 'push' && process.env.GITHUB_REF_NAME !== `android-${version}`) {
+            throw new Error(`The Android release tag must match tauri.conf.json (android-${version}).`);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nversion_code=${versionCode}\n`);
+          NODE
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            Android App/src-tauri/gen/android/**/*.gradle.kts
+            Android App/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Install Android SDK and NDK packages
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --licenses < <(yes) > /dev/null
+          "$sdkmanager" --channel=3 --include_obsolete --install \
+            'platforms;android-36' 'platforms;android-37.0' platform-tools \
+            "build-tools;$ANDROID_BUILD_TOOLS_VERSION" "ndk;$ANDROID_NDK_VERSION" < <(yes)
+          ndk="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          test -f "$ndk/source.properties"
+          printf 'NDK_HOME=%s\nANDROID_NDK=%s\nANDROID_NDK_HOME=%s\nANDROID_NDK_ROOT=%s\n' \
+            "$ndk" "$ndk" "$ndk" "$ndk" >> "$GITHUB_ENV"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./Android App/src-tauri -> target"
+          key: ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.RELEASE_BUILD }}
+
+      - name: Install webapp dependencies
+        working-directory: webapp
+        run: npm ci
+
+      - name: Install Android app dependencies
+        working-directory: Android App
+        run: npm ci
+
+      - name: Build webapp and Tauri APKs
+        working-directory: Android App
+        shell: bash
+        run: |
+          chmod +x src-tauri/gen/android/gradlew
+          args=(--apk --target aarch64 --target x86_64 --split-per-abi)
+          build_type=release
+          if [[ "$RELEASE_BUILD" != true ]]; then
+            args+=(--debug)
+            build_type=debug
+          fi
+          # Tauri runs the webapp build via beforeBuildCommand.
+          npm run android:build -- "${args[@]}" -- --locked
+
+          output="$RUNNER_TEMP/musicdeck-android-build"
+          mkdir -p "$output"
+          for abi in arm64 x86_64; do
+            base="src-tauri/gen/android/app/build/outputs/apk/$abi/$build_type/app-$abi-$build_type"
+            source="$base.apk"
+            name="app-$abi-$build_type.apk"
+            if [[ "$build_type" == release ]]; then
+              if [[ -s "$base-unsigned.apk" ]]; then
+                source="$base-unsigned.apk"
+              fi
+              name="app-$abi-release-unsigned.apk"
+            fi
+            test -s "$source"
+            cp -- "$source" "$output/$name"
+          done
+
+      - name: Upload build APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: musicdeck-android-build
+          path: ${{ runner.temp }}/musicdeck-android-build/*.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+  sign:
+    name: Sign and verify release APKs
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.sign_apks)
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: android-release
+    permissions: {}
+
+    steps:
+      - name: Download unsigned APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: musicdeck-android-build
+          path: ${{ runner.temp }}/musicdeck-android-build
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android signing tools are installed
+        shell: bash
+        run: |
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+          if [[ ! -x "$tools/apksigner" || ! -x "$tools/zipalign" || ! -x "$tools/aapt" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              "build-tools;$ANDROID_BUILD_TOOLS_VERSION" < <(yes)
+          fi
+
+      - name: Sign APKs with the existing MusicDeck identity
+        env:
+          MUSICDECK_ANDROID_KEYSTORE_BASE64: ${{ secrets.MUSICDECK_ANDROID_KEYSTORE_BASE64 }}
+          MUSICDECK_ANDROID_STORE_PASSWORD: ${{ secrets.MUSICDECK_ANDROID_STORE_PASSWORD }}
+          MUSICDECK_ANDROID_KEY_ALIAS: ${{ secrets.MUSICDECK_ANDROID_KEY_ALIAS }}
+          MUSICDECK_ANDROID_KEY_PASSWORD: ${{ secrets.MUSICDECK_ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.MUSICDECK_ANDROID_SIGNING_CERT_SHA256 }}
+          APP_VERSION: ${{ needs.build.outputs.version }}
+          APP_VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        shell: bash
+        run: |
+          for setting in MUSICDECK_ANDROID_KEYSTORE_BASE64 MUSICDECK_ANDROID_STORE_PASSWORD \
+              MUSICDECK_ANDROID_KEY_ALIAS MUSICDECK_ANDROID_KEY_PASSWORD EXPECTED_CERT; do
+            if [[ -z "${!setting}" ]]; then
+              echo "::error::Missing $setting in the Android signing configuration."
+              exit 1
+            fi
+          done
+          expected="${EXPECTED_CERT//:/}"
+          expected="${expected,,}"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::MUSICDECK_ANDROID_SIGNING_CERT_SHA256 must contain the previous APK certificate SHA-256.'
+            exit 1
+          fi
+
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/musicdeck-keystore.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$MUSICDECK_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset MUSICDECK_ANDROID_KEYSTORE_BASE64
+
+          signed_dir="$RUNNER_TEMP/musicdeck-android-signed"
+          mkdir -p "$signed_dir"
+          for abi in arm64 x86_64; do
+            unsigned="$RUNNER_TEMP/musicdeck-android-build/app-$abi-release-unsigned.apk"
+            aligned="$RUNNER_TEMP/app-$abi-aligned.apk"
+            signed="$signed_dir/app-$abi-release.apk"
+            "$tools/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+            "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$MUSICDECK_ANDROID_KEY_ALIAS" \
+              --ks-pass env:MUSICDECK_ANDROID_STORE_PASSWORD --key-pass env:MUSICDECK_ANDROID_KEY_PASSWORD \
+              --out "$signed" "$aligned"
+            certs=$("$tools/apksigner" verify --print-certs "$signed")
+            digest=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' <<< "$certs")
+            if [[ "${digest,,}" != "$expected" ]]; then
+              echo "::error::$abi APK signing certificate does not match the previous MusicDeck release."
+              exit 1
+            fi
+            badging=$("$tools/aapt" dump badging "$signed")
+            if [[ "$badging" != "package: name='app.musicdeck.android' versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION'"* ]]; then
+              echo "::error::$abi APK package ID or version does not match the release configuration."
+              exit 1
+            fi
+          done
+
+          cd "$signed_dir"
+          sha256sum app-arm64-release.apk app-x86_64-release.apk > SHA256SUMS.txt
+
+      - name: Upload signed release APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: musicdeck-android-signed
+          path: |
+            ${{ runner.temp }}/musicdeck-android-signed/app-arm64-release.apk
+            ${{ runner.temp }}/musicdeck-android-signed/app-x86_64-release.apk
+            ${{ runner.temp }}/musicdeck-android-signed/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish Android GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-')
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download signed APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: musicdeck-android-signed
+          path: ${{ runner.temp }}/musicdeck-android-signed
+
+      - name: Publish signed APKs and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/musicdeck-android-signed"
+          sha256sum --check SHA256SUMS.txt
+
+          tag="$GITHUB_REF_NAME"
+          preview=false
+          if [[ "$tag" == *-preview ]]; then
+            preview=true
+          fi
+          if ! release=$(gh release view "$tag" --json databaseId,isDraft); then
+            gh release create "$tag" --verify-tag --draft --latest=false "--prerelease=$preview" \
+              --title "MusicDeck Android ${tag#android-}" --notes "MusicDeck Android ${tag#android-} for ARM64 and x86-64."
+            release=$(gh release view "$tag" --json databaseId,isDraft)
+          fi
+          release_id=$(jq -er '.databaseId' <<< "$release")
+          assets_url="repos/$GH_REPO/releases/$release_id/assets"
+          assets=$(gh api --paginate --slurp "$assets_url")
+          files=(app-arm64-release.apk app-x86_64-release.apk SHA256SUMS.txt)
+
+          asset_digest() {
+            jq -r --arg name "$1" 'flatten | .[] | select(.name == $name) |
+              if .state == "uploaded" and .size > 0 then (.digest // "missing") else "missing" end' <<< "$assets"
+          }
+
+          missing=()
+          for file in "${files[@]}"; do
+            actual=$(asset_digest "$file")
+            hash=$(sha256sum "$file")
+            if [[ -z "$actual" ]]; then
+              missing+=("$file")
+            elif [[ "$actual" != "sha256:${hash%% *}" ]]; then
+              echo "::error::Release $tag already contains $file with a different or unavailable digest."
+              exit 1
+            fi
+          done
+          if ((${#missing[@]})); then
+            gh release upload "$tag" "${missing[@]}"
+            assets=$(gh api --paginate --slurp "$assets_url")
+          fi
+          for file in "${files[@]}"; do
+            hash=$(sha256sum "$file")
+            if [[ "$(asset_digest "$file")" != "sha256:${hash%% *}" ]]; then
+              echo "::error::GitHub did not return the expected download digest for $file."
+              exit 1
+            fi
+          done
+          if [[ "$(jq -r '.isDraft' <<< "$release")" == true ]]; then
+            gh release edit "$tag" --draft=false --latest=false "--prerelease=$preview"
+          fi
