@@ -140,11 +140,21 @@ jobs:
               if [[ -s "$base-unsigned.apk" ]]; then
                 source="$base-unsigned.apk"
               fi
-              name="app-$abi-release-unsigned.apk"
+              name="app-$abi-release-for-signing.apk"
             fi
             test -s "$source"
             cp -- "$source" "$output/$name"
           done
+
+      - name: Build ARM64 APK for existing preview installs
+        if: env.RELEASE_BUILD == 'true'
+        working-directory: Android App
+        shell: bash
+        run: |
+          npm run android:build -- --debug --apk --target aarch64 --split-per-abi -- --locked
+          apk="src-tauri/gen/android/app/build/outputs/apk/arm64/debug/app-arm64-debug.apk"
+          test -s "$apk"
+          cp -- "$apk" "$RUNNER_TEMP/musicdeck-android-build/app-arm64-debug-for-signing.apk"
 
       - name: Upload build APKs
         uses: actions/upload-artifact@v4
@@ -165,7 +175,7 @@ jobs:
     permissions: {}
 
     steps:
-      - name: Download unsigned APKs
+      - name: Download APKs for signing
         uses: actions/download-artifact@v4
         with:
           name: musicdeck-android-build
@@ -220,37 +230,43 @@ jobs:
 
           signed_dir="$RUNNER_TEMP/musicdeck-android-signed"
           mkdir -p "$signed_dir"
-          for abi in arm64 x86_64; do
-            unsigned="$RUNNER_TEMP/musicdeck-android-build/app-$abi-release-unsigned.apk"
-            aligned="$RUNNER_TEMP/app-$abi-aligned.apk"
-            signed="$signed_dir/app-$abi-release.apk"
-            "$tools/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+          files=(app-arm64-release.apk app-x86_64-release.apk app-arm64-debug.apk)
+          for file in "${files[@]}"; do
+            input="$RUNNER_TEMP/musicdeck-android-build/${file%.apk}-for-signing.apk"
+            aligned="$RUNNER_TEMP/${file%.apk}-aligned.apk"
+            signed="$signed_dir/$file"
+            "$tools/zipalign" -P 16 -f 4 "$input" "$aligned"
             "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$MUSICDECK_ANDROID_KEY_ALIAS" \
               --ks-pass env:MUSICDECK_ANDROID_STORE_PASSWORD --key-pass env:MUSICDECK_ANDROID_KEY_PASSWORD \
               --out "$signed" "$aligned"
             certs=$("$tools/apksigner" verify --print-certs "$signed")
             digest=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' <<< "$certs")
             if [[ "${digest,,}" != "$expected" ]]; then
-              echo "::error::$abi APK signing certificate does not match the previous MusicDeck release."
+              echo "::error::$file signing certificate does not match the previous MusicDeck release."
               exit 1
             fi
             badging=$("$tools/aapt" dump badging "$signed")
             if [[ "$badging" != "package: name='app.musicdeck.android' versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION'"* ]]; then
-              echo "::error::$abi APK package ID or version does not match the release configuration."
+              echo "::error::$file package ID or version does not match the release configuration."
+              exit 1
+            fi
+            if [[ "$file" == *-debug.apk ]] && ! grep -Fxq 'application-debuggable' <<< "$badging"; then
+              echo "::error::$file must use the debug build type for existing preview installs."
               exit 1
             fi
           done
 
           cd "$signed_dir"
-          sha256sum app-arm64-release.apk app-x86_64-release.apk > SHA256SUMS.txt
+          sha256sum "${files[@]}" > SHA256SUMS.txt
 
-      - name: Upload signed release APKs
+      - name: Upload signed APKs
         uses: actions/upload-artifact@v4
         with:
           name: musicdeck-android-signed
           path: |
             ${{ runner.temp }}/musicdeck-android-signed/app-arm64-release.apk
             ${{ runner.temp }}/musicdeck-android-signed/app-x86_64-release.apk
+            ${{ runner.temp }}/musicdeck-android-signed/app-arm64-debug.apk
             ${{ runner.temp }}/musicdeck-android-signed/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -294,7 +310,7 @@ jobs:
           release_id=$(jq -er '.databaseId' <<< "$release")
           assets_url="repos/$GH_REPO/releases/$release_id/assets"
           assets=$(gh api --paginate --slurp "$assets_url")
-          files=(app-arm64-release.apk app-x86_64-release.apk SHA256SUMS.txt)
+          files=(app-arm64-release.apk app-x86_64-release.apk app-arm64-debug.apk SHA256SUMS.txt)
 
           asset_digest() {
             jq -r --arg name "$1" 'flatten | .[] | select(.name == $name) |
