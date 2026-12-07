@@ -742,8 +742,53 @@ impl RecommendationService {
             .cloned()
             .collect();
 
-        for entry in self.compute_taste_entries(user_id, &allowed_tracks).await {
+        let entries = self.compute_taste_entries(user_id, &allowed_tracks).await;
+        let scored_ids: HashSet<_> = entries.iter().map(|entry| entry.track_id.as_str()).collect();
+        for entry in &entries {
             add_seed(&entry.artist_name, entry.score);
+        }
+
+        // The account can still have eligible history for recordings no longer in the
+        // library. The saved snapshot carries the artist even when the catalog ID is gone.
+        let by_id: HashMap<_, _> = allowed_tracks.iter().map(|track| (track.item.id.as_str(), &track.item)).collect();
+        let history = sqlx::query(
+            r"
+            SELECT track_id, track_json, MAX(created_at),
+                SUM(CASE WHEN created_at >= ? THEN 2.0 ELSE 0.5 END) AS score
+            FROM taste_listening_events
+            WHERE user_id = ? AND counted = 1
+            GROUP BY track_id
+            ",
+        )
+        .bind(listening_window_start_iso())
+        .bind(user_id)
+        .fetch_all(pool.inner())
+        .await
+        .unwrap_or_default();
+        for row in history {
+            let Ok(id) = row.try_get::<String, _>("track_id") else { continue };
+            if scored_ids.contains(id.as_str()) {
+                continue;
+            }
+            let target = if let Some(track) = by_id.get(id.as_str()) {
+                TasteTarget::from_track(track)
+            } else {
+                let Some(snapshot) = row.try_get::<String, _>("track_json").ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else { continue };
+                let text = |key| snapshot.get(key).and_then(Value::as_str).map(str::to_owned);
+                TasteTarget {
+                    id,
+                    item_type: Some("track".into()),
+                    title: text("title"),
+                    artist: text("artist").or_else(|| text("artistName")),
+                    album: text("album").or_else(|| text("albumName")),
+                    artist_id: text("artistId"),
+                    album_id: text("albumId"),
+                }
+            };
+            if let Some(artist) = target.artist.as_deref().filter(|_| filter.allows(&target)) {
+                add_seed(artist, row.try_get::<f64, _>("score").unwrap_or(0.0));
+            }
         }
 
         let fav_rows = sqlx::query("SELECT track_id FROM favorites WHERE user_id = ?")

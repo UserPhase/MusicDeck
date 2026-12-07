@@ -2,6 +2,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { waitFor } from "@testing-library/react";
 import { OfflineDownloadEngine, checksumBlob, permitsAutomaticDownload } from "./OfflineDownloadEngine";
 import { downloadKey, downloadTransaction, listDownloads, readDownload } from "./offlineDatabase";
+import { cachedOfflineArtwork } from "./offlineArtwork";
 
 // Use real platform Blobs/streams and a transactional IndexedDB implementation.
 const platform = require("vm").runInThisContext("({ Blob, Response, ReadableStream, structuredClone, crypto })");
@@ -37,6 +38,41 @@ test("commits the complete blob and checksum manifest, then removes the queue jo
   expect(record).toMatchObject({ track_id: "one", file_size: 5, bitrate: null, status: "verified", checksum: await checksumBlob(new Blob(["audio"])) });
   expect(instance.getSnapshot().jobs).toEqual([]);
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("stores album lookup artwork with an Android download after its primary cover fails", async () => {
+  jest.spyOn(navigator, "userAgent", "get").mockReturnValue("MusicDeckAndroid");
+  fetch.mockResolvedValueOnce(response())
+    .mockResolvedValueOnce(response("missing", 404))
+    .mockResolvedValueOnce(response("cover", 200, { "content-type": "image/jpeg" }));
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload({ ...track, artist: "A & B", album: "Record", coverArt: "missing" });
+  await instance.drain();
+  expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual([
+    `${window.location.origin}/api/artwork/missing?size=360`,
+    `${window.location.origin}/api/metadata/album-artwork?artist=A+%26+B&album=Record`,
+  ]);
+  fetch.mockClear();
+  await instance.activate(null, false);
+  const reopened = engine();
+  await reopened.activate("alice", false);
+  const record = await reopened.readVerifiedTrack("one");
+  expect(record.artwork.type).toBe("image/jpeg");
+  expect(await record.artwork.text()).toBe("cover");
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test("does not substitute a different album's cached lookup artwork", async () => {
+  const match = jest.fn(async (_url, options) => options?.ignoreSearch ? response("wrong", 200, { "content-type": "image/jpeg" }) : undefined);
+  Object.defineProperty(global, "caches", { configurable: true, value: {
+    has: async () => true, open: async () => ({ match }),
+  } });
+  try {
+    const url = `${window.location.origin}/api/metadata/album-artwork?artist=A&album=Record`;
+    await expect(cachedOfflineArtwork("alice", [url])).resolves.toBeUndefined();
+    expect(match.mock.calls).toEqual([[url]]);
+  } finally { delete global.caches; }
 });
 test("records the actual source separately from the requested bitrate cap", async () => {
   fetch.mockResolvedValue(response("audio", 200, {

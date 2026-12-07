@@ -27,6 +27,7 @@ import { useServerDeletion } from "../context/ServerDeletionContext";
 import { usePrivacy } from "../context/PrivacyContext";
 import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idResolver";
 import TrackArtistLinks from "../components/TrackArtistLinks";
+import { AlbumOfflineBadge } from "../components/OfflineAvailabilityBadge";
 import {
   EmptyState,
   ErrorState,
@@ -437,7 +438,10 @@ function Search() {
                     </div>
                   </Link>
                   <div className="album-artist">
-                    <TrackArtistLinks song={album} />
+                    <div className="offline-metadata">
+                      <AlbumOfflineBadge albumId={album.localAlbumId || album.id} trackCount={album.trackCount ?? album.songCount} />
+                      <TrackArtistLinks song={album} className="offline-metadata-text" />
+                    </div>
                     <AvailabilityHint availability={album.availability} />
                     <SourceIndicator source={album.source} />
                     <EditionBadges item={album} />

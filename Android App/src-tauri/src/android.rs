@@ -1,7 +1,7 @@
 use tauri::plugin::{Builder, PluginHandle};
 use tauri::{Manager, State, Url, WebviewWindow, WebviewWindowBuilder, Wry};
 
-use crate::server_url::{is_launcher, parse_server_url};
+use crate::server_url::{is_launcher, local_gateway_address, parse_server_url};
 
 fn ensure_launcher(window: &WebviewWindow) -> Result<(), String> {
     if window.url().is_ok_and(|url| is_launcher(&url)) {
@@ -18,31 +18,41 @@ async fn connect_musicdeck_server(
     server_url: String,
     local_network: bool,
     open: bool,
+    resume_saved: Option<bool>,
+    request_id: Option<String>,
 ) -> Result<String, String> {
     ensure_launcher(&window)?;
     let server = parse_server_url(&server_url, cfg!(debug_assertions))?;
-    if local_network || server.scheme() == "http" {
-        let granted: bool = android
-            .run_mobile_plugin_async("allowLocalNetwork", ())
-            .await
-            .map_err(|_| {
-                "Could not request local network access. Check MusicDeck's Android permissions."
-            })?;
-        if !granted {
-            return Err(
-                "Allow Local network access in Android Settings for MusicDeck, then try again."
-                    .into(),
-            );
-        }
-    }
     android
         .run_mobile_plugin_async::<()>(
             "checkServer",
-            serde_json::json!({ "url": server.as_str(), "open": open }),
+            serde_json::json!({
+                "url": server.as_str(),
+                "open": open,
+                "resumeSaved": resume_saved.unwrap_or(false),
+                "requestId": request_id,
+                "requireLocalNetwork": local_network || local_gateway_address(&server),
+            }),
         )
         .await
         .map_err(|err| err.to_string())?;
     Ok(server.into())
+}
+
+#[tauri::command]
+async fn cancel_musicdeck_server_connection(
+    window: WebviewWindow,
+    android: State<'_, PluginHandle<Wry>>,
+    request_id: String,
+) -> Result<(), String> {
+    ensure_launcher(&window)?;
+    android
+        .run_mobile_plugin_async(
+            "cancelServerConnection",
+            serde_json::json!({ "requestId": request_id }),
+        )
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -77,6 +87,7 @@ pub fn configure(builder: tauri::Builder<Wry>) -> tauri::Builder<Wry> {
         })
         .invoke_handler(tauri::generate_handler![
             connect_musicdeck_server,
+            cancel_musicdeck_server_connection,
             open_musicdeck_android_releases
         ])
 }

@@ -171,7 +171,6 @@ pub fn taste_and_recommendation_routes() -> Router<AppState> {
             post(post_taste_reset_handler),
         )
         .route("/api/recommendations", get(get_recommendations_handler))
-        .route("/api/discovery/personalized", get(get_recommendations_handler))
         .route(
             "/api/v1/playlists/:playlist_id/recommendations",
             get(get_playlist_recommendations_handler),

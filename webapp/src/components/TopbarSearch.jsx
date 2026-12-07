@@ -4,6 +4,7 @@ import { getCoverUrl, searchNavidrome } from "../api/musicdeck";
 import { usePlayer } from "../context/PlayerContext";
 import { useViewStateValue } from "../hooks/useViewStateStore";
 import TrackArtistLinks from "./TrackArtistLinks";
+import { TrackOfflineBadge } from "./OfflineAvailabilityBadge";
 import FloatingPanel from "./ui/FloatingPanel";
 
 function SearchSuggestions({ query, songs, searching, onPlay, onClose, onSubmit }) {
@@ -26,7 +27,10 @@ function SearchSuggestions({ query, songs, searching, onPlay, onClose, onSubmit 
             <button type="button" className="search-dropdown-title search-dropdown-play-action" onClick={() => onPlay(song)}>
               {song.title}
             </button>
-            <TrackArtistLinks song={song} className="search-dropdown-artist" onNavigate={onClose} />
+            <div className="offline-metadata">
+              <TrackOfflineBadge trackId={song.id} />
+              <TrackArtistLinks song={song} className="search-dropdown-artist offline-metadata-text" onNavigate={onClose} />
+            </div>
           </div>
           <button type="button" className="search-dropdown-play" aria-label={`Play ${song.title}`} onClick={() => onPlay(song)}>
             <span aria-hidden="true">▶</span>

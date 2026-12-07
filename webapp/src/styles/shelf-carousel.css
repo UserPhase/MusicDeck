@@ -1,0 +1,68 @@
+.shelf-carousel { position: relative; min-width: 0; isolation: isolate; }
+.shelf-carousel__viewport {
+  min-width: 0;
+  overflow: auto hidden;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: none;
+}
+.shelf-carousel__viewport::-webkit-scrollbar { display: none; }
+.shelf-carousel__viewport--placeholder { overflow: hidden; }
+.shelf-carousel[data-can-scroll-left] { --shelf-fade-left: 2.5rem; }
+.shelf-carousel[data-can-scroll-right] { --shelf-fade-right: 2.5rem; }
+.shelf-carousel:is([data-can-scroll-left], [data-can-scroll-right]) > .shelf-carousel__viewport {
+  mask-image: linear-gradient(to right, transparent, black var(--shelf-fade-left, 0px),
+    black calc(100% - var(--shelf-fade-right, 0px)), transparent);
+}
+.shelf-carousel--cards {
+  --shelf-gutter: min(.875rem, var(--main-padding-x, .875rem));
+  margin-inline: calc(-1 * var(--shelf-gutter));
+}
+.shelf-carousel--cards > .shelf-carousel__viewport {
+  --shelf-column-gap: var(--shelf-gap, 1rem);
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: clamp(min(100%, var(--shelf-min, 8.5rem)),
+    calc((100% + var(--shelf-column-gap)) / var(--shelf-visible, 7) - var(--shelf-column-gap)), var(--shelf-max, 100%));
+  align-items: start;
+  gap: var(--shelf-column-gap);
+  margin-block: 0;
+  padding: .875rem var(--shelf-gutter);
+  scroll-padding-inline: var(--shelf-gutter);
+  scroll-snap-type: inline proximity;
+}
+.shelf-carousel--cards > .shelf-carousel__viewport > * { scroll-snap-align: start; min-width: 0; }
+.shelf-carousel > button.shelf-carousel__arrow {
+  position: absolute;
+  z-index: 1;
+  top: var(--shelf-arrow-y, 50%);
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 28%);
+  border-radius: 50%;
+  background: rgb(22 22 27 / 94%);
+  box-shadow: 0 3px 12px rgb(0 0 0 / 45%);
+  backdrop-filter: blur(8px);
+  color: white;
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition: opacity 160ms ease, background 160ms ease, scale 160ms ease;
+}
+.shelf-carousel__arrow--left { left: 5px; }
+.shelf-carousel__arrow--right { right: 5px; }
+.shelf-carousel__arrow svg { width: 20px; height: 20px; pointer-events: none; }
+.shelf-carousel > button.shelf-carousel__arrow:is(:hover, :focus-visible) { background: #303037; scale: 1.05; }
+.shelf-carousel > button.shelf-carousel__arrow:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+
+@media (hover: hover) {
+  .shelf-carousel > .shelf-carousel__arrow { opacity: .88; }
+  .shelf-carousel:is(:hover, :focus-within) > .shelf-carousel__arrow { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shelf-carousel > .shelf-carousel__arrow { transition: none; }
+}
+@media (forced-colors: active) {
+  .shelf-carousel:is([data-can-scroll-left], [data-can-scroll-right]) > .shelf-carousel__viewport { mask-image: none; }
+}

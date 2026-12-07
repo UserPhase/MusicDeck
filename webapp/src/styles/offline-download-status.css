@@ -1,0 +1,140 @@
+.offline-metadata.offline-metadata,
+.track-artist-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.offline-metadata > .offline-metadata-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-artist-line > .track-artist {
+  min-width: 0;
+}
+
+.offline-download-glyph {
+  --offline-ring: var(--accent-text, var(--accent));
+  width: 14px;
+  height: 14px;
+  display: block;
+  flex: none;
+  color: var(--text-secondary);
+  overflow: visible;
+}
+
+.offline-download-glyph--button {
+  width: 22px;
+  height: 22px;
+}
+
+.offline-glyph-disc,
+.offline-glyph-spinner,
+.offline-glyph-progress {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.offline-glyph-mark {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.offline-download-glyph[data-status="downloaded"] .offline-glyph-disc {
+  fill: var(--accent);
+  stroke: var(--offline-ring);
+}
+
+.offline-download-glyph[data-status="downloaded"] .offline-glyph-mark {
+  stroke: #120b1b;
+}
+
+.offline-download-glyph[data-status="partial"] {
+  color: var(--offline-ring);
+}
+
+.offline-download-glyph[data-status="partial"] .offline-glyph-disc {
+  fill: color-mix(in srgb, var(--accent) 15%, transparent);
+  stroke-dasharray: 14 3;
+}
+
+.offline-download-glyph[data-status="downloading"] .offline-glyph-disc,
+.offline-download-glyph--button[data-status="queued"] .offline-glyph-disc {
+  stroke: color-mix(in srgb, var(--offline-ring) 36%, transparent);
+}
+
+.offline-download-glyph--button[data-status="queued"] .offline-glyph-disc {
+  stroke: var(--offline-ring);
+  stroke-dasharray: 4 4;
+}
+
+.offline-glyph-progress,
+.offline-glyph-spinner {
+  stroke: var(--offline-ring);
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: center;
+}
+
+.offline-glyph-spinner {
+  stroke-dasharray: 17 48;
+  animation: offline-ring-spin .85s linear infinite;
+}
+
+@keyframes offline-ring-spin {
+  to { transform: rotate(270deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .offline-glyph-spinner { animation: none; }
+}
+
+.collection-download-action:disabled[data-download-busy] {
+  opacity: 1;
+}
+
+.collection-download-error {
+  color: var(--text-secondary);
+  font-size: .75rem;
+  overflow-wrap: anywhere;
+}
+
+.sidebar-album-copy {
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.sidebar-album-copy .offline-sidebar-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+[data-library-rail] .sidebar .sidebar-album-copy,
+[data-library-rail] .sidebar .offline-sidebar-meta {
+  display: contents;
+}
+
+.offline-sidebar-meta:empty {
+  display: none;
+}
+
+[data-library-rail] .sidebar .offline-sidebar-meta > :not(.offline-download-glyph) {
+  display: none;
+}
+
+[data-library-rail] .sidebar .offline-sidebar-meta > .offline-download-glyph {
+  position: absolute;
+  inset-inline-start: var(--space-1);
+  bottom: var(--space-1);
+  border-radius: 50%;
+  background: var(--bg-chrome);
+  box-shadow: 0 0 0 2px var(--bg-chrome);
+}

@@ -28,6 +28,7 @@ class MusicDeckApplication : Application(), Application.ActivityLifecycleCallbac
 
     override fun onCreate() {
         super.onCreate()
+        Thread({ OfflinePlaybackFiles.sweep(this) }, "MusicDeck offline cache cleanup").start()
         registerActivityLifecycleCallbacks(this)
     }
 
@@ -156,6 +157,7 @@ class MusicDeckApplication : Application(), Application.ActivityLifecycleCallbac
     private fun announce(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        if (activity is LaunchActivity) return
         if (!started || (activity is MainActivity && savedInstanceState == null)) {
             started = true
             checkForUpdates()
@@ -163,6 +165,7 @@ class MusicDeckApplication : Application(), Application.ActivityLifecycleCallbac
     }
 
     override fun onActivityResumed(activity: Activity) {
+        if (activity is LaunchActivity) return
         resumedActivity = activity
         permissionUpdate?.let { update ->
             permissionUpdate = null

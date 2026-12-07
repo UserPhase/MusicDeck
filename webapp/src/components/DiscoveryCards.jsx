@@ -6,6 +6,7 @@ import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idRe
 import ArtistAvatar from "./ArtistAvatar";
 import TrackPlaybackIndicator from "./TrackPlaybackIndicator";
 import { EditionBadges } from "./common/EditionBadges";
+import { AlbumOfflineBadge } from "./OfflineAvailabilityBadge";
 
 const nameOf = (item) => item?.name || item?.title || "Unknown";
 
@@ -63,7 +64,10 @@ export function DiscoveryAlbumCard({ album, onPlay, inlinePlay = false, playback
     </div>
     <div className="explore-album-caption">
       <Link className="explore-card-name" to={itemLink(album, "album")}>{name}</Link>
-      <span className="explore-card-subtitle">{album.artist || "Unknown artist"}</span>
+      <span className="explore-card-subtitle offline-metadata">
+        {album.id != null && <AlbumOfflineBadge albumId={album.localAlbumId || album.id} trackCount={album.trackCount ?? album.songCount} />}
+        <span className="offline-metadata-text">{album.artist || "Unknown artist"}</span>
+      </span>
       {inlinePlay && playButton}
     </div>
     <EditionBadges item={album} />

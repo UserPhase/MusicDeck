@@ -392,6 +392,7 @@ function Album({ albumId, backTo = "/library" } = {}) {
 
             <CollectionDownloadButton
               tracks={songs}
+              trackCount={album.trackCount ?? album.songCount}
               quality={downloadQuality}
               label="album"
               collectionId={album.id}

@@ -89,68 +89,95 @@ export default function DataExportPanel({ embedded = false }: { embedded?: boole
     ?? summary?.playlists.reduce((sum, item) => sum + item.estimatedBytes[playlistFormat], 0) ?? 0;
   const disabled = loading || Boolean(busy) || !summary;
   const metric = (count: number, bytes: number, label = "records") =>
-    <p className="data-export-metric"><strong>{count.toLocaleString()}</strong> {label}<span>~{size(bytes)}</span></p>;
+    <p className="settings-inline-metadata">
+      <span><strong>{count.toLocaleString()}</strong> {label}</span>
+      <span aria-hidden="true">·</span><span>~{size(bytes)}</span>
+    </p>;
   const button = (kind: ExportKind, format: string, label: string, empty = false) =>
-    <button type="button" className="settings-storage-refresh data-export-download" disabled={disabled || empty}
-      onClick={() => { void download(kind, format); }}>{busy === kind ? "Preparing download..." : label}</button>;
+    <button type="button" className={kind === "settings" ? "data-export-settings-link" : "settings-storage-refresh"}
+      disabled={disabled || empty} onClick={() => { void download(kind, format); }}>
+      {busy === kind ? "Preparing download..." : label}
+    </button>;
 
   return <Container className={embedded ? "data-export-panel" : "settings-section data-export-panel"} aria-busy={loading || Boolean(busy)}>
-    <div className="data-export-heading">
-      <div><Heading>Portable by Design</Heading>
-        <p>Open formats for another player, a fresh start, or a copy you control.</p></div>
-      <button type="button" className="settings-storage-refresh" disabled={loading || Boolean(busy)} onClick={() => { void load(); }}>Refresh counts</button>
+    <div className="settings-group-heading">
+      <Heading className="settings-group-title">Portable Exports</Heading>
+      <button type="button" className="settings-storage-refresh" disabled={loading || Boolean(busy)}
+        onClick={() => { void load(); }}>Refresh counts</button>
     </div>
-    {loading && <p role="status">Counting your saved data...</p>}
-    {error && <div className="data-export-error" role="alert"><span>{error}</span>
-      <button type="button" className="settings-storage-refresh" disabled={loading || Boolean(busy)} onClick={() => { void load(); }}>Retry export details</button></div>}
-    {summary && <div className="data-export-grid">
-      <article className="data-export-card">
-        <CardHeading>Playlists</CardHeading>
-        <p>Keep the sequence, track lengths, and credits. Individual files or all playlists in a ZIP.</p>
-        <div className="data-export-selects">
-          <label>Playlist<select disabled={disabled} value={playlistId} onChange={(event) => setPlaylistId(event.target.value)}>
-            <option value="">All accessible playlists (ZIP)</option>
-            {summary.playlists.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <label>Playlist format<select disabled={disabled} value={playlistFormat} onChange={(event) => setPlaylistFormat(event.target.value === "xspf" ? "xspf" : "m3u8")}>
-            <option value="m3u8">M3U8</option><option value="xspf">XSPF</option>
-          </select></label>
-        </div>
-        {metric(selectedPlaylist?.tracks ?? summary.counts.playlistTracks, playlistBytes, "tracks")}
-        {!playlistId && <small>{summary.counts.playlists.toLocaleString()} owned/shared playlists; compressed size varies.</small>}
-        {button("playlists", playlistFormat, "Download playlists", summary.counts.playlists === 0)}
-      </article>
-      <article className="data-export-card">
-        <CardHeading>Listening history</CardHeading>
-        <p>A CSV of every recorded listen, including partial listens, timestamps, credits, listening time and client names.</p>
-        {metric(summary.counts.history, summary.estimatedBytes.history)}
-        {button("history", "csv", "Download history CSV", summary.counts.history === 0)}
-      </article>
-      <article className="data-export-card">
-        <CardHeading>Favorites &amp; scores</CardHeading>
-        <p>Favorites, recommendation feedback, hidden items, and any legacy ratings in structured JSON.</p>
-        {metric(summary.counts.favorites + summary.counts.feedback + summary.counts.ratings, summary.estimatedBytes.favorites)}
-        {button("favorites", "json", "Download favorites JSON")}
-      </article>
-      <article className="data-export-card data-export-bundle">
-        <CardHeading>Full account bundle</CardHeading>
-        <p>Playlists, history, favorites, scores, saved account settings, smart playlist rules and saved discoveries. No audio files or login secrets.</p>
-        <label>Bundle format<select disabled={disabled} value={bundleFormat} onChange={(event) => setBundleFormat(event.target.value === "json" ? "json" : "zip")}>
-          <option value="zip">ZIP archive + individual open-format files</option><option value="json">Unified JSON</option>
-        </select></label>
-        {metric(summary.counts.playlists + summary.counts.playlistTracks + summary.counts.history + summary.counts.favorites
-          + summary.counts.feedback + summary.counts.ratings + summary.counts.settings + summary.counts.smartPlaylists + summary.counts.savedDiscoveries,
-        summary.estimatedBytes[bundleFormat])}
-        {button("bundle", bundleFormat, "Download full bundle")}
-        <button type="button" className="data-export-settings-link" disabled={disabled} onClick={() => { void download("settings", "json"); }}>
-          Or download saved account settings only
-        </button>
-      </article>
+    {loading && <p className="settings-inline-message" role="status">Counting your saved data...</p>}
+    {error && <div className="data-export-error" role="alert">
+      <span>{error}</span>
+      <button type="button" className="settings-storage-refresh" disabled={loading || Boolean(busy)}
+        onClick={() => { void load(); }}>Retry export details</button>
     </div>}
-    {message && <p className="data-export-message" role="status">{message}</p>}
-    {summary && <details className="data-export-notes"><summary>Portability &amp; what is included</summary>
-      <p>The full bundle includes playlists, listening history, favorites and scores, saved account settings, smart playlist rules, and saved discoveries.</p>
-      <p>Use Export Backup for device-only preferences.</p>
+    {summary && <>
+      <article className="settings-row settings-row-multi-control">
+        <div className="settings-row-copy">
+          <CardHeading>Playlists</CardHeading>
+          <p>Save a playlist or export all accessible playlists as a ZIP.</p>
+          {metric(selectedPlaylist?.tracks ?? summary.counts.playlistTracks, playlistBytes, "tracks")}
+        </div>
+        <div className="settings-row-controls">
+          <label className="settings-select-control data-export-playlist">
+            <span>Playlist</span>
+            <select disabled={disabled} value={playlistId} onChange={(event) => setPlaylistId(event.target.value)}>
+              <option value="">All playlists</option>
+              {summary.playlists.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+          <label className="settings-select-control">
+            <span>Playlist format</span>
+            <select disabled={disabled} value={playlistFormat}
+              onChange={(event) => setPlaylistFormat(event.target.value === "xspf" ? "xspf" : "m3u8")}>
+              <option value="m3u8">M3U8</option><option value="xspf">XSPF</option>
+            </select>
+          </label>
+          {button("playlists", playlistFormat, playlistId ? `Download ${playlistFormat.toUpperCase()}` : "Download ZIP", summary.counts.playlists === 0)}
+        </div>
+      </article>
+      <article className="settings-row">
+        <div className="settings-row-copy">
+          <CardHeading>Listening history</CardHeading>
+          <p>Recorded listens with timestamps, credits, and listening time.</p>
+          {metric(summary.counts.history, summary.estimatedBytes.history)}
+        </div>
+        {button("history", "csv", "Download CSV", summary.counts.history === 0)}
+      </article>
+      <article className="settings-row">
+        <div className="settings-row-copy">
+          <CardHeading>Favorites &amp; scores</CardHeading>
+          <p>Favorites, recommendation feedback, hidden items, and ratings.</p>
+          {metric(summary.counts.favorites + summary.counts.feedback + summary.counts.ratings, summary.estimatedBytes.favorites)}
+        </div>
+        {button("favorites", "json", "Download JSON")}
+      </article>
+      <article className="settings-row settings-row-multi-control data-export-bundle">
+        <div className="settings-row-copy">
+          <CardHeading>Full account bundle</CardHeading>
+          <p>Export your saved account data together.</p>
+          {metric(summary.counts.playlists + summary.counts.playlistTracks + summary.counts.history + summary.counts.favorites
+            + summary.counts.feedback + summary.counts.ratings + summary.counts.settings + summary.counts.smartPlaylists + summary.counts.savedDiscoveries,
+          summary.estimatedBytes[bundleFormat])}
+        </div>
+        <div className="settings-row-controls">
+          <label className="settings-select-control">
+            <span>Bundle format</span>
+            <select disabled={disabled} value={bundleFormat}
+              onChange={(event) => setBundleFormat(event.target.value === "json" ? "json" : "zip")}>
+              <option value="zip">ZIP archive</option><option value="json">Unified JSON</option>
+            </select>
+          </label>
+          {button("bundle", bundleFormat, "Download Bundle")}
+          {button("settings", "json", "Settings only")}
+        </div>
+      </article>
+    </>}
+    {message && <p className="settings-cache-message" role="status">{message}</p>}
+    {summary && <details className="data-export-notes">
+      <summary>What’s included</summary>
+      <p>The bundle includes playlists, listening history, favorites and scores, saved account settings, smart playlist rules, and saved discoveries. Audio files and login secrets are excluded.</p>
+      <p>Playlist ZIP sizes vary with compression. Use Export Backup for device-only preferences.</p>
     </details>}
   </Container>;
 }

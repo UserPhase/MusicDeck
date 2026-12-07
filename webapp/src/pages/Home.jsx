@@ -5,6 +5,8 @@ import { DiscoveryArtistCard, DiscoveryAlbumCard } from "../components/Discovery
 import DiscoveryTrackList, { MOBILE_DISCOVERY_TRACK_LIMIT } from "../components/DiscoveryTrackList";
 import LightHero from "../components/Layout/LightHero";
 import PlaylistCover from "../components/PlaylistCover";
+import ShelfCarousel from "../components/ui/ShelfCarousel";
+import { CollectionOfflineBadge } from "../components/OfflineAvailabilityBadge";
 import { NewReleasesShelf } from "../views/NewReleasesView";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
@@ -52,11 +54,11 @@ function SectionHeader({ id, title, to, action = "See all" }) {
 
 function SectionSkeleton({ variant, count }) {
   const shelf = variant === "albums" ? " explore-album-row" : variant === "artists" ? " explore-artist-row" : "";
-  return (
-    <div className={`home-skeleton-grid home-skeleton-grid--${variant}${shelf}`} aria-label="Loading section">
-      {Array.from({ length: count }, (_, index) => <span className="home-skeleton" key={index} />)}
-    </div>
-  );
+  const className = `home-skeleton-grid home-skeleton-grid--${variant}${shelf}`;
+  const placeholders = Array.from({ length: count }, (_, index) => <span className="home-skeleton" key={index} />);
+  return shelf
+    ? <ShelfCarousel className={className} label="Loading section" controls={false}>{placeholders}</ShelfCarousel>
+    : <div className={className} aria-label="Loading section">{placeholders}</div>;
 }
 
 function HomeTracks({ tracks, className = "", ...props }) {
@@ -84,10 +86,10 @@ function ArtistShelf({ id, title, artists, loading, error, to, artistState }) {
       {loading ? <SectionSkeleton variant="artists" count={ALBUM_LIMIT} /> : error ? (
         <p className="home-section-state">{error}</p>
       ) : artists.length ? (
-        <div className="explore-artist-row">
+        <ShelfCarousel className="explore-artist-row" label={title} artworkSelector=".explore-artist-image">
           {artists.map((artist) => <DiscoveryArtistCard key={artist.id} artist={artist}
             playbackState={artistState(artist)} />)}
-        </div>
+        </ShelfCarousel>
       ) : <p className="home-section-state">No artists to show yet.</p>}
     </section>
   );
@@ -124,18 +126,21 @@ function RecentlyPlayedPlaylists() {
   return (
     <section className="home-section" aria-labelledby="recent-playlists-title">
       <SectionHeader id="recent-playlists-title" title="Recently Played Playlists" />
-      <ul className="explore-album-row home-playlist-row">
+      <ShelfCarousel as="ul" className="explore-album-row home-playlist-row" label="Recently Played Playlists" artworkSelector=".home-playlist-cover">
         {playlists.map((playlist) => (
           <li key={playlist.id}>
             <Link className="home-playlist-card" to={`/${playlist.isSmart ? "smart-playlist" : "playlist"}/${encodeURIComponent(playlist.id)}`}>
               <span className="home-playlist-cover" aria-hidden="true">
                 <PlaylistCover playlist={playlist} size={320} />
               </span>
-              <span className="explore-card-name">{playlist.name}</span>
+              <span className="offline-metadata">
+                {!playlist.isSmart && <CollectionOfflineBadge kind="playlist" id={playlist.id} trackCount={playlist.songCount} />}
+                <span className="explore-card-name offline-metadata-text">{playlist.name}</span>
+              </span>
             </Link>
           </li>
         ))}
-      </ul>
+      </ShelfCarousel>
     </section>
   );
 }
@@ -229,13 +234,13 @@ function Home({ soundcloud = false }) {
         {recentAlbums.loading ? <SectionSkeleton variant="albums" count={ALBUM_LIMIT} /> : recentAlbums.error ? (
           <p className="home-section-state">{recentAlbums.error}</p>
         ) : (
-          <div className="explore-album-row">
+          <ShelfCarousel className="explore-album-row" label="Recently Added Albums" artworkSelector=".explore-album-image">
             {recentAlbums.items.map((album) => {
               const playbackState = albumState(album);
               return <DiscoveryAlbumCard key={album.id} album={album} inlinePlay={isMobile}
                 playbackState={playbackState} onPlay={playbackState ? togglePlay : playAlbum} />;
             })}
-          </div>
+          </ShelfCarousel>
         )}
       </section>
 
@@ -254,11 +259,11 @@ function Home({ soundcloud = false }) {
         {discoverAlbums.loading ? <SectionSkeleton variant="albums" count={ALBUM_LIMIT} /> : discoverAlbums.error ? (
           <p className="home-section-state">{discoverAlbums.error}</p>
         ) : (
-          <div className="explore-album-row">
+          <ShelfCarousel className="explore-album-row" label="Discover Albums" artworkSelector=".explore-album-image">
             {discoverAlbums.items.map((album) => (
               <DiscoveryAlbumCard key={album.id} album={album} onPlay={playAlbum} />
             ))}
-          </div>
+          </ShelfCarousel>
         )}
       </section>
 

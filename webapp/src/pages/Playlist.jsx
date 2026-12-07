@@ -24,6 +24,7 @@ import { reorderPlaylistEntries } from "../utils/playlistEditing";
 
 import PlaylistDetailsDialog from "../components/PlaylistDetailsDialog";
 import FloatingPanel from "../components/ui/FloatingPanel";
+import TrackMenuItem from "../components/ui/TrackMenuItem";
 
 import {
   getPlaylist,
@@ -861,7 +862,8 @@ async function handleRemoveSong(
             </button>
 
             <CollectionDownloadButton
-              tracks={songs}
+              tracks={entries}
+              trackCount={entries.length + unavailableCount}
               quality={downloadQuality}
               label="playlist"
               collectionId={playlist.id}
@@ -1086,12 +1088,12 @@ async function handleRemoveSong(
               onToggleEntryMenu={toggleTrackMenu}
               renderMenu={(song, index) => canEditTracks && menuSongId === occurrenceIds[index] ? (
                 <div className="playlist-menu">
-                  <button type="button" role="menuitem" className="playlist-menu-item playlist-track-remove" disabled={editingBusy || batchBusy} onClick={() => { void runTrackAction(async () => {
+                  <TrackMenuItem role="menuitem" label="Remove from Playlist" icon="remove" className="playlist-track-remove" disabled={editingBusy || batchBusy} onClick={() => { void runTrackAction(async () => {
                       const tracks = menuSongs(song, index);
                       if (tracks.length > 1 && !window.confirm(`Remove ${tracks.length} tracks from this playlist?`)) return;
                       if (canEditEntries) await removeEntries(tracks.map((track) => track.playlistItemId));
                       else await handleRemoveSong(song, index);
-                    }); }}>Remove from Playlist</button>
+                    }); }} />
                 </div>
               ) : null}
             />

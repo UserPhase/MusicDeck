@@ -12,6 +12,7 @@ pub mod config;
 pub mod external_discovery;
 pub mod health;
 pub mod music;
+mod personalized_discovery;
 pub mod playlist_collaboration;
 pub mod playlists;
 pub mod plugins_extensions;

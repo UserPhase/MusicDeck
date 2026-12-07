@@ -1,13 +1,15 @@
-import { isValidElement, memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { isValidElement, memo, useCallback, useEffect, useRef, useState } from "react";
 import type { MouseEvent, KeyboardEvent, ReactNode, Ref, TouchEvent as ReactTouchEvent } from "react";
 import type { SelectionModifiers } from "../hooks/useTrackSelection";
 import { Link } from "react-router-dom";
 
 import { useTrackPlayer } from "../context/PlayerItemState";
 import {
-  downloadToDevice, isDeviceDownloadPending, OfflineDownloadError, subscribeDeviceDownload,
+  downloadToDevice, OfflineDownloadError,
 } from "../utils/downloadManager";
-import { offlineAuditor, offlineDisplayStatus, useOfflineAudit } from "../services/storage/OfflineAuditor";
+import { offlineAuditor } from "../services/storage/OfflineAuditor";
+import { useTrackOfflineStatus } from "../hooks/useOfflineDownloadStatus";
+import { OfflineDownloadGlyph } from "./OfflineAvailabilityBadge";
 import { formatDuration } from "../utils/formatDuration";
 
 import AvailabilityHint from "./AvailabilityHint";
@@ -207,14 +209,7 @@ function TrackRow({
   }
 
   const [offlineError, setOfflineError] = useState<string | null>(null);
-  // The auditor verifies the stored file; a record alone never earns the "Downloaded" badge.
-  const offlineAudit = useOfflineAudit(song.id);
-  const isDownloadingToDevice = useSyncExternalStore(
-    useCallback((listener: () => void) => subscribeDeviceDownload(song.id, listener), [song.id]),
-    useCallback(() => isDeviceDownloadPending(song.id), [song.id]),
-    () => false,
-  );
-  const offlineStatus = offlineDisplayStatus(offlineAudit, isDownloadingToDevice);
+  const offlineStatus = useTrackOfflineStatus(song.id);
 
   const resolvedDownloaded = typeof isDownloaded === "boolean"
     ? isDownloaded
@@ -235,7 +230,7 @@ function TrackRow({
 
   async function handleOfflineDownload(event: MouseEvent) {
     event.stopPropagation();
-    if (!isServerSynced || offlineStatus === "downloading" || offlineStatus === "downloaded") return;
+    if (!isServerSynced || offlineStatus === "queued" || offlineStatus === "downloading" || offlineStatus === "downloaded") return;
 
     setOfflineError(null);
     try {
@@ -243,13 +238,15 @@ function TrackRow({
       // Re-verify the stored copy now, including when the manager reused an existing record.
       const result = await offlineAuditor.recordDownloaded(song.id);
       if (result.status !== "verified") {
-        setOfflineError("The offline copy couldn't be verified. Try downloading it again.");
+        throw new OfflineDownloadError("The offline copy couldn't be verified. Try downloading it again.", "verification-failed");
       }
     } catch (error) {
       console.error("Could not download track to this device:", error);
-      setOfflineError(error instanceof OfflineDownloadError
+      const message = error instanceof OfflineDownloadError
         ? error.message
-        : "The download failed. Try again.");
+        : "The download failed. Try again.";
+      setOfflineError(message);
+      throw new Error(message);
     }
   }
 
@@ -410,7 +407,6 @@ function TrackRow({
           <span className="track-title-text" data-title-fit-text><PlaylistSearchHighlight text={song.title || "Unknown title"} tokens={searchTokens} /></span>
           {!compactTile && <>
             {song.showContributor && song.addedBy && <ContributorAvatar user={song.addedBy} label={`Added by ${song.addedBy.displayName}`} />}
-            {offlineAudit.status === "verified" && <span className="offline-available-badge" title="Verified audio saved on this device">↓ Offline</span>}
             <InLibraryBadge visible={song.provider === "external" && song.inLibrary} />
             <AvailabilityHint availability={song.availability} />
             {showSourceIndicator && <SourceIndicator source={song.source} />}
@@ -419,10 +415,13 @@ function TrackRow({
           </>}
         </div>
 
-        {mobileRow ? <span className="track-artist"><PlaylistSearchHighlight text={resolvedArtist} tokens={searchTokens} /></span> : (
-          <TrackArtistLinks song={song} className="track-artist" artistId={artistId}
-            fallback={artistFallback} searchTokens={searchTokens} />
-        )}
+        <div className="track-artist-line">
+          <OfflineDownloadGlyph status={offlineStatus} />
+          {mobileRow ? <span className="track-artist"><PlaylistSearchHighlight text={resolvedArtist} tokens={searchTokens} /></span> : (
+            <TrackArtistLinks song={song} className="track-artist" artistId={artistId}
+              fallback={artistFallback} searchTokens={searchTokens} />
+          )}
+        </div>
       </div>
 
       {!mobileRow && showAlbum && (

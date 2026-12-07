@@ -6,6 +6,7 @@ import {
 import type { HTMLAttributes, Ref } from "react";
 import type { Song } from "../context/PlayerContext";
 import QueueManager from "./queues/QueueManager";
+import { TrackOfflineBadge } from "./OfflineAvailabilityBadge";
 import { useVirtualWindow } from "../hooks/useVirtualWindow";
 import { Link } from "react-router-dom";
 
@@ -47,7 +48,10 @@ function CompactTrackRow({ song, index, variant = "queue", reorder, showHandle }
       </span>
       <span className="queue-sidebar-track-info">
         <span className="queue-sidebar-track-title">{song.title || "Unknown title"}</span>
-        <span className="queue-sidebar-track-artist">{song.artist || "Unknown artist"}</span>
+        <span className="queue-sidebar-track-artist offline-metadata">
+          <TrackOfflineBadge trackId={song.id} />
+          <span className="offline-metadata-text">{song.artist || "Unknown artist"}</span>
+        </span>
         {variant === "queue" && song.recommendationGenerated && song.metadata?.recommendationReason && (
           <small className="queue-sidebar-track-reason">
             {song.autoplayGenerated ? "Autoplay: " : ""}{song.metadata.recommendationReason}

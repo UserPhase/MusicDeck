@@ -35,7 +35,8 @@ jest.mock("../utils/downloadManager", () => ({
   isDeviceDownloadPending: () => false, subscribeDeviceDownload: () => () => {},
 }));
 jest.mock("../api/playlists", () => ({
-  getPlaylists: jest.fn(), getRecentlyPlayedPlaylists: jest.fn(), addSongToPlaylist: jest.fn(), editPlaylistTracks: jest.fn(),
+  getPlaylists: jest.fn(), getRecentlyPlayedPlaylists: jest.fn(), getPinnedPlaylists: jest.fn(async () => []),
+  getPlaylist: jest.fn(async () => ({ entry: [], itemIds: [] })), addSongToPlaylist: jest.fn(), editPlaylistTracks: jest.fn(),
 }));
 
 const playSong = jest.fn();
@@ -62,7 +63,7 @@ function renderHome({ recentlyPlayed = [song], albums = [album], artists = [arti
   getArtistTracks.mockResolvedValue([song]);
   getRecommendations.mockResolvedValue({ sections: [{ id: "mix", items: recommendations }] });
   getAlbum.mockResolvedValue({ song: [song] });
-  getPlaylists.mockResolvedValue([{ id: "playlist-1", name: "Favorites" }]);
+  getPlaylists.mockResolvedValue([{ id: "playlist-1", name: "Favorites", songCount: 0 }]);
   getRecentlyPlayedPlaylists.mockResolvedValue(recentPlaylists);
   addSongToPlaylist.mockResolvedValue({ success: true });
   editPlaylistTracks.mockResolvedValue({ id: "playlist-1" });
@@ -199,10 +200,11 @@ test("plays a recently heard track from Continue Listening", async () => {
   fireEvent.click(screen.getAllByRole("button", { name: /digital love/i })[0]);
   expect(playSong).toHaveBeenCalledWith(toUnifiedTrack(song, "home"), 0);
   fireEvent.click(screen.getAllByRole("button", { name: "More options for Digital Love" })[0]);
-  fireEvent.click(screen.getByRole("menuitem", { name: /Add to Playlist/ }));
-  await screen.findByRole("menuitem", { name: "Favorites" });
-  expect(screen.getAllByRole("menu")).toHaveLength(1);
-  fireEvent.click(screen.getByRole("menuitem", { name: "Favorites" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add to playlist" }));
+  const favorite = await screen.findByRole("button", { name: "Favorites" });
+  await waitFor(() => expect(favorite).toBeEnabled());
+  expect(screen.getByRole("dialog", { name: "Add to playlist" })).toContainElement(favorite);
+  fireEvent.click(favorite);
   await waitFor(() => expect(editPlaylistTracks).toHaveBeenCalledWith("playlist-1", { action: "add", trackIds: ["track-1"] }));
   expect(playSong).toHaveBeenCalledTimes(1);
 });

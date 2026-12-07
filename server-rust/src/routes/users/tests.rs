@@ -44,6 +44,29 @@ async fn attempt(router: &Router, peer: &str, forwarded: &[&str]) -> StatusCode 
 }
 
 #[tokio::test]
+async fn signed_out_session_is_a_non_cacheable_success() {
+    let response = login_router("")
+        .await
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/api/auth/session")
+                .body(Body::empty())
+                .expect("session request"),
+        )
+        .await
+        .expect("session response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("session body");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("session JSON"),
+        json!({ "authenticated": false, "user": null })
+    );
+}
+
+#[tokio::test]
 async fn direct_socket_ip_controls_limits_and_untrusted_headers_are_ignored() {
     let router = login_router("").await;
     assert_eq!(

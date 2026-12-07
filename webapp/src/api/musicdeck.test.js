@@ -9,6 +9,7 @@ import {
   getArtistPortrait,
   getCoverUrl,
   getCurrentSession,
+  getPersonalizedDiscovery,
   getRecentlyPlayed,
   getPlayableSources,
   getStreamUrl,
@@ -40,6 +41,17 @@ import {
 
 beforeEach(() => {
   global.fetch = jest.fn();
+});
+
+test("Discover accepts the three media shelves and rejects the general recommendations payload", async () => {
+  const data = { tracks: [{ id: "song" }], artists: [{ id: "artist" }], albums: [{ id: "album" }], personalized: true };
+  global.fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => data });
+  await expect(getPersonalizedDiscovery()).resolves.toEqual(data);
+  expect(global.fetch).toHaveBeenLastCalledWith("/api/discovery/personalized", expect.objectContaining({
+    credentials: "include", cache: "no-store",
+  }));
+  global.fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ sections: [], degraded: false }) });
+  await expect(getPersonalizedDiscovery()).rejects.toThrow("The server returned an unexpected Discover response.");
 });
 
 test("listening checkpoints use authenticated cancellable requests and keepalive JSON saves", async () => {

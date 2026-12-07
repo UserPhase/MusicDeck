@@ -13,6 +13,7 @@ import { DiscoveryArtistCard, DiscoveryAlbumCard, DiscoveryArtwork as Artwork, i
 import DiscoveryTrackList, { MOBILE_DISCOVERY_TRACK_LIMIT } from "../components/DiscoveryTrackList";
 import ExternalAlbumCard from "../components/ExternalAlbumCard";
 import LightHero from "../components/Layout/LightHero";
+import ShelfCarousel from "../components/ui/ShelfCarousel";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
 
@@ -31,9 +32,11 @@ function Header({ id, title, subtitle, featured = false }) {
 }
 
 function Skeleton({ shape, count }) {
-  return <div className={`explore-skeletons explore-skeletons--${shape}`} aria-label="Loading section">
-    {Array.from({ length: count }, (_, index) => <span className="explore-skeleton" key={index} />)}
-  </div>;
+  const className = `explore-skeletons explore-skeletons--${shape}`;
+  const placeholders = Array.from({ length: count }, (_, index) => <span className="explore-skeleton" key={index} />);
+  return shape === "circles" || shape === "squares"
+    ? <ShelfCarousel className={className} label="Loading section" controls={false}>{placeholders}</ShelfCarousel>
+    : <div className={className} aria-label="Loading section">{placeholders}</div>;
 }
 
 function FeedBody({ feed, shape, count, empty, children }) {
@@ -47,9 +50,9 @@ function ArtistShelf({ id, title, subtitle, feed, artistState }) {
   return <section className="explore-section" aria-labelledby={id}>
     <Header id={id} title={title} subtitle={subtitle} />
     <FeedBody feed={feed} shape="circles" count={SHELF_SIZE} empty="No artists to show yet.">
-      <div className="explore-artist-row">{feed.items.slice(0, SHELF_SIZE).map((artist) =>
+      <ShelfCarousel className="explore-artist-row" label={title} artworkSelector=".explore-artist-image">{feed.items.slice(0, SHELF_SIZE).map((artist) =>
         <DiscoveryArtistCard key={artist.id} artist={artist} playbackState={artistState(artist)} />
-      )}</div>
+      )}</ShelfCarousel>
     </FeedBody>
   </section>;
 }
@@ -63,12 +66,12 @@ function AlbumShelf({ id, title, subtitle, feed, limit = SHELF_SIZE, empty = "No
   return <section className="explore-section" aria-labelledby={id}>
     <Header id={id} title={title} subtitle={subtitle} />
     <FeedBody feed={feed} shape="squares" count={limit} empty={empty}>
-      <div className="explore-album-row">{feed.items.slice(0, limit).map((album) => {
+      <ShelfCarousel className="explore-album-row" label={title} artworkSelector=".explore-album-image">{feed.items.slice(0, limit).map((album) => {
         if (!mobile && isExternalAlbum(album)) return <ExternalAlbumCard key={album.id} album={album} onPlay={onPlay} />;
         const playbackState = albumState(album);
         return <DiscoveryAlbumCard key={album.id} album={album} inlinePlay={mobile}
           playbackState={playbackState} onPlay={playbackState ? onToggle : onPlay} />;
-      })}</div>
+      })}</ShelfCarousel>
     </FeedBody>
   </section>;
 }
@@ -88,7 +91,9 @@ function ExploreContent({ local = false, soundcloud = false }) {
   const [heroColor, setHeroColor] = useState(null);
   const [actionMessage, setActionMessage] = useState("");
   const [personalizedDiscovery, setPersonalizedDiscovery] = useState(true);
-  const discoverySubtitle = personalizedDiscovery ? "Favourite artists and new connections" : "Popular picks to get started";
+  const isPersonalized = (feed) => personalizedDiscovery
+    && (!feed.items.length || feed.items.some((item) => item.discoveryGroup !== "popular"));
+  const discoverySubtitle = (feed) => isPersonalized(feed) ? "Favourite artists and new connections" : "Popular picks to get started";
 
   const { playSong, playQueue, audioEngine, currentSong, isPlaying, togglePlay } = usePlayer();
   const mobile = useMobileLayout();
@@ -143,7 +148,7 @@ function ExploreContent({ local = false, soundcloud = false }) {
       setPersonalizedDiscovery(Boolean(data.personalized));
       setFeeds((previous) => ({ ...previous, ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, {
         items: Array.isArray(data[field]) ? data[field] : [], loading: false, error: null,
-        empty: data.message || "No new suggestions right now. Check back as you listen to more music.",
+        empty: data.message || `No new ${field === "tracks" ? "songs" : field} are available to discover right now.`,
         notice: key === "discoverTracks" ? data.message : null,
       }])) }));
     }).catch((error) => {
@@ -251,7 +256,7 @@ function ExploreContent({ local = false, soundcloud = false }) {
     <ArtistShelf id="explore-local-artists" title="Unexplored Artists" feed={feeds.discoverArtists} artistState={artistState} />
   </div>;
 
-  const discoverSongs = <TrackPanel id="explore-discover-songs" title="Discover Songs" subtitle={discoverySubtitle}
+  const discoverSongs = <TrackPanel id="explore-discover-songs" title="Discover Songs" subtitle={discoverySubtitle(feeds.discoverTracks)}
     feed={feeds.discoverTracks} onPlay={playTrack} mobile={mobile} soundcloud={soundcloud} />;
 
   return <div className="explore-page" data-view-loading={Object.values(feeds).some((feed) => feed.loading)}>
@@ -294,8 +299,8 @@ function ExploreContent({ local = false, soundcloud = false }) {
       <TrackPanel id="explore-popular-songs" title="Songs Popular Externally" subtitle="Deezer charts"
         feed={feeds.popularTracks} onPlay={playTrack} mobile={mobile} soundcloud={soundcloud} />
     </div>
-    <ArtistShelf id="explore-discover-artists" title="Discover Artists" subtitle={personalizedDiscovery ? "New artists connected to your favourites" : "New artists to explore"} feed={feeds.discoverArtists} artistState={artistState} />
-    <AlbumShelf id="explore-discover-albums" title="Discover Albums" subtitle={discoverySubtitle} feed={feeds.discoverAlbums} {...albumShelfProps} />
+    <ArtistShelf id="explore-discover-artists" title="Discover Artists" subtitle={isPersonalized(feeds.discoverArtists) ? "New artists connected to your favourites" : "New artists to explore"} feed={feeds.discoverArtists} artistState={artistState} />
+    <AlbumShelf id="explore-discover-albums" title="Discover Albums" subtitle={discoverySubtitle(feeds.discoverAlbums)} feed={feeds.discoverAlbums} {...albumShelfProps} />
   </div>;
 }
 

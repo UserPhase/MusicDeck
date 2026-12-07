@@ -266,6 +266,7 @@ function Liked() {
           tracks={songs}
           quality={downloadQuality}
           label="liked songs"
+          collectionId="favorites"
         />
 
         <div className="playlist-options">

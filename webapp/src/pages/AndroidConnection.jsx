@@ -1,9 +1,24 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import BrandMark from "../components/BrandMark";
 import "../styles/android-connection.css";
 
 const SETTINGS_KEY = "musicdeck:android:connection";
+const SETUP_PENDING_KEY = "musicdeck:android:setup-pending";
+const LAUNCHER_RESUME_EVENT = "musicdeck:android-launcher-resume";
+
+function needsSetup() {
+  if (new URLSearchParams(window.location.search).has("setup")) return true;
+  try { return localStorage.getItem(SETUP_PENDING_KEY) === "true"; }
+  catch { return false; }
+}
+
+function setSetupPending(pending) {
+  try {
+    if (pending) localStorage.setItem(SETUP_PENDING_KEY, "true");
+    else localStorage.removeItem(SETUP_PENDING_KEY);
+  } catch { /* The connection can still be opened without storage. */ }
+}
 
 function readConnection() {
   try {
@@ -19,33 +34,100 @@ function readConnection() {
 
 export default function AndroidConnection() {
   const [connection, setConnection] = useState(readConnection);
+  const [resume, setResume] = useState(() => Boolean(connection.serverUrl) && !needsSetup());
+  const [attempt, setAttempt] = useState(0);
   const [action, setAction] = useState(null);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+  const pendingRequest = useRef(null);
   const { serverUrl, localNetwork } = connection;
   const busy = action !== null;
+
+  const connect = useCallback((args) => {
+    if (pendingRequest.current) return null;
+    const requestId = Array.from(window.crypto.getRandomValues(new Uint32Array(4))).join("-");
+    const request = { requestId, result: invoke("connect_musicdeck_server", { ...args, requestId }) };
+    pendingRequest.current = request;
+    return request;
+  }, []);
+
+  const cancel = useCallback((request = pendingRequest.current) => {
+    if (!request || pendingRequest.current !== request) return;
+    pendingRequest.current = null;
+    void invoke("cancel_musicdeck_server_connection", { requestId: request.requestId }).catch(() => undefined);
+  }, []);
+
+  const finish = useCallback((request) => {
+    if (pendingRequest.current === request) pendingRequest.current = null;
+  }, []);
+
+  useEffect(() => {
+    const leave = () => cancel();
+    window.addEventListener("pagehide", leave);
+    return () => { window.removeEventListener("pagehide", leave); leave(); };
+  }, [cancel]);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has("setup")) {
+      setSetupPending(true);
+      window.history.replaceState(window.history.state, "", window.location.pathname);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!resume) return;
+    const request = connect({ serverUrl, localNetwork, open: true, resumeSaved: true });
+    if (!request) return;
+    void request.result
+      .catch((failure) => {
+        if (pendingRequest.current === request) {
+          setError(typeof failure === "string" ? failure : "Could not open your saved server.");
+        }
+      }).finally(() => finish(request));
+    return () => cancel(request);
+  }, [resume, serverUrl, localNetwork, attempt, connect, cancel, finish]);
+
+  useEffect(() => {
+    if (!resume) return;
+    const reopen = () => {
+      if (pendingRequest.current) return;
+      setError("");
+      setAttempt((value) => value + 1);
+    };
+    window.addEventListener(LAUNCHER_RESUME_EVENT, reopen);
+    return () => window.removeEventListener(LAUNCHER_RESUME_EVENT, reopen);
+  }, [resume]);
 
   async function submit(event) {
     event.preventDefault();
     const open = event.nativeEvent.submitter?.value !== "test";
+    const request = connect({ serverUrl, localNetwork, open });
+    if (!request) return;
     setError("");
     setStatus("");
     setAction(open ? "connect" : "test");
     try {
-      const target = await invoke("connect_musicdeck_server", { serverUrl, localNetwork, open });
+      const target = await request.result;
+      if (pendingRequest.current !== request) return;
       if (open) {
         const saved = { serverUrl: target, localNetwork };
         try {
           localStorage.setItem(SETTINGS_KEY, JSON.stringify(saved));
         } catch { /* The connection works with storage disabled. */ }
+        setSetupPending(false);
         setConnection(saved);
       } else {
         setStatus("Connection successful at " + target);
       }
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "Could not connect to your MusicDeck server.");
+      if (pendingRequest.current === request) {
+        setError(typeof failure === "string" ? failure : "Could not connect to your MusicDeck server.");
+      }
     } finally {
-      setAction(null);
+      if (pendingRequest.current === request) {
+        finish(request);
+        setAction(null);
+      }
     }
   }
 
@@ -67,6 +149,22 @@ export default function AndroidConnection() {
       setAction(null);
     }
   }
+
+  if (resume) return <main className="android-connection">
+    <div className="android-connection-resume">
+      <BrandMark size={56} />
+      <h1>Connecting to MusicDeck</h1>
+      {error && <>
+        <p role="alert">{error}</p>
+        <button type="button" onClick={() => { setError(""); setAttempt((value) => value + 1); }}>Retry connection</button>
+        <button type="button" className="android-connection-secondary" onClick={() => {
+          setSetupPending(true);
+          setError("");
+          setResume(false);
+        }}>Change server</button>
+      </>}
+    </div>
+  </main>;
 
   return <main className="android-connection">
     <form onSubmit={submit} aria-busy={busy}>

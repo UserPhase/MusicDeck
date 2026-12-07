@@ -573,3 +573,49 @@ fn current_epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn personalized_discovery_route_serves_all_three_shelves() {
+        let pool = DbPool::connect_memory().await.unwrap();
+        crate::db::run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO roles (name, description) VALUES ('admin', 'Administrator');
+             INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+             VALUES ('listener', 'listener', 'unused', 'Listener', 'admin', '2026-01-01', '2026-01-01');",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let config = crate::config::AppConfig::load_from_iter(std::iter::empty::<(String, String)>()).unwrap();
+        let state = crate::AppState::with_database(config, pool).await.unwrap();
+        let session = state.session_store().unwrap().create_session("listener", true).await.unwrap();
+        let charts = ExternalCharts {
+            tracks: vec![json!({"id": "external_deezer_track_1", "title": "New Song", "artist": "New Artist"})],
+            albums: vec![json!({"id": "external_deezer_album_1", "title": "New Album", "artist": "New Artist"})],
+            artists: vec![json!({"id": "external_deezer_artist_1", "name": "New Artist"})],
+        };
+        *state.deezer_discovery().cache.lock().unwrap() = Some((current_epoch_ms() + 60_000, charts));
+        let response = crate::create_router(state).oneshot(
+            Request::builder().uri("/api/discovery/personalized")
+                .header(header::COOKIE, format!("{}={}", crate::auth::SESSION_COOKIE, session.id))
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        for (shelf, id) in [("tracks", "external_deezer_track_1"), ("albums", "external_deezer_album_1"), ("artists", "external_deezer_artist_1")] {
+            assert_eq!(body[shelf][0]["id"], id);
+            assert_eq!(body[shelf][0]["discoveryGroup"], "popular");
+        }
+        assert_eq!(body["personalized"], false);
+    }
+}

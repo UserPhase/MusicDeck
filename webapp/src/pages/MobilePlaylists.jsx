@@ -4,6 +4,7 @@ import { getStarred, LISTENING_ACTIVITY_CHANGED_EVENT, request } from "../api/mu
 import { deletePlaylist, getPlaylist, getRecentlyPlayedPlaylists } from "../api/playlists";
 import LibraryBrowseControls from "../components/LibraryBrowseControls";
 import PlaylistCover, { LikedSongsCover } from "../components/PlaylistCover";
+import { CollectionOfflineBadge } from "../components/OfflineAvailabilityBadge";
 import TrackPlaybackIndicator from "../components/TrackPlaybackIndicator";
 import FloatingPanel from "../components/ui/FloatingPanel";
 import { useViewStateValue } from "../hooks/useViewStateStore";
@@ -75,7 +76,11 @@ function PlaylistRow({ item, active, isPlaying, busy, onQueue, onDelete }) {
       <PlaylistRowCover item={item} />
       <span className="mobile-playlist-info">
         <span id={nameId} className="playlist-title">{item.name}</span>
-        <span id={subtitleId} className="playlist-meta">{subtitle}</span>
+        <span id={subtitleId} className="playlist-meta offline-metadata">
+          {hasMenu && <CollectionOfflineBadge kind={regular ? "playlist" : "favorites"}
+            id={regular ? item.id : "favorites"} trackCount={item.songCount} />}
+          <span className="offline-metadata-text">{subtitle}</span>
+        </span>
       </span>
       {active && <TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} />}
     </Link>

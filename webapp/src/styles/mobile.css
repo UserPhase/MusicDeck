@@ -146,7 +146,7 @@
 :root[data-layout-shell="mobile"] :is(.album-actions, .artist-header .full-hero-actions) .detail-secondary-action { width: 44px; }
 :root[data-layout-shell="mobile"] .artist-page > .artist-tracks { margin-bottom: 24px; }
 
-:root[data-layout-shell="mobile"] :is(.artist-grid, .artist-albums .album-grid, .search-group-albums .album-grid) {
+:root[data-layout-shell="mobile"] :is(.artist-grid, .search-group-albums .album-grid) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
@@ -301,12 +301,12 @@
   pointer-events: none;
 }
 :root[data-layout-shell="mobile"] .home-continue-grid .track-equalizer i { width: 2px; height: 6px; }
+:root[data-layout-shell="mobile"] .home-continue-grid .track-artist-line { margin-top: 1px; }
 :root[data-layout-shell="mobile"] .home-continue-grid .track-artist {
-  margin-top: 1px;
   font-size: .6875rem;
   line-height: 1.25;
 }
-:root[data-layout-shell="mobile"] :is(.explore-album-row, .explore-skeletons--squares, .explore-artist-row, .explore-skeletons--circles, .release-grid) {
+:root[data-layout-shell="mobile"] .shelf-carousel--cards {
   --shelf-gutter: var(--main-padding-x);
   --shelf-gap: .75rem;
 }
@@ -451,7 +451,7 @@
 .mobile-playlist-cover .playlist-cover-icon { font-size: 24px; }
 .mobile-playlist-cover.smart-playlist-cover { background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-app)); }
 .mobile-playlist-info { flex: 1; min-width: 0; }
-.mobile-playlist-info :is(.playlist-title, .playlist-meta) { display: block; }
+.mobile-playlist-info .playlist-title { display: block; }
 .mobile-playlist-info .playlist-title { margin-bottom: 2px; }
 .mobile-playlist-info .playlist-meta { font-size: 12px; }
 .mobile-playlist-row.is-current .playlist-title { color: var(--accent-text); }

@@ -21,12 +21,12 @@ test("shows counts and estimated sizes before downloading; format selectors supp
   expect(screen.getByText("~11.4 MB")).toBeInTheDocument();
   fireEvent.change(screen.getByRole("combobox", { name: "Playlist" }), { target: { value: "one" } });
   fireEvent.change(screen.getByRole("combobox", { name: "Playlist format" }), { target: { value: "xspf" } });
-  fireEvent.click(screen.getByRole("button", { name: "Download playlists" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download XSPF" }));
   await waitFor(() => expect(download).toHaveBeenCalledWith("playlists", "xspf", "one"));
   expect(getSummary).toHaveBeenCalledTimes(2);
   expect(screen.getByRole("status")).toHaveTextContent("Download requested");
   fireEvent.change(screen.getByRole("combobox", { name: "Playlist" }), { target: { value: "" } });
-  fireEvent.click(screen.getByRole("button", { name: "Download playlists" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download ZIP" }));
   await waitFor(() => expect(download).toHaveBeenLastCalledWith("playlists", "xspf", undefined));
 });
 
@@ -35,15 +35,15 @@ test("exports CSV, JSON favorites, account settings and unified JSON/ZIP without
   render(<DataExportPanel />);
   await screen.findByText("50,000");
   for (const [label, kind, format] of [
-    ["Download history CSV", "history", "csv"], ["Download favorites JSON", "favorites", "json"],
-    ["Or download saved account settings only", "settings", "json"], ["Download full bundle", "bundle", "zip"],
+    ["Download CSV", "history", "csv"], ["Download JSON", "favorites", "json"],
+    ["Settings only", "settings", "json"], ["Download Bundle", "bundle", "zip"],
   ]) {
     fireEvent.click(screen.getByRole("button", { name: label }));
     await waitFor(() => expect(download).toHaveBeenLastCalledWith(kind, format, undefined));
     await waitFor(() => expect(screen.getByRole("button", { name: label })).toBeEnabled());
   }
   fireEvent.change(screen.getByRole("combobox", { name: "Bundle format" }), { target: { value: "json" } });
-  fireEvent.click(screen.getByRole("button", { name: "Download full bundle" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download Bundle" }));
   await waitFor(() => expect(download).toHaveBeenLastCalledWith("bundle", "json", undefined));
   expect(blob).not.toHaveBeenCalled();
 });
@@ -56,7 +56,7 @@ test("network failure is explicit and Retry restores counts; failed auth preflig
   fireEvent.click(screen.getByRole("button", { name: "Retry export details" }));
   await screen.findByText("50,000");
   getSummary.mockRejectedValueOnce(new Error("Authentication required"));
-  fireEvent.click(screen.getByRole("button", { name: "Download full bundle" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download Bundle" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Authentication required");
   expect(download).not.toHaveBeenCalled();
 });
@@ -64,12 +64,12 @@ test("network failure is explicit and Retry restores counts; failed auth preflig
 test("empty collections disable matching downloads and unmount aborts pending requests", async () => {
   getSummary.mockResolvedValueOnce({ ...summary, playlists: [], counts: { ...summary.counts, playlists: 0, history: 0 } });
   const { unmount } = render(<DataExportPanel />);
-  await screen.findByRole("button", { name: "Download full bundle" });
-  expect(screen.getByRole("button", { name: "Download playlists" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Download history CSV" })).toBeDisabled();
+  await screen.findByRole("button", { name: "Download Bundle" });
+  expect(screen.getByRole("button", { name: "Download ZIP" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Download CSV" })).toBeDisabled();
   let resolve: (value: typeof summary) => void = () => {};
   getSummary.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
-  fireEvent.click(screen.getByRole("button", { name: "Download full bundle" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download Bundle" }));
   const signal = getSummary.mock.calls[getSummary.mock.calls.length - 1][0];
   expect(screen.getByRole("button", { name: "Preparing download..." })).toBeDisabled();
   unmount();
@@ -84,7 +84,7 @@ test("a playlist deleted since the estimate is not downloaded", async () => {
   await screen.findByText("50,000");
   fireEvent.change(screen.getByRole("combobox", { name: "Playlist" }), { target: { value: "one" } });
   getSummary.mockResolvedValueOnce({ ...summary, playlists: [] });
-  fireEvent.click(screen.getByRole("button", { name: "Download playlists" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download M3U8" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("no longer available");
   expect(download).not.toHaveBeenCalled();
 });

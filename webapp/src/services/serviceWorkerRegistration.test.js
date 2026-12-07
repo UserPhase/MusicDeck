@@ -1,4 +1,4 @@
-import { registerServiceWorker, sendCachePolicy } from "./serviceWorkerRegistration";
+import { markAppShellReady, registerServiceWorker, sendCachePolicy } from "./serviceWorkerRegistration";
 
 const environment = process.env.NODE_ENV;
 const publicUrl = process.env.PUBLIC_URL;
@@ -20,7 +20,7 @@ test("registers the production worker at the normalized application scope", asyn
   Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { register } });
   process.env.PUBLIC_URL = "/music/";
   await expect(registerServiceWorker()).resolves.toBe(registration);
-  expect(register).toHaveBeenCalledWith("http://localhost/music/service-worker.js", { scope: "/music/" });
+  expect(register).toHaveBeenCalledWith("http://localhost/music/service-worker.js", { scope: "/music/", updateViaCache: "none" });
 });
 test("does not register on insecure origins or in development", async () => {
   const register = jest.fn();
@@ -31,6 +31,22 @@ test("does not register on insecure origins or in development", async () => {
   Object.defineProperty(window, "isSecureContext", { configurable: true, value: false });
   await expect(registerServiceWorker()).resolves.toBeNull();
   expect(register).not.toHaveBeenCalled();
+});
+test("prepares the secure Android gateway for offline startup", async () => {
+  const userAgent = jest.spyOn(window.navigator, "userAgent", "get").mockReturnValue("MusicDeckAndroid");
+  const register = jest.fn(async () => ({}));
+  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { register } });
+  try {
+    await registerServiceWorker();
+    expect(register).toHaveBeenCalledWith("http://localhost/service-worker.js", { scope: "/", updateViaCache: "none" });
+  } finally { userAgent.mockRestore(); }
+});
+
+test("publishes the app readiness marker after the app view commits", () => {
+  expect(document.documentElement.dataset.musicdeckReady).toBeUndefined();
+  markAppShellReady();
+  expect(document.documentElement.dataset.musicdeckReady).toBe("true");
+  delete document.documentElement.dataset.musicdeckReady;
 });
 test("reports registration failures and rejects cross-origin worker locations before transport", async () => {
   const error = jest.spyOn(console, "error").mockImplementation(() => {});

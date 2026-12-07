@@ -47,27 +47,6 @@
 .explore-featured-actions button:first-child:hover { background: var(--accent-hover); }
 .explore-featured-actions button:disabled { opacity: .65; cursor: default; }
 
-/* Shelves size to the content pane and keep excess cards in the same row. */
-:is(.explore-artist-row, .explore-album-row, .explore-skeletons--circles, .explore-skeletons--squares, .release-grid) {
-  --shelf-column-gap: var(--shelf-gap, 1rem);
-  --shelf-gutter: min(.875rem, var(--main-padding-x, .875rem));
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: clamp(min(100%, var(--shelf-min, 8.5rem)), calc((100% + var(--shelf-column-gap)) / var(--shelf-visible, 7) - var(--shelf-column-gap)), var(--shelf-max, 100%));
-  align-items: start;
-  gap: var(--shelf-column-gap);
-  margin-inline: calc(-1 * var(--shelf-gutter));
-  padding: .875rem var(--shelf-gutter);
-  overflow-x: auto;
-  overscroll-behavior-inline: contain;
-  scroll-padding-inline: var(--shelf-gutter);
-  scroll-snap-type: inline proximity;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-hover) transparent;
-}
-:is(.explore-artist-row, .explore-album-row, .explore-skeletons--circles, .explore-skeletons--squares, .release-grid) > * {
-  scroll-snap-align: start;
-}
 :is(.explore-artist-row, .explore-skeletons--circles) { --shelf-min: 6.5rem; }
 .explore-artist { display: grid; min-width: 0; justify-items: center; gap: .75rem; margin: -.625rem; padding: .625rem; border-radius: .75rem; background: transparent; color: var(--text); text-decoration: none; transition: background 200ms ease, transform 200ms ease; }
 .explore-artist:hover, .explore-artist:focus-visible { background: var(--card-hover); transform: translateY(-2px); }

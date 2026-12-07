@@ -35,6 +35,8 @@ import {
 } from "../context/PlayerContext";
 import { useAuth } from "../context/AuthContext";
 import UnifiedAlbumGrid from "../components/Artist/UnifiedAlbumGrid";
+import ShelfCarousel from "../components/ui/ShelfCarousel";
+import { AlbumOfflineBadge } from "../components/OfflineAvailabilityBadge";
 
 const ArtistAlbumCard = memo(function ArtistAlbumCard({ album, artistRouteId }) {
   const deletion = useServerDeletion();
@@ -52,7 +54,10 @@ const ArtistAlbumCard = memo(function ArtistAlbumCard({ album, artistRouteId }) 
         <span className="search-album-title-text">{album.name}</span>
         <InLibraryBadge visible={album.source?.kind === "external" && album.inLibrary} />
       </div>
-      {album.year && <div className="album-artist">{album.year}</div>}
+      <div className="album-artist offline-metadata">
+        <AlbumOfflineBadge albumId={album.localAlbumId || album.id} trackCount={album.trackCount ?? album.songCount} />
+        {album.year && <span>{album.year}</span>}
+      </div>
       <EditionBadges item={album} />
       {album.source?.kind === "external" && !album.inLibrary && (
         <div className="album-artist album-not-downloaded">Not downloaded</div>
@@ -60,7 +65,7 @@ const ArtistAlbumCard = memo(function ArtistAlbumCard({ album, artistRouteId }) 
     </Link>
     </div>
   );
-}, (previous, next) => ["id", "name", "coverArt", "year", "inLibrary", "localAlbumId", "metadata"].every(
+}, (previous, next) => ["id", "name", "coverArt", "year", "inLibrary", "localAlbumId", "metadata", "songCount", "trackCount"].every(
   (field) => previous.album[field] === next.album[field]
 ) && previous.album.source?.kind === next.album.source?.kind);
 
@@ -359,11 +364,11 @@ function Artist() {
 
       {(mergedAlbums.length > 0 || isLoadingAlbums) && (
 
-        <section className="artist-albums">
+        <section className="artist-albums" aria-labelledby="artist-albums-title">
 
           <div className="artist-section-header">
 
-            <h2>
+            <h2 id="artist-albums-title">
               Albums
             </h2>
 
@@ -372,12 +377,12 @@ function Artist() {
           </div>
 
 
-          <div className="album-grid">
+          <ShelfCarousel className="explore-album-row artist-album-row" label="Artist albums" artworkSelector=".album-cover, .unified-album-cover">
 
             {albums.map((album) => <ArtistAlbumCard key={album.id} album={album} artistRouteId={id} />)}
             <UnifiedAlbumGrid albums={mergedAlbums.filter((album) => album.discographySource === "external")} artistId={id} />
 
-          </div>
+          </ShelfCarousel>
 
         </section>
 

@@ -1,4 +1,4 @@
-import java.util.Properties
+import groovy.json.JsonSlurper
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -7,12 +7,17 @@ plugins {
     id("rust")
 }
 
-val tauriProperties = Properties().apply {
-    val propFile = file("tauri.properties")
-    if (propFile.exists()) {
-        propFile.inputStream().use { load(it) }
-    }
-}
+// Use the checked-in Tauri version for CLI and direct Gradle builds alike.
+val tauriConfigText = providers.fileContents(rootProject.layout.projectDirectory.file("../../tauri.conf.json")).asText.get()
+val tauriConfig = JsonSlurper().parseText(tauriConfigText) as Map<*, *>
+val appVersion = tauriConfig["version"] as String
+val versionParts = requireNotNull(Regex("(\\d+)\\.(\\d+)\\.(\\d+)(?:-preview)?").matchEntire(appVersion)) {
+    "Set a numeric Android version or a -preview version in tauri.conf.json."
+}.groupValues.drop(1).map(String::toLong)
+val androidBundleConfig = (tauriConfig["bundle"] as? Map<*, *>)?.get("android") as? Map<*, *>
+val appVersionCode = (androidBundleConfig?.get("versionCode") as? Number)?.toLong()
+    ?: (versionParts[0] * 1_000_000 + versionParts[1] * 1_000 + versionParts[2])
+require(appVersionCode in 1L..2_100_000_000L) { "Android versionCode is outside the supported range." }
 
 val releaseSigningInputs = listOf("KEYSTORE", "STORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
     .associateWith { providers.environmentVariable("MUSICDECK_ANDROID_$it").orNull?.takeIf { value -> value.isNotBlank() } }
@@ -30,8 +35,8 @@ android {
         applicationId = "app.musicdeck.android"
         minSdk = 24
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = appVersionCode.toInt()
+        versionName = appVersion
     }
     if (signRelease) {
         signingConfigs.create("musicdeckRelease") {
@@ -86,6 +91,10 @@ rust {
 }
 
 dependencies {
+    val media3Version = "1.10.1"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-session:$media3Version")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity-ktx:1.10.1")

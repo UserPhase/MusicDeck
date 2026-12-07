@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { artworkCandidates } from "../utils/resolveArtworkUrl";
 
 interface SessionPlayer {
   currentSong: { id: string | number; title?: string; artist?: unknown; album?: unknown } | null;
@@ -10,6 +11,8 @@ interface SessionPlayer {
   playbackPositionKey?: string;
   readPlaybackPosition?: () => number;
   duration: number;
+  isSeekable?: boolean;
+  playbackContext?: { coverArt?: string | null } | null;
   togglePlay(): void | Promise<void>;
   previousSong(): void | Promise<void>;
   nextSong(): void | Promise<void>;
@@ -17,17 +20,21 @@ interface SessionPlayer {
 }
 
 /** Keep OS media controls attached to the mounted local player across route changes. */
-export function useBrowserMediaSession(player: SessionPlayer): void {
+export function useBrowserMediaSession(player: SessionPlayer, enabled = true): void {
   const latest = useRef(player);
   latest.current = player;
-  const available = typeof navigator !== "undefined" && "mediaSession" in navigator;
+  const available = enabled && typeof navigator !== "undefined" && "mediaSession" in navigator;
   const local = !player.isRemotePlayback && !player.isCasting;
-  const { currentTime, duration, isPlaying, isBuffering, playbackPositionKey, readPlaybackPosition } = player;
+  const { currentTime, duration, isPlaying, isBuffering, playbackPositionKey, readPlaybackPosition, isSeekable } = player;
   const song = player.currentSong;
   const hasSong = Boolean(song);
   const title = song?.title || "Unknown title";
   const artist = typeof song?.artist === "string" ? song.artist : "";
   const album = typeof song?.album === "string" ? song.album : "";
+  const artwork = available && local ? JSON.stringify([...new Set([
+    ...artworkCandidates(song, 360),
+    ...artworkCandidates({ coverArt: player.playbackContext?.coverArt }, 360),
+  ])]) : "[]";
 
   useEffect(() => {
     if (!available) return;
@@ -38,7 +45,7 @@ export function useBrowserMediaSession(player: SessionPlayer): void {
     };
     const seek = (position: number) => {
       const current = latest.current;
-      if (Number.isFinite(position) && current.duration > 0 && Number.isFinite(current.duration)) {
+      if (current.isSeekable !== false && Number.isFinite(position) && current.duration > 0 && Number.isFinite(current.duration)) {
         current.seek(Math.min(100, Math.max(0, position / current.duration * 100)));
       }
     };
@@ -54,6 +61,7 @@ export function useBrowserMediaSession(player: SessionPlayer): void {
     };
     const registered: MediaSessionAction[] = [];
     if (local) for (const [name, handler] of Object.entries(handlers)) {
+      if (isSeekable === false && name.startsWith("seek")) continue;
       try { session.setActionHandler(name as MediaSessionAction, handler!); registered.push(name as MediaSessionAction); }
       catch { /* Unsupported media actions vary by browser. */ }
     }
@@ -62,13 +70,13 @@ export function useBrowserMediaSession(player: SessionPlayer): void {
       session.playbackState = "none";
       session.metadata = null;
     };
-  }, [available, local]);
+  }, [available, local, isSeekable]);
 
   useEffect(() => {
     if (!available) return;
     navigator.mediaSession.metadata = hasSong && local && typeof MediaMetadata !== "undefined"
-      ? new MediaMetadata({ title, artist, album }) : null;
-  }, [available, local, hasSong, title, artist, album]);
+      ? new MediaMetadata({ title, artist, album, artwork: (JSON.parse(artwork) as string[]).map(src => ({ src })) }) : null;
+  }, [available, local, hasSong, title, artist, album, artwork]);
 
   useEffect(() => {
     if (!available) return;
@@ -76,10 +84,10 @@ export function useBrowserMediaSession(player: SessionPlayer): void {
     const position = readPlaybackPosition?.() ?? currentTime;
     if (typeof navigator.mediaSession.setPositionState === "function") {
       try {
-        navigator.mediaSession.setPositionState(hasSong && local && Number.isFinite(duration) && duration > 0
+        navigator.mediaSession.setPositionState(hasSong && local && isSeekable !== false && Number.isFinite(duration) && duration > 0
           ? { duration, playbackRate: 1, position: Math.max(0, Math.min(duration, Number.isFinite(position) ? position : 0)) }
           : undefined);
       } catch { /* Some media implementations reject position updates while changing streams. */ }
     }
-  }, [available, local, hasSong, song?.id, isPlaying, isBuffering, duration, currentTime, playbackPositionKey, readPlaybackPosition]);
+  }, [available, local, hasSong, song?.id, isPlaying, isBuffering, isSeekable, duration, currentTime, playbackPositionKey, readPlaybackPosition]);
 }

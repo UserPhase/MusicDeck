@@ -39,7 +39,7 @@
   outline-offset: -2px;
 }
 
-:is(.glass-dropdown, .playlist-menu) :is(.playlist-menu-title, .playlist-menu-empty, .track-context-menu-copy small) {
+:is(.glass-dropdown, .playlist-menu) :is(.playlist-menu-title, .playlist-menu-empty) {
   color: var(--glass-menu-text-muted);
 }
 

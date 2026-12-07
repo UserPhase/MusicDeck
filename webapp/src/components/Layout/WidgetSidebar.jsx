@@ -5,6 +5,7 @@ import { getPlaylists } from "../../api/playlists";
 import { usePlayer } from "../../context/PlayerContext";
 import { useAlbumArtwork } from "../../hooks/useAlbumArtwork";
 import PlaylistCover from "../PlaylistCover";
+import { CollectionOfflineBadge, TrackOfflineBadge } from "../OfflineAvailabilityBadge";
 
 
 function WidgetTrack({ song, onPlay, isCurrent = false }) {
@@ -22,7 +23,10 @@ function WidgetTrack({ song, onPlay, isCurrent = false }) {
         </span>
         <span className="widget-track-text">
           <span className="widget-track-title">{song.title || "Unknown title"}</span>
-          <span className="widget-track-artist">{song.artist || "Unknown artist"}</span>
+          <span className="widget-track-artist offline-metadata">
+            <TrackOfflineBadge trackId={song.id} />
+            <span className="offline-metadata-text">{song.artist || "Unknown artist"}</span>
+          </span>
         </span>
       </button>
     </li>
@@ -129,7 +133,10 @@ function WidgetSidebar() {
                   <span className="widget-track-cover" aria-hidden="true">
                     <PlaylistCover playlist={playlist} size={64} placeholderClassName="widget-playlist-placeholder" />
                   </span>
-                  <span className="widget-track-title">{playlist.name}</span>
+                  <span className="offline-metadata">
+                    <CollectionOfflineBadge kind="playlist" id={playlist.id} trackCount={playlist.songCount} />
+                    <span className="widget-track-title offline-metadata-text">{playlist.name}</span>
+                  </span>
                 </Link>
               </li>
             ))}

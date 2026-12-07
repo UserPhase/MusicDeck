@@ -20,6 +20,7 @@ import { downloadPhaseLabels } from "../services/downloadStatus";
 import { usePrivacy } from "../context/PrivacyContext";
 import { useLikedAlbums } from "../hooks/useLikedAlbums";
 import { DiscoveryArtwork } from "./DiscoveryCards";
+import { AlbumOfflineBadge, CollectionOfflineBadge } from "./OfflineAvailabilityBadge";
 import { useSmartPlaylists } from "../hooks/useSmartPlaylists";
 import { useVisualViewportBounds } from "../hooks/useVisualViewportBounds";
 import SmartPlaylistBuilder from "./SmartPlaylistBuilder";
@@ -425,6 +426,9 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
               ? <svg viewBox="0 0 24 24"><path d={icon} /></svg>
               : icon}</span>
             <span className="nav-label">{label}</span>
+            {path === "/liked" && <span className="offline-sidebar-meta">
+              <CollectionOfflineBadge kind="favorites" id="favorites" />
+            </span>}
           </Link>;
         })}
       </section>
@@ -470,9 +474,16 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
                 ...orderedAlbums.items.filter(matches).map(album => {
                   const href = `/album/${encodeURIComponent(album.id)}`;
                   return <Link key={`album:${album.id}`} to={href} className={`nav-item playlist-nav-item sidebar-reorderable ${location.pathname === href ? "active" : ""}`}
-                    aria-current={location.pathname === href ? "page" : undefined} title={`${album.name} · Album`} {...orderedAlbums.dragProps(album.id)}>
+                    aria-current={location.pathname === href ? "page" : undefined} aria-label={album.name}
+                    title={`${album.name} · Album`} {...orderedAlbums.dragProps(album.id)}>
                     <span className="nav-icon-playlist" aria-hidden="true"><DiscoveryArtwork item={album} /></span>
-                    <span className="nav-label"><PlaylistSearchHighlight text={album.name} tokens={tokens} /></span>
+                    <span className="sidebar-album-copy">
+                      <span className="nav-label"><PlaylistSearchHighlight text={album.name} tokens={tokens} /></span>
+                      <span className="offline-sidebar-meta offline-metadata">
+                        <AlbumOfflineBadge albumId={album.localAlbumId || album.id} trackCount={album.trackCount ?? album.songCount} />
+                        <span className="offline-metadata-text">Album</span>
+                      </span>
+                    </span>
                   </Link>;
                 }),
               ];

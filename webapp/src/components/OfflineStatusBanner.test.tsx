@@ -17,3 +17,13 @@ test("persists offline limitations and clears them only when the browser returns
   fireEvent(window, new Event("online"));
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
 });
+
+test("offers a way to change servers from the Android offline banner", () => {
+  const userAgent = jest.spyOn(window.navigator, "userAgent", "get").mockReturnValue("MusicDeckAndroid");
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+  try {
+    render(<OfflineStatusBanner />);
+    expect(screen.getByRole("status")).toHaveTextContent("Offline · Reconnecting");
+    expect(screen.getByRole("link", { name: "Change server" })).toHaveAttribute("href", "https://tauri.localhost/");
+  } finally { userAgent.mockRestore(); }
+});

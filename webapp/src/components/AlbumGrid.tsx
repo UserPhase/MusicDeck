@@ -17,6 +17,8 @@ export interface GridAlbum {
   localAlbumId?: string | null;
   name: string;
   artist?: string;
+  songCount?: number;
+  trackCount?: number;
   coverArt?: string | null;
   metadata?: Record<string, unknown>;
 }
@@ -49,9 +51,9 @@ export const AlbumGridCard = memo(function AlbumGridCard({ album, mobile = false
           <TrackPlaybackIndicator isCurrentTrack isPlaying={playbackState === "playing"} />
         </span>}
       </div>
-      <div className="album-artist">
-        <span className="album-grid-artist-name">{album.artist || (mobile ? "Unknown artist" : "")}</span>
-        <AlbumOfflineBadge albumId={album.id} />
+      <div className="album-artist offline-metadata">
+        <AlbumOfflineBadge albumId={album.localAlbumId || album.id} trackCount={album.trackCount ?? album.songCount} />
+        <span className="album-grid-artist-name offline-metadata-text">{album.artist || (mobile ? "Unknown artist" : "")}</span>
       </div>
       <EditionBadges item={album} showFormats={false} />
     </Link>

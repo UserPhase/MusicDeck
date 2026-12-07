@@ -21,6 +21,7 @@ test("orders root, nested album, and all child track references without duplicat
     song: [{ coverArt: "another" }, { coverUrl: "https://cdn.example.test/child.jpg" }],
   };
   expect(resolveArtworkUrl(album)).toBe(album.coverUrl);
+  expect(resolveArtworkUrl(album, 180, url => url.startsWith("/api/artwork/"))).toBe("/api/artwork/native?size=180");
   expect(artworkCandidates(album)).toEqual([
     album.coverUrl, "/api/artwork/native", album.album.coverUrl,
     "https://cdn.example.test/child.jpg", "/api/artwork/another",

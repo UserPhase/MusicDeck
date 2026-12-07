@@ -6,7 +6,9 @@ import {
 
 export async function getAuthSession(signal) {
   const session = await getCurrentSession(signal);
-  return session.authenticated ? session.user : null;
+  if (session?.authenticated === false) return null;
+  if (session?.authenticated === true && session.user?.id != null) return session.user;
+  throw new Error("The gateway did not return a MusicDeck session response.");
 }
 
 
@@ -15,8 +17,8 @@ export function setAuthSession() {
 }
 
 
-export async function clearAuthSession() {
-  await logout();
+export async function clearAuthSession(signal) {
+  await logout(signal);
 }
 
 

@@ -25,7 +25,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.virtual-album-window--mobile .offline-available-badge { flex: none; margin-left: 0; }
 .virtual-album-window--mobile .collector-editions { display: flex; margin-top: 2px; }
 .virtual-album-window--mobile .collector-editions .audio-quality-badge { min-height: 18px; padding: 1px 4px; }
 .virtual-album-window--mobile .album.is-current {

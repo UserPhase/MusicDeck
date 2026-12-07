@@ -63,6 +63,8 @@ import type { AccountQueueSource } from "../services/QueueSyncClient";
 import { newestPeerQueue, useAccountQueue } from "../hooks/useAccountQueue";
 import type { QueueCheckpoint, QueueContent } from "../services/storage/QueueDatabase";
 import { sanitizeQueueTrack } from "../services/storage/QueueDatabase";
+import { restoreNativeQueueEntries } from "../services/audio/AndroidAudioOutput";
+import { androidTrackArtworkUrls } from "../services/storage/offlineArtwork";
 import { createListeningTracker } from "../utils/listeningTracker";
 import { gainToPerceptualVolume, perceptualVolumeToGain } from "../utils/volume";
 import { isShuffleMode, smartShuffle, SMART_SHUFFLE_WINDOW_MS, weightedShuffle } from "../utils/shuffle";
@@ -153,6 +155,7 @@ export interface PlayerContextValue {
   playbackPositionKey?: string;
   readPlaybackPosition?: () => number;
   duration: number;
+  isSeekable?: boolean;
   queue: Song[];
   queueIndex: number;
   recentlyPlayed: Song[];
@@ -864,15 +867,20 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       : replayGainLevel(replayGainMetadata(entry.track));
   }
 
-  function recoverOriginal(entry: QueueEntry<Song>, prepared: ResolvedAudio): { src: string; gain: number } {
+  function originalAfterNormalization(entry: QueueEntry<Song>, prepared: ResolvedAudio): ResolvedAudio {
     const { source, previewUrl } = songSource(entry.track);
-    const key = normalizationKey(entry.track, source, previewUrl);
-    if (cachedNormalization(key)?.streamUrl === prepared.url) normalizationCacheRef.current.delete(key);
-    const original = {
+    return {
       url: originalPlaybackUrl(entry.track, source, previewUrl),
       normalized: false,
       gainDb: loudnessGainDb(prepared.originalLoudness, normalizationTargetRef.current) ?? prepared.gainDb,
     };
+  }
+
+  function recoverOriginal(entry: QueueEntry<Song>, prepared: ResolvedAudio): { src: string; gain: number } {
+    const { source, previewUrl } = songSource(entry.track);
+    const key = normalizationKey(entry.track, source, previewUrl);
+    if (cachedNormalization(key)?.streamUrl === prepared.url) normalizationCacheRef.current.delete(key);
+    const original = originalAfterNormalization(entry, prepared);
     const binding = bindingsRef.current.get(entry.entryId);
     if (binding) {
       binding.normalized = false;
@@ -890,8 +898,16 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     gainByEntryRef.current.set(entry.entryId, gain);
     const trim = trimByEntryRef.current.get(entry.entryId);
     const preview = Boolean(songSource(entry.track).previewUrl);
+    const nativeFallback = resolved.normalized && engineRef.current?.nativeOutput ? originalAfterNormalization(entry, resolved) : null;
     return {
       key: entry.entryId,
+      ...(engineRef.current?.nativeOutput ? { nativeMetadata: {
+        title: String(entry.track.title || "Unknown track"),
+        artist: typeof entry.track.artist === "string" ? entry.track.artist : "",
+        album: typeof entry.track.album === "string" ? entry.track.album : "",
+        artworkCandidates: androidTrackArtworkUrls(entry.track, privacy.canArtwork),
+        track: sanitizeQueueTrack(entry.track),
+      } } : {}),
       ...(!preview && isLibraryPlayable(entry.track) ? { offlineTrackId: String(entry.track.id), offlineOnly: Boolean(entry.track.offlineOnly) } : {}),
       ...(isLibraryPlayable(entry.track) && !preview ? { cast: {
         trackId: String(entry.track.id), title: String(entry.track.title || ""),
@@ -902,6 +918,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       albumTrackIndex: albumPlayback(entry.track) ? entry.track.albumTrackIndex : undefined,
       src: resolveDesktopApiUrl(resolved.url),
       ...(resolved.normalized ? { normalizedFallback: () => recoverOriginal(entry, resolved) } : {}),
+      ...(nativeFallback ? { nativeFallback: { src: resolveDesktopApiUrl(nativeFallback.url), gain: initialLevel(entry, nativeFallback) } } : {}),
       gain,
       // A preview is only a fragment of the recording: the engine ends it here.
       trimEnd: preview ? PREVIEW_DURATION_SECONDS : null,
@@ -912,7 +929,13 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
 
   const unplayableReason = (entry: QueueEntry<Song>) => unplayableReasonFor(entry.track);
 
+  const nativeContext = useMemo(() => ({
+    context: serializePlaybackContext(playbackContext), shuffle: isShuffleEnabled, shuffleMode, albumAware: isAlbumAware,
+    loopPlaylistId: loopPlaylistId ?? undefined,
+  }), [playbackContext, isShuffleEnabled, shuffleMode, isAlbumAware, loopPlaylistId]);
   const store = useQueueStore<Song>(engine, {
+    nativeOwner: localQueueOwner,
+    nativeContext,
     toPlayable,
     unplayableReason,
     restartThresholdSeconds: RESTART_THRESHOLD_SECONDS,
@@ -1428,6 +1451,23 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         const entry = stateRef.current.entries.find((candidate) => candidate.entryId === toKey);
         if (entry) recordShufflePlay(entry);
       }),
+      engine.on("nativeTrackChange", ({ key, state, entry, restarted }) => {
+        const tracked = trackedLoadRef.current.entryId;
+        if (tracked && (tracked !== key || restarted)) listeningSessionRef.current?.finish();
+        const native = engine.nativeOutput?.getSnapshot();
+        if (native?.key === key) {
+          setCurrentTime(native.position);
+          setDuration(native.duration);
+        }
+        if (state !== "playing" && state !== "transitioning") return;
+        const selected = stateRef.current.entries.find(item => item.entryId === key);
+        if (restarted && shuffleHistoryRef.current.entryId === key) shuffleHistoryRef.current.entryId = null;
+        if (restarted && selected && !songSource(selected.track).previewUrl && isLibraryPlayable(selected.track)) {
+          listeningSessionRef.current?.begin(selected.track, clockFor(key));
+        }
+        if (selected) recordShufflePlay(selected);
+        else if (entry && "id" in entry.track) recordShufflePlay({ entryId: key, track: entry.track as Song });
+      }),
       engine.on("trackEnd", ({ key }) => {
         if (trackedLoadRef.current.entryId === key) listeningSessionRef.current?.finish();
         const state = stateRef.current;
@@ -1934,10 +1974,41 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     loopPlaylistRef.current = checkpoint.loopPlaylistId ?? null; setLoopPlaylistId(loopPlaylistRef.current);
     changeVolume(checkpoint.volume); setPlaybackContext(checkpoint.context);
   };
-  const persistedQueue = usePersistentQueue(store, { ownerId: localQueueOwner,
+  const persistedQueue = usePersistentQueue(store, { ownerId: engine ? localQueueOwner : null,
     canPersist: () => !transferTransaction.current,
     checkpointKey: `${Math.floor(currentTime)}:${volume}:${isShuffleEnabled}:${isAlbumAware}:${shuffleMode}:${restorePending}:${loopPlaylistId ?? ""}`,
     getCheckpoint: () => queueCheckpointRef.current(), onError: setQueuePersistenceError, onReady: setHydratedQueueUserId,
+    restoreActive: engine?.nativeOutput ? async (owner, isCurrent, savedQueue) => {
+      const saved = await savedQueue;
+      const activeEngine = engineRef.current;
+      if (!activeEngine?.nativeOutput || !isCurrent()) return false;
+      activeEngine.nativeOutput.bindOwner(owner);
+      const snapshot = await activeEngine.nativeOutput.restore(owner).catch(error => {
+        if (isCurrent()) setQueuePersistenceError(error.message);
+        return null;
+      });
+      if (!snapshot?.items || !isCurrent() || engineRef.current !== activeEngine) return false;
+      if (!activeEngine.nativeOutput.canAdopt(snapshot, owner)) return false;
+      const context = snapshot.context;
+      const restored = restoreNativeQueueEntries(snapshot, saved).map(entry => ({ ...entry, track: entry.track as Song }));
+      const index = restored.findIndex(entry => entry.entryId === snapshot.key);
+      if (index < 0) return false;
+      if (context) {
+        shuffleEnabledRef.current = context.shuffle;
+        setIsShuffleEnabled(context.shuffle);
+        applyShuffleMode(context.shuffleMode);
+        changeAlbumAware(context.albumAware, false);
+        loopPlaylistRef.current = context.loopPlaylistId ?? null;
+        setLoopPlaylistId(loopPlaylistRef.current);
+        setPlaybackContext(context.context);
+      }
+      storeRef.current.hydrate(restored, index, { deferLoad: true, shuffleSeed: context?.shuffleSeed });
+      storeRef.current.setRepeatMode(snapshot.repeat ?? "off");
+      setCurrentTime(snapshot.position);
+      setDuration(snapshot.duration);
+      activeEngine.adoptNativePlayback(snapshot, owner);
+      return true;
+    } : undefined,
     onRestore: saved => {
       const checkpoint = saved.head.checkpoint, song = saved.content.entries[checkpoint.index]?.track as Song | undefined;
       suppressedRestoreRevision.current = null;
@@ -1953,7 +2024,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   });
   const queuePersistenceRef = useRef(persistedQueue); queuePersistenceRef.current = persistedQueue;
   useEffect(() => {
-    if (!desktop || !engine || !localQueueOwner || !persistedQueue.ready) return;
+    if (!engine || (!desktop && !engine.nativeOutput) || !localQueueOwner || !persistedQueue.ready) return;
     const checkpointInterval = 5000;
     let nextCheckpoint = performance.now() + checkpointInterval;
     return engine.on("timeUpdate", ({ key }) => {
@@ -2678,6 +2749,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   function seekToSeconds(target: number) {
     const entry = currentEntryOf(stateRef.current);
     if (!entry || !Number.isFinite(target)) return;
+    if (engineRef.current?.isNativeOutput && engineRef.current.isSeekable() === false) return;
     target = Math.max(0, duration > 0 ? Math.min(target, duration) : target);
     if (engineHasLoaded(entry.entryId)) {
       const clock = clockFor(entry.entryId);
@@ -3110,7 +3182,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   useEffect(() => {
     if (remotePlayer || castRendering) engine?.sleepTimer.cancel();
   }, [engine, remotePlayer, castRendering]);
-  useEffect(() => () => engine?.sleepTimer.cancel(), [engine, localQueueOwner]);
+  useEffect(() => () => { if (!engine?.isNativeOutput) engine?.sleepTimer.cancel(); }, [engine, localQueueOwner]);
   const value: PlayerContextValue = {
     audioEngine: engine,
     sleepAlbumKeys,
@@ -3140,6 +3212,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     readPlaybackPosition: remotePlayer ? liveRemote ? remote.readPosition : undefined
       : castRendering || accountQueue ? undefined : readPlaybackPosition,
     duration: remotePlayer ? remotePlayer.duration_ms / 1000 : accountQueue ? songDurationHint(accountSong) ?? 0 : duration,
+    isSeekable: remotePlayer || accountQueue ? undefined : engine?.isSeekable?.(),
     queue: liveTracks ?? accountTracks ?? (remotePlayer ? [] : queue),
     queueIndex: liveQueueState?.index ?? (accountQueue ? accountIndex : remotePlayer ? -1 : currentIndex),
     recentlyPlayed,
@@ -3237,7 +3310,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     resetPlayer,
   };
 
-  useBrowserMediaSession(value);
+  useBrowserMediaSession(value, !engine?.isNativeOutput);
 
   return (
     <RemoteSessionContext.Provider value={{ ...remote,

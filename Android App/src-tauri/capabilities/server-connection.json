@@ -2,5 +2,5 @@
   "identifier": "server-connection",
   "description": "Allow the bundled launcher to select a MusicDeck server.",
   "windows": ["main"],
-  "permissions": ["allow-connect-musicdeck-server", "allow-open-musicdeck-android-releases"]
+  "permissions": ["allow-connect-musicdeck-server", "allow-cancel-musicdeck-server-connection", "allow-open-musicdeck-android-releases"]
 }

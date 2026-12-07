@@ -3,6 +3,28 @@ use tauri::Url;
 
 pub const LAUNCHER_HOST: &str = "tauri.localhost";
 
+pub fn local_gateway_address(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let local_v4 = |ip: std::net::Ipv4Addr| {
+        let [first, second, ..] = ip.octets();
+        ip.is_private() || ip.is_link_local() || (first == 100 && (64..=127).contains(&second))
+    };
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => local_v4(ip),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some_and(local_v4)
+        }
+        Err(_) => {
+            !host.contains('.')
+                || [".local", ".lan", ".home.arpa"]
+                    .iter()
+                    .any(|&suffix| host.ends_with(suffix))
+        }
+    }
+}
+
 pub fn parse_server_url(input: &str, allow_http: bool) -> Result<Url, &'static str> {
     let input = input.trim();
     if input.contains(char::is_whitespace) || input.contains('\\') {
@@ -100,5 +122,35 @@ mod tests {
                 .port(),
             Some(3000)
         );
+    }
+    #[test]
+    fn detects_private_gateways_independent_of_http_scheme() {
+        for address in [
+            "192.168.1.20",
+            "172.20.1.2",
+            "169.254.1.9",
+            "100.85.2.1",
+            "[fd7a:115c:a1e0::3]",
+            "[::ffff:10.1.2.3]",
+            "music.local.",
+            "music.home.arpa",
+        ] {
+            assert!(
+                local_gateway_address(&Url::parse(&format!("https://{address}")).unwrap()),
+                "{address}"
+            );
+        }
+        for address in [
+            "music.example.com",
+            "node.tailnet.ts.net",
+            "172.32.0.1",
+            "100.128.1.1",
+            "[2001:4860::1]",
+        ] {
+            assert!(
+                !local_gateway_address(&Url::parse(&format!("http://{address}")).unwrap()),
+                "{address}"
+            );
+        }
     }
 }

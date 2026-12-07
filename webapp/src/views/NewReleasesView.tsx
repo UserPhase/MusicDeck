@@ -9,6 +9,7 @@ import { usePlayer } from "../context/PlayerContext";
 import { useSavedDiscoveries, discoveryInput } from "../hooks/useSavedDiscoveries";
 import { useExternalAction } from "../services/externalActions";
 import { toUnifiedTrack } from "../types/track";
+import ShelfCarousel from "../components/ui/ShelfCarousel";
 import "../styles/new-releases.css";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "Could not load releases. Try again.";
@@ -112,6 +113,7 @@ function Feed({ ownerId, shelf = false }: { ownerId: string; shelf?: boolean }) 
   };
   const heading = "New Releases from Artists You Follow";
   if (shelf && data.releases.length === 0) return null;
+  const releaseCards = data.releases.map(release => <ReleaseCard key={release.id} release={release} />);
   return <section className={`new-releases ${shelf ? "new-releases--shelf home-section" : "new-releases--library library-section"}`} aria-labelledby={shelf ? "home-releases-title" : "new-releases-title"}>
     <header className={shelf ? "release-feed-header" : "library-section-header release-library-header"}>
       <h2 id={shelf ? "home-releases-title" : "new-releases-title"}>{heading}</h2>
@@ -121,8 +123,9 @@ function Feed({ ownerId, shelf = false }: { ownerId: string; shelf?: boolean }) 
     {!canMetadata && <p role="status">External metadata is disabled. Your cached feed remains available.</p>}
     {error && <p role="alert" className="release-error">{error} <button type="button" onClick={load}>Retry</button></p>}
     {notice && <p role="status">{notice}</p>}
-    {loading ? <p className="loading" role="status">Loading releases…</p> : data.releases.length ? <div className={shelf ? "release-grid" : "album-grid release-library-grid"}>
-      {data.releases.map(release => <ReleaseCard key={release.id} release={release} />)}</div> : <div className="release-empty">
+    {loading ? <p className="loading" role="status">Loading releases…</p> : data.releases.length ? (shelf
+      ? <ShelfCarousel className="release-grid" label={heading} artworkSelector=".release-cover">{releaseCards}</ShelfCarousel>
+      : <div className="album-grid release-library-grid">{releaseCards}</div>) : <div className="release-empty">
       <span aria-hidden="true">◎</span><h3>{data.artists.length ? "You're caught up" : "Your next favorite starts with a follow"}</h3>
       <p>{data.artists.length ? "No releases from the last 30 days are cached yet. New follows are checked in the background." : "Open an artist page and choose Follow artist. Owning a track never follows an artist automatically."}</p>
       <Link to="/search">Find artists</Link>

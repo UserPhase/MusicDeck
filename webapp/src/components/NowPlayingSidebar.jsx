@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { TrackOfflineBadge } from "./OfflineAvailabilityBadge";
 
 import {
   getTrackLyrics,
@@ -140,7 +141,10 @@ function NowPlayingSidebar({
           <span className="now-playing-next-index" aria-hidden="true">→</span>
           <span className="queue-sidebar-track-info">
             <span className="queue-sidebar-track-title">{nextTrack.title || "Unknown title"}</span>
-            <span className="queue-sidebar-track-artist">{nextTrack.artist || "Unknown artist"}</span>
+            <span className="queue-sidebar-track-artist offline-metadata">
+              <TrackOfflineBadge trackId={nextTrack.id} />
+              <span className="offline-metadata-text">{nextTrack.artist || "Unknown artist"}</span>
+            </span>
           </span>
           <span className="queue-sidebar-track-duration">
             {formatDuration(nextTrack.duration ?? nextTrack.metadata?.durationSeconds)}
@@ -194,7 +198,7 @@ function NowPlayingSidebar({
               mobile={mobile} readerControls={mobile ? <LyricsPlaybackControls player={player} /> : undefined}
               fullScreen={fullScreenLyrics} onOpenFullScreen={onOpenLyrics} onCloseFullScreen={onOpenLyrics ? onClose : undefined}
               fullScreenButtonRef={lyricsButtonRef}
-              error={result?.error} currentTime={Number(currentTime)} positionSource={player} seekToSeconds={seekToSeconds}
+          error={result?.error} currentTime={Number(currentTime)} positionSource={player} seekToSeconds={player.isSeekable === false ? undefined : seekToSeconds}
               readPosition={interpolateLyrics && audioEngine && !isRemotePlayback && ["PLAYING", "TRANSITIONING"].includes(playbackStatus)
                 ? readPosition : undefined} />
 

@@ -10,6 +10,7 @@ import TrackRow from "../components/TrackRow";
 
 import { toArtistRouteIdFromApiId } from "../utils/idResolver";
 import { LoadingState, EmptyState, ErrorState } from "../components/ui/PageState";
+import ShelfCarousel from "../components/ui/ShelfCarousel";
 import "../styles/listening-activity.css";
 
 const PERIODS = [["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"],
@@ -62,7 +63,7 @@ function Ranking({ title, items, kind, onPlay }) {
 
 function Bars({ items, label, formatLabel = (bucket) => bucket }) {
   const max = Math.max(1, ...items.map((item) => item.listeningSeconds));
-  return <div className="activity-chart" role="list" aria-label={label}>
+  return <ShelfCarousel layout="custom" className="activity-chart" role="list" label={label} artworkSelector=".activity-chart-bar-space">
     {items.map((item) => <div className="activity-chart-column" role="listitem" key={item.bucket}
       aria-label={`${formatLabel(item.bucket)}: ${listeningTime(item.listeningSeconds)}, ${item.plays} plays`}>
       <div className="activity-chart-bar-space">
@@ -71,7 +72,7 @@ function Bars({ items, label, formatLabel = (bucket) => bucket }) {
       </div>
       <small>{formatLabel(item.bucket)}</small>
     </div>)}
-  </div>;
+  </ShelfCarousel>;
 }
 
 function Statistics({ data, onPlay }) {

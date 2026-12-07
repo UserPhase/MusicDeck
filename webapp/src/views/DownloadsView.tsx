@@ -4,6 +4,7 @@ import { getPlaylists } from "../api/playlists";
 import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
 import TrackRow from "../components/TrackRow";
+import TrackMenuItem from "../components/ui/TrackMenuItem";
 import { useOnlineStatus } from "../components/OfflineStatusBanner";
 import { autoDownloadPolicies, AUTO_POLICIES_CHANGED, type AutoDownloadPolicy } from "../services/storage/AutoDownloadPolicyManager";
 import { offlineDownloadEngine as engine, storageBoundary, messageOf, permitsAutomaticDownload, type StorageBoundary, type OfflineManifest } from "../services/storage/OfflineDownloadEngine";
@@ -24,10 +25,11 @@ function savedAudioLabel(item: OfflineManifest) {
 }
 export default function DownloadsView() {
   const snapshot = useSyncExternalStore(engine.subscribe, engine.getSnapshot);
-  const { isAuthenticated, session } = useAuth()!;
+  const { isAuthenticated, isReconnecting, session } = useAuth()!;
   const { playContext } = usePlayer()!;
   const online = useOnlineStatus();
   const mobile = useMobileLayout();
+  const nativePlayback = "musicdeckAndroidSession" in window && "musicdeckAndroidOffline" in window;
   const [verified, setVerified] = useState<Set<string>>(new Set());
   const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -94,11 +96,14 @@ export default function DownloadsView() {
   }
   function play(items: OfflineManifest[], start = 0) {
     void action(async () => {
-      const available = [];
-      for (const item of items) {
-        if (!await engine.readVerifiedTrack(item.track_id)) throw new Error("An offline file is missing or damaged. Verify your files and download it again.");
-        available.push({ ...item.track, id: item.track_id, offlineOnly: true, availability: { libraryAvailable: true }, source: { kind: "library" } });
+      // The list has been verified. Recheck the selection now and let the player
+      // validate subsequent files when needed, including for the native queue.
+      if (!items[start] || (!nativePlayback && !await engine.readVerifiedTrack(items[start].track_id))) {
+        throw new Error("This offline file is missing or damaged. Verify your files and download it again.");
       }
+      const available = items.map(item => ({
+        ...item.track, id: item.track_id, offlineOnly: true, availability: { libraryAvailable: true }, source: { kind: "library" },
+      }));
       await playContext(available, start, { type: "downloads", id: "device", name: "Downloads", coverArt: null });
     });
   }
@@ -121,9 +126,10 @@ export default function DownloadsView() {
         <strong>DESKTOP STORAGE</strong>
         <p>New downloads are saved in {boundary.directory}. <Link to="/settings">Storage settings</Link></p>
       </> : <>
-      <strong>WEB / PWA STORAGE</strong>
-      <p>Saved audio plays without your server. Downloads belong to this browser and origin; clearing site data removes them.
-        Browser quotas and eviction still apply. Native clients require a separate file store and operating-system download service for stronger retention and background execution.</p>
+      <strong>{nativePlayback ? "ANDROID DOWNLOAD STORAGE" : "WEB / PWA STORAGE"}</strong>
+      <p>{nativePlayback
+        ? "Downloads belong to this app and server address. MusicDeck prepares verified files for Android background playback."
+        : "Saved audio plays without your server. Clearing this origin’s site data removes downloads. Browser quotas and eviction still apply."}</p>
       <div className="downloads-quota"><span>{boundary?.quota != null ? `${formatStorageSize(boundary.usage)} of ${formatStorageSize(boundary.quota)} origin quota used` : "Browser quota estimate unavailable"}</span>
         <span>{boundary?.persistent ? "Browser persistence granted" : "Browser persistence not granted"}</span></div>
       {boundary?.quota != null && boundary.quota > 0 && <meter min={0} max={boundary.quota} value={boundary.usage || 0} aria-label="Browser origin storage usage" />}
@@ -141,7 +147,7 @@ export default function DownloadsView() {
 
     {(error || snapshot.error) && <p className="downloads-error" role="alert">{error || snapshot.error}</p>}
     {notice && <p className="downloads-notice" role="status">{notice}</p>}
-    {!isAuthenticated && <p className="downloads-notice">Local Downloads mode. <Link to="/login">Sign in</Link> when your server is available to add music or change auto-download rules.</p>}
+    {!isAuthenticated && !isReconnecting && <p className="downloads-notice">Local Downloads mode. <Link to="/login">Sign in</Link> when your server is available to add music or change auto-download rules.</p>}
     {legacyCount > 0 && <section className="downloads-notice"><p>{legacyCount} older downloads are stored without account labels. Importing copies them into this account’s Downloads. Original files are retained and may use extra browser space.</p>
       <button type="button" disabled={busy || !engine.getOwner()} onClick={() => { void action(async () => {
         const report = await importLegacyDownloads(); setNotice(`${report.imported} older downloads imported. ${report.failed} files could not be imported.${report.errors.length ? ` ${report.errors[0]}` : ""}`);
@@ -178,8 +184,8 @@ export default function DownloadsView() {
           <button type="button" className="downloads-remove" disabled={busy}
             aria-label={`Remove ${item.track.title || "track"} from downloads`} onClick={() => setConfirmRemove(item.track_id)}>Remove</button>
         </>}
-        menuAction={mobile ? (close) => <button type="button" role="menuitem" className="playlist-menu-item" disabled={busy}
-          onClick={() => { close(); setConfirmRemove(item.track_id); }}>Remove download</button> : undefined} />)}
+        menuAction={mobile ? (close) => <TrackMenuItem icon="removeDownload" label="Remove download" disabled={busy}
+          onClick={() => { close(); setConfirmRemove(item.track_id); }} /> : undefined} />)}
     </div>}
     {tab !== "tracks" && <div className="downloads-collections">{collections.filter((collection) => collection.name.toLowerCase().includes(filter.toLowerCase())).map((collection) => {
       const available = collection.trackIds.map((id) => byId.get(id)).filter((item): item is OfflineManifest => Boolean(item));

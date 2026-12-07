@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import {
   createUser,
+  getAdminConfig,
   getUsers,
 } from "../../api/musicdeck";
 import { useAdminData } from "./useAdminData";
@@ -27,6 +28,29 @@ function AdminUsers() {
   const [roleFilter, setRoleFilter] = useState("all");
   const [newUser, setNewUser] = useState(EMPTY_USER);
   const [addOpen, setAddOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareStatus, setShareStatus] = useState(null);
+  const [serverLink, setServerLink] = useState("");
+
+  useEffect(() => {
+    if (!shareOpen) return;
+
+    const request = new AbortController();
+    getAdminConfig(request.signal).then(({ publicUrl }) => {
+      const url = new URL(publicUrl);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+        throw new Error("Invalid public URL");
+      }
+      if (request.signal.aborted) return;
+      setServerLink(url.origin);
+      setShareStatus(null);
+    }).catch(() => {
+      if (!request.signal.aborted) {
+        setShareStatus("Could not load the public server link. Check MUSICDECK_PUBLIC_URL and try again.");
+      }
+    });
+    return () => request.abort();
+  }, [shareOpen]);
 
   const users = useMemo(() => data.users || [], [data.users]);
 
@@ -71,6 +95,23 @@ function AdminUsers() {
     }
   }
 
+  function toggleShare() {
+    if (!shareOpen) {
+      setServerLink("");
+      setShareStatus("Loading server link…");
+    }
+    setShareOpen(!shareOpen);
+  }
+
+  async function copyServerLink() {
+    try {
+      await navigator.clipboard.writeText(serverLink);
+      setShareStatus("Server link copied.");
+    } catch {
+      setShareStatus("Select and copy the server link above.");
+    }
+  }
+
   if (loading) {
     return <div className="loading">Loading users...</div>;
   }
@@ -81,18 +122,49 @@ function AdminUsers() {
         title="Users"
         meta={`${users.length} account${users.length === 1 ? "" : "s"}`}
         actions={
-          <button
-            type="button"
-            className="account-primary"
-            onClick={() => setAddOpen((open) => !open)}
-          >
-            + Add user
-          </button>
+          <div className="admin-user-actions">
+            <button
+              type="button"
+              className="account-primary"
+              onClick={() => setAddOpen((open) => !open)}
+            >
+              + Add user
+            </button>
+            <button
+              type="button"
+              className="account-secondary"
+              aria-expanded={shareOpen}
+              aria-controls="admin-server-link"
+              onClick={toggleShare}
+            >
+              Share server link
+            </button>
+          </div>
         }
       />
 
       {error && <div className="error">{error}</div>}
       {message && <div className="success">{message}</div>}
+
+      <section id="admin-server-link" className="admin-section" hidden={!shareOpen}>
+        <h2>Share server link</h2>
+        <p>Send this link to your listener. They can open it in a browser or paste it into MusicDeck’s server connection screen, then sign in with their own account.</p>
+        {serverLink && (
+          <div className="admin-user-actions">
+            <input
+              className="admin-search"
+              aria-label="Server link"
+              readOnly
+              value={serverLink}
+              onFocus={(event) => event.target.select()}
+            />
+            <button type="button" className="account-secondary" onClick={copyServerLink}>
+              Copy link
+            </button>
+          </div>
+        )}
+        <div role="status">{shareStatus}</div>
+      </section>
 
       {addOpen && (
         <section className="admin-section">

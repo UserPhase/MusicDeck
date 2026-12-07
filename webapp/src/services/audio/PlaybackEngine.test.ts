@@ -1202,7 +1202,7 @@ describe("stall recovery", () => {
     engine.destroy();
   });
 
-  test("backs off exponentially, then waits for the user before retrying", async () => {
+  test("backs off exponentially and allows a manual retry after exhaustion", async () => {
     const { engine, deck, of } = await playing({ maxRecoveryAttempts: 3 });
     const failReload = () => {
       deck.error = { code: 2 };
@@ -1232,6 +1232,40 @@ describe("stall recovery", () => {
       { key: "a", position: 42, attempts: 1, restartedFromBeginning: false },
     ]);
     engine.destroy();
+  });
+
+  test.each(["online", "musicdeck:android-network-available"])("resumes a failed stream at the latest seek on %s", async event => {
+    const { engine, deck, of } = await playing({ maxRecoveryAttempts: 1 });
+    try {
+      deck.fire("waiting");
+      jest.advanceTimersByTime(3500);
+      deck.error = { code: 2 };
+      deck.fire("error");
+      expect(engine.getSnapshot().state).toBe("error");
+      engine.seek(65);
+      window.dispatchEvent(new Event(event));
+      expect(engine.getSnapshot().state).toBe("stalled");
+      deck.loaded(200);
+      await flush();
+      expect(deck.currentTime).toBe(65);
+      expect(of("streamRecovered")).toEqual([expect.objectContaining({ position: 65 })]);
+      expect(engine.getSnapshot().state).toBe("playing");
+    } finally { engine.destroy(); }
+  });
+
+  test("does not restart a failed stream after the user pauses", async () => {
+    const { engine, deck } = await playing({ maxRecoveryAttempts: 1 });
+    try {
+      deck.fire("waiting");
+      jest.advanceTimersByTime(3500);
+      deck.error = { code: 2 };
+      deck.fire("error");
+      engine.pause();
+      const loads = deck.load.mock.calls.length;
+      window.dispatchEvent(new Event("online"));
+      expect(deck.load).toHaveBeenCalledTimes(loads);
+      expect(engine.getSnapshot().state).toBe("paused");
+    } finally { engine.destroy(); }
   });
 
   test("pausing during a reconnect restores the position without starting audio", async () => {

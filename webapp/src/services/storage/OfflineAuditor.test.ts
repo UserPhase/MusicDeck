@@ -56,6 +56,25 @@ test("reset invalidates old in-flight verification so purge cannot resurrect a d
   expect(auditor.getSnapshot("a").status).toBe("absent");
 });
 
+test("removing one collection invalidates only the tracks it contained", async () => {
+  const storage = memoryStorage({ a: intact(), b: intact() });
+  const auditor = new OfflineAuditor({ storage, indexKey: null });
+  const removed = jest.fn();
+  const retained = jest.fn();
+  auditor.subscribe("a", removed);
+  auditor.subscribe("b", retained);
+  try {
+    await Promise.all([auditor.audit("a"), auditor.audit("b")]);
+    removed.mockClear();
+    retained.mockClear();
+    window.dispatchEvent(new CustomEvent("musicdeck:offline-purged", { detail: { removedTrackIds: ["a"] } }));
+    expect(auditor.getSnapshot("a").status).toBe("absent");
+    expect(auditor.getSnapshot("b").status).toBe("verified");
+    expect(removed).toHaveBeenCalledTimes(1);
+    expect(retained).not.toHaveBeenCalled();
+  } finally { auditor.dispose(); }
+});
+
 test.each([
   ["truncated", { ...intact("audio"), size: 9 }, "corrupt"],
   ["shorter than Content-Length", { ...intact("audio"), expectedSize: 9 }, "corrupt"],

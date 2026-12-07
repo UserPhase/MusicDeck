@@ -59,7 +59,7 @@
 [data-library-rail] .sidebar .playlist-folder-tree ul[role="group"] { margin: 0; padding: 0; border: 0; }
 [data-library-rail] .sidebar .folder-tree-row { position: relative; justify-content: center; min-height: var(--sidebar-tile-row-size); padding: 0; border-top: 0; }
 [data-library-rail] .sidebar .folder-playlist-copy { display: contents; }
-[data-library-rail] .sidebar :is(.folder-playlist-name, .folder-playlist-meta, .folder-toggle > span:not(.nav-icon-playlist), .folder-pin) { display: none; }
+[data-library-rail] .sidebar :is(.folder-playlist-name, .folder-toggle > span:not(.nav-icon-playlist), .folder-pin) { display: none; }
 [data-library-rail] .sidebar .folder-tree-row :is(.folder-toggle, a) { justify-content: center; min-height: var(--sidebar-tile-row-size); padding: 0; gap: 0; }
 [data-library-rail] .sidebar [role="tree"]:focus-visible [role="treeitem"][aria-selected="true"] > .folder-tree-row { outline: var(--focus-ring); outline-offset: -2px; }
 [data-library-rail] .sidebar [aria-expanded="true"] > .folder-tree-row .folder-toggle svg { color: var(--accent-text); }

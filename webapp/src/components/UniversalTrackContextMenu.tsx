@@ -1,17 +1,20 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode, RefObject } from "react";
+import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import TrackTasteOption from "./settings/TrackTasteOption";
-import { getPlaylists } from "../api/playlists";
+import { useAuth } from "../context/AuthContext";
 import { useServerDeletion } from "../context/ServerDeletionContext";
-import { isLibraryActionTrack, useTrackActions, type TrackActionName } from "../hooks/useTrackActions";
-import type { Track } from "./TrackRow";
-import RecommendationMenuItems from "./RecommendationMenuItems";
-import MobileTrackActionSheet from "./MobileTrackActionSheet";
-import { useMobileLayout } from "./Layout/MobileNavigation";
+import { isLibraryActionTrack, useTrackActions, type TrackActionName, type PlaylistRemoval } from "../hooks/useTrackActions";
 import { downloadQualityLabel } from "../utils/deviceAudio";
 import { toArtistRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
+import TrackTasteOption from "./settings/TrackTasteOption";
+import TrackMenuItem, { TrackMenuIcon, type TrackMenuIconName } from "./ui/TrackMenuItem";
+import RecommendationMenuItems from "./RecommendationMenuItems";
+import MobileTrackActionSheet from "./MobileTrackActionSheet";
+import TrackPlaylistPicker, { type PlaylistPickerView } from "./TrackPlaylistPicker";
+import { notifyTrackAction } from "./TrackActionFeedback";
+import { useMobileLayout } from "./Layout/MobileNavigation";
+import type { Track } from "./TrackRow";
 import "../styles/track-actions.css";
 
 export interface UniversalTrackContextMenuProps {
@@ -24,56 +27,120 @@ export interface UniversalTrackContextMenuProps {
   onSpotdlDownload?(song: Track): void | Promise<void>;
   onAddToQueue?(song: Track): void | Promise<void>;
 }
+
+const EDIT_ACTIONS: Partial<Record<TrackActionName, string>> = {
+  playNext: "Up next.", addToQueue: "Added to queue.", startRadio: "Radio started.",
+  hideFromRecommendations: "Hidden from recommendations.", saveForLater: "Saved for later.",
+  downloadSelected: "Download requested.", toggleFavorite: "Updated Liked Songs.",
+};
+const PLAYLIST_TRIGGER = "[data-open-playlist-picker]";
+const HOVER_OPEN_MS = 90;
+const HOVER_CLOSE_MS = 240;
+
 export default function UniversalTrackContextMenu({ song, targets, targetCount, resolveTargets, triggerRef, anchorPoint,
   onRequestClose, onDoneSelecting, actionsDisabled = false, children, downloadQuality = "320kbps", offlineStatus, offlineError,
   onOfflineDownload, onAddToQueue, onSpotdlDownload, onActionError }: UniversalTrackContextMenuProps) {
   const actions = useTrackActions(targets || song);
+  const owner = useAuth()?.session?.id ?? null;
   const mobile = useMobileLayout();
   const menuId = useId();
   const count = targetCount ?? targets?.length ?? 1;
   const batch = count > 1;
   const deletion = useServerDeletion();
   const menu = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const overlays = useRef<HTMLDivElement>(null);
+  const flyout = useRef<HTMLDivElement>(null);
+  const pickerBody = useRef<HTMLDivElement>(null);
   const close = useRef(onRequestClose); close.current = onRequestClose;
   const report = useRef(onActionError); report.current = onActionError;
   const lastFailure = useRef("");
   const active = useRef(true);
   const operation = useRef(false);
-  const [position, setPosition] = useState<CSSProperties>({ top: 12, left: 12, visibility: "hidden" });
-  const [choosing, setChoosing] = useState(false);
-  const [destinations, setDestinations] = useState<Array<{ id: string; name: string; permissions?: { canEditTracks?: boolean } }>>([]);
-  const [loading, setLoading] = useState(false);
+  const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const keepPickerOpen = useRef(false);
+  const restorePickerFocus = useRef(false);
+  const [picker, setPicker] = useState<PlaylistPickerView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [attempt, setAttempt] = useState(0);
+
   useLayoutEffect(() => {
     if (mobile) return;
     const update = () => {
       const rect = triggerRef?.current?.getBoundingClientRect();
-      if (!rect && !anchorPoint) return;
+      const panel = menu.current;
+      if ((!rect && !anchorPoint) || !panel) return;
       const viewport = window.visualViewport;
-      const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
-      const ox = viewport?.offsetLeft || 0, oy = viewport?.offsetTop || 0;
-      const menuWidth = Math.min(menu.current?.offsetWidth || 264, width - 24);
-      const menuHeight = Math.min(menu.current?.offsetHeight || 0, height - 24);
-      setPosition({ visibility: "visible", left: Math.max(ox + 12, Math.min(anchorPoint?.x ?? (rect!.right - menuWidth), ox + width - menuWidth - 12)),
-        top: Math.max(oy + 12, Math.min(anchorPoint?.y ?? (rect!.bottom + 8), oy + height - menuHeight - 12)),
-        maxHeight: height - 24, maxWidth: width - 24 });
+      const width = viewport?.width ?? window.innerWidth;
+      const height = viewport?.height ?? window.innerHeight;
+      const ox = viewport?.offsetLeft ?? 0;
+      const oy = viewport?.offsetTop ?? 0;
+      const inset = 8;
+      const maxWidth = Math.max(0, width - inset * 2);
+      const maxHeight = Math.max(0, height - inset * 2);
+      panel.style.maxWidth = `${maxWidth}px`;
+      panel.style.maxHeight = `${maxHeight}px`;
+      const menuWidth = Math.min(panel.offsetWidth || 282, maxWidth);
+      const menuHeight = Math.min(panel.offsetHeight, maxHeight);
+      const below = anchorPoint?.y ?? (rect!.bottom + 4);
+      const above = (anchorPoint?.y ?? rect!.top - 4) - menuHeight;
+      const preferredTop = below + menuHeight > oy + height - inset && above >= oy + inset ? above : below;
+      const top = Math.max(oy + inset, Math.min(preferredTop, oy + height - menuHeight - inset));
+      panel.style.left = `${Math.max(ox + inset, Math.min(anchorPoint?.x ?? (rect!.right - menuWidth), ox + width - menuWidth - inset))}px`;
+      panel.style.top = `${top}px`;
+      // Keep the previous position bounded while the picker loads new rows.
+      panel.style.maxHeight = `${Math.max(0, oy + height - top - inset)}px`;
+      panel.style.visibility = "visible";
+
+      const sidePanel = flyout.current;
+      const anchor = body.current?.querySelector(PLAYLIST_TRIGGER);
+      if (!sidePanel || !anchor) return;
+      const gap = 4;
+      const bounds = panel.getBoundingClientRect();
+      const rightRoom = Math.max(0, ox + width - inset - bounds.right - gap);
+      const leftRoom = Math.max(0, bounds.left - gap - ox - inset);
+      const openRight = rightRoom >= menuWidth || rightRoom >= leftRoom;
+      const sideWidth = Math.min(menuWidth, openRight ? rightRoom : leftRoom);
+      sidePanel.style.maxWidth = `${sideWidth}px`;
+      sidePanel.style.maxHeight = `${maxHeight}px`;
+      const sideHeight = Math.min(sidePanel.offsetHeight, maxHeight);
+      const anchorTop = Math.max(bounds.top, Math.min(anchor.getBoundingClientRect().top, bounds.bottom));
+      const sideTop = Math.max(oy + inset, Math.min(anchorTop, oy + height - sideHeight - inset));
+      sidePanel.style.left = `${openRight ? bounds.right + gap : bounds.left - gap - sideWidth}px`;
+      sidePanel.style.top = `${sideTop}px`;
+      sidePanel.style.maxHeight = `${Math.max(0, oy + height - sideTop - inset)}px`;
+      sidePanel.style.visibility = "visible";
+    };
+    const scroll = (event: Event) => {
+      if (!(event.target instanceof Node && flyout.current?.contains(event.target))) update();
     };
     update();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     if (menu.current) observer?.observe(menu.current);
-    window.addEventListener("resize", update); window.addEventListener("scroll", update, true);
-    window.visualViewport?.addEventListener("resize", update); window.visualViewport?.addEventListener("scroll", update);
-    return () => { observer?.disconnect(); window.removeEventListener("resize", update); window.removeEventListener("scroll", update, true);
-      window.visualViewport?.removeEventListener("resize", update); window.visualViewport?.removeEventListener("scroll", update); };
-  }, [triggerRef, anchorPoint, mobile]);
+    if (flyout.current) observer?.observe(flyout.current);
+    const contentObserver = new MutationObserver(update);
+    if (body.current) contentObserver.observe(body.current, { childList: true, subtree: true, characterData: true });
+    if (pickerBody.current) contentObserver.observe(pickerBody.current, { childList: true, subtree: true, characterData: true });
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", scroll, true);
+    window.visualViewport?.addEventListener("resize", update);
+    window.visualViewport?.addEventListener("scroll", update);
+    return () => {
+      observer?.disconnect();
+      contentObserver.disconnect();
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", scroll, true);
+      window.visualViewport?.removeEventListener("resize", update);
+      window.visualViewport?.removeEventListener("scroll", update);
+    };
+  }, [triggerRef, anchorPoint, mobile, picker]);
+
   useEffect(() => {
     active.current = true;
-    if (!mobile) menu.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)')?.focus({ preventScroll: true });
+    if (!mobile) body.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
     const outside = (event: Event) => {
-      if (event.target instanceof Node && !menu.current?.contains(event.target) && !triggerRef?.current?.contains(event.target)) close.current?.();
+      if (event.target instanceof Node && !overlays.current?.contains(event.target) && !triggerRef?.current?.contains(event.target)) close.current?.();
     };
     const navigate = () => close.current?.();
     const anotherMenu = (event: Event) => { if ((event as CustomEvent).detail !== menuId) close.current?.(); };
@@ -83,156 +150,249 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
     window.addEventListener("musicdeck:navigation", navigate);
     return () => {
       active.current = false;
+      clearTimeout(openTimer.current);
+      clearTimeout(closeTimer.current);
       if (lastFailure.current) report.current?.(lastFailure.current);
-      document.removeEventListener("pointerdown", outside, true); window.removeEventListener("musicdeck:navigation", navigate); window.removeEventListener("musicdeck:track-menu-open", anotherMenu);
+      document.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("musicdeck:navigation", navigate);
+      window.removeEventListener("musicdeck:track-menu-open", anotherMenu);
     };
   }, [triggerRef, menuId, mobile]);
-  useEffect(() => {
-    if (!choosing) return;
-    let cancelled = false; setLoading(true); setError("");
-    getPlaylists().then((items) => { if (!cancelled) setDestinations(items); })
-      .catch((failure: unknown) => { if (!cancelled) setError(failure instanceof Error ? failure.message : "Could not load playlists."); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [choosing, attempt]);
-  function keyDown(event: KeyboardEvent) {
-    if (!mobile && event.key === "Escape") {
-      event.preventDefault(); event.stopPropagation(); close.current?.(); triggerRef?.current?.focus({ preventScroll: true }); return;
-    }
-    if (!mobile && event.key === "Tab") { close.current?.(); return; }
-    if (event.target instanceof Element && event.target.closest("input,select,textarea")) return;
-    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"], [role="menuitemcheckbox"]'))
-      .filter((item) => !item.disabled && item.getAttribute("aria-disabled") !== "true");
-    if (!items.length || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    const index = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-      : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-    items[next]?.focus({ preventScroll: true });
-  }
-  async function run(name: TrackActionName, playlistId?: string, event?: MouseEvent<HTMLButtonElement>) {
-    if (operation.current || actionsDisabled) return;
-    operation.current = true; lastFailure.current = ""; setBusy(true); setError(""); setNotice(""); report.current?.("");
-    try {
-      const selected = resolveTargets ? await resolveTargets() : targets || [song];
-      if (!active.current) return;
-      // Legacy standalone rows can still supply device-download callbacks. Collection rows always use the controller.
-      if (!batch && !resolveTargets && name === "downloadSelected" && onOfflineDownload && actions.allLibrary && event) await onOfflineDownload(event);
-      else if (!batch && !resolveTargets && name === "addToQueue" && onAddToQueue) await onAddToQueue(song);
-      else if (!batch && !resolveTargets && name === "downloadSelected" && onSpotdlDownload && !actions.allLibrary) await onSpotdlDownload(song);
-      else {
-        const result = await actions.execute(name, selected, playlistId);
-        if (active.current) setNotice(result.queued || result.imported ? [result.queued ? `${result.queued} device downloads queued.` : "",
-          result.imported ? `${result.imported} server imports queued. Save to your device after import finishes.` : ""].filter(Boolean).join(" ")
-          : name === "saveForLater" ? "Saved for later. Library tracks are in the Saved for Later playlist; discoveries are in Saved." : `${result.completed} ${result.completed === 1 ? "track" : "tracks"} updated.`);
-      }
-      if (active.current && !["downloadSelected", "toggleFavorite", "saveForLater"].includes(name)) {
-        close.current?.(); triggerRef?.current?.focus({ preventScroll: true });
-      }
-    } catch (failure) {
-      const message = failure instanceof Error ? failure.message : "The action failed. Please retry.";
-      lastFailure.current = message;
-      if (active.current) setError(message); else report.current?.(message);
-    } finally { operation.current = false; if (active.current) setBusy(false); }
-  }
-  const disabled = actionsDisabled || busy || Boolean(actions.busy);
-  const unresolved = Boolean(resolveTargets) && (!targets?.length || count > targets.length);
-  const mayBeLibrary = unresolved && actions.tracks.every(isLibraryActionTrack);
-  const libraryOnly = actions.allLibrary || mayBeLibrary;
-  const downloadLabel = batch || unresolved ? "Download Selected" : offlineStatus === "downloading" ? "Downloading to Device"
-    : actions.allLibrary ? offlineStatus === "needs-redownload" ? "Re-download to Device" : "Download to Device" : "Download via spotDL";
-  const quality = downloadQualityLabel(downloadQuality);
-  function item(name: TrackActionName, label: string, icon: string, hint: string, unavailable = false) {
-    return <button type="button" role="menuitem" className="playlist-menu-item track-context-menu-item" disabled={disabled || unavailable}
-      aria-label={label} aria-describedby={`${menuId}-${name}-hint`}
-      onClick={(event) => { void run(name, undefined, event); }}>
-      <span className="track-context-menu-icon" aria-hidden="true">{icon}</span><span className="track-context-menu-copy"><span>{label}</span><small id={`${menuId}-${name}-hint`}>{hint}</small></span>
-    </button>;
-  }
-  const actionLabel = batch ? `Actions for ${count} selected tracks` : `Actions for ${song.title || "track"}`;
-  const messages = <>
-    {(error || actions.error) && <p role="alert" className="track-context-menu-error">{error || actions.error}</p>}
-    {notice && <p role="status" className="track-action-notice">{notice}</p>}
-  </>;
-  const secondary = <>
-    {item("hideFromRecommendations", "Hide from recommendations", "⊘", "Stop suggesting these tracks")}
-    {item("downloadSelected", downloadLabel, "↓", offlineError || (offlineStatus === "needs-redownload" ? "Offline copy is missing or damaged"
-      : actions.allLibrary ? offlineStatus === "downloaded" ? "Downloaded" : quality : "External tracks import to your server; library tracks save on this device"),
-      (!actions.canDownload && !mayBeLibrary) || (!batch && ["downloaded", "downloading"].includes(offlineStatus || "")))}
-    {!batch && actions.allLibrary && item("startRadio", "Start radio", "◉", "Play a station based on this track")}
-    {!batch && <RecommendationMenuItems song={song} onRequestClose={onRequestClose} excludeHide disabled={disabled} allowRadio={actions.allLibrary} />}
-    {!batch && !unresolved && <TrackTasteOption tracks={[song]} disabled={disabled} />}
-    {children && <><div className="track-context-menu-divider" aria-hidden="true" />{children}</>}
-    {!batch && deletion?.canDelete && actions.allLibrary && <button type="button" role="menuitem" disabled={disabled} className="playlist-menu-item server-delete-menu-item"
-      onClick={() => { deletion.openTrack(song); close.current?.(); }}>Delete from Server</button>}
-  </>;
-  const saveForLater = item("saveForLater", "Save for Later", "◷", "Library tracks go to Saved for Later; discoveries stay in Saved");
 
-  function doneSelecting() {
-    onDoneSelecting?.();
+  useLayoutEffect(() => {
+    if (picker === "quick" && (mobile || keepPickerOpen.current)) {
+      pickerBody.current?.parentElement?.querySelector<HTMLElement>("[data-track-picker-back]")?.focus({ preventScroll: true });
+    }
+    if (!picker && restorePickerFocus.current) {
+      restorePickerFocus.current = false;
+      body.current?.querySelector<HTMLElement>(PLAYLIST_TRIGGER)?.focus({ preventScroll: true });
+    }
+    if (pickerBody.current) pickerBody.current.scrollTop = 0;
+  }, [mobile, picker]);
+
+  function dismiss() {
     close.current?.();
     triggerRef?.current?.focus({ preventScroll: true });
   }
 
-  if (mobile) {
-    const artist = toArtistRouteIdFromApiId(song.artistCredits?.find(({ id }) => id)?.id || song.artistId || song.metadata?.artistId);
-    const album = toTrackAlbumRouteId(song);
-    return <MobileTrackActionSheet label={actionLabel} title={batch ? `${count} selected tracks` : "Track actions"}
-      subtitle={batch ? undefined : song.title} triggerRef={triggerRef}
-      onClose={() => close.current?.()} choosing={choosing} onChoose={(open) => { setChoosing(open); setError(""); }}
-      destinations={destinations} loading={loading} error={error} disabled={disabled}
-      onRetry={() => setAttempt((value) => value + 1)} onAdd={(id) => { void run("addToPlaylist", id); }}
-      messages={messages}>
-      <button type="button" className="track-sheet-action" disabled={disabled} onClick={() => { void run("playNext"); }}>Play next</button>
-      <button type="button" className="track-sheet-action" disabled={disabled} onClick={() => { void run("addToQueue"); }}>Add to queue</button>
-      <button type="button" className="track-sheet-action" data-open-playlist-picker="" disabled={disabled || !libraryOnly}
-        onClick={() => setChoosing(true)}>Add to playlist</button>
-      <button type="button" className="track-sheet-action" disabled={disabled || !libraryOnly}
-        onClick={() => { void run("toggleFavorite"); }}>
-        {batch || unresolved ? "Toggle favorites" : actions.allFavorite ? "Unlike" : "Like"}
-      </button>
-      {!batch && artist && <Link className="track-sheet-action" onClick={onRequestClose}
-        to={`/artist/${encodeURIComponent(artist)}`}>Go to artist</Link>}
-      {!batch && album && <Link className="track-sheet-action" onClick={onRequestClose}
-        to={`/album/${encodeURIComponent(album)}`}>Go to album</Link>}
-      <details className="track-sheet-more">
-        <summary>More actions</summary>
-        <div role="menu" aria-label="More track actions" onKeyDown={keyDown}>
-          {saveForLater}
-          {secondary}
-        </div>
-      </details>
-      {onDoneSelecting && <button type="button" className="track-sheet-action" data-done-selecting="" disabled={disabled} onClick={doneSelecting}>Done selecting</button>}
-    </MobileTrackActionSheet>;
+  function leavePicker() {
+    if (operation.current) return;
+    clearTimeout(openTimer.current);
+    clearTimeout(closeTimer.current);
+    setError("");
+    lastFailure.current = "";
+    if (picker === "quick") {
+      keepPickerOpen.current = false;
+      restorePickerFocus.current = true;
+    }
+    setPicker(picker === "quick" ? null : "quick");
   }
 
-  return createPortal(<div ref={menu} role="menu" className="glass-dropdown playlist-menu track-context-menu track-context-menu-portal universal-track-context-menu"
-    data-track-selection-menu="" aria-label={actionLabel}
-    aria-busy={disabled || undefined} style={position} onKeyDown={keyDown}
+  function openPicker() {
+    clearTimeout(openTimer.current);
+    clearTimeout(closeTimer.current);
+    keepPickerOpen.current = true;
+    if (picker === "quick") {
+      pickerBody.current?.parentElement?.querySelector<HTMLElement>("[data-track-picker-back]")?.focus({ preventScroll: true });
+    } else {
+      setPicker(current => current ?? "quick");
+    }
+  }
+
+  function hoverPlaylist(event: PointerEvent<HTMLButtonElement>) {
+    if (mobile || event.pointerType !== "mouse" || event.currentTarget.disabled) return;
+    clearTimeout(closeTimer.current);
+    clearTimeout(openTimer.current);
+    if (!picker) openTimer.current = setTimeout(() => setPicker(current => current ?? "quick"), HOVER_OPEN_MS);
+  }
+
+  function leaveHover(event: PointerEvent<HTMLElement>) {
+    if (mobile || event.pointerType !== "mouse") return;
+    clearTimeout(openTimer.current);
+    clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => {
+      if (keepPickerOpen.current || operation.current || flyout.current?.contains(document.activeElement)) return;
+      setPicker(null);
+    }, HOVER_CLOSE_MS);
+  }
+
+  function keyDown(event: KeyboardEvent) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (event.key === "Escape" || (event.key === "ArrowLeft" && picker && !target?.closest("input"))) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (picker) leavePicker();
+      else dismiss();
+      return;
+    }
+    if (event.key === "Tab" && !picker) { dismiss(); return; }
+    if (event.key === "ArrowRight" && target?.closest(`${PLAYLIST_TRIGGER}:not(:disabled)`)) {
+      event.preventDefault();
+      openPicker();
+      return;
+    }
+    if (target?.closest("input,select,textarea")) return;
+    const panel = target?.closest("[data-track-selection-menu]");
+    if (!panel) return;
+    const entries = Array.from(panel.querySelectorAll<HTMLElement>('[data-track-menu-item], [role="menuitem"], [role="menuitemcheckbox"]'))
+      .filter(item => !item.matches(':disabled, [aria-disabled="true"]'));
+    if (!entries.length || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const index = entries.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "Home" || (event.key === "ArrowDown" && index < 0) ? 0
+      : event.key === "End" || (event.key === "ArrowUp" && index < 0) ? entries.length - 1
+      : (index + (event.key === "ArrowDown" ? 1 : -1) + entries.length) % entries.length;
+    entries[next].focus();
+  }
+
+  function complete(message: string) {
+    notifyTrackAction(message);
+    if (active.current) dismiss();
+  }
+
+  async function run(name: TrackActionName, event?: MouseEvent<HTMLButtonElement>,
+    destination?: string | { name: string } | PlaylistRemoval, successMessage?: string) {
+    if (operation.current || actionsDisabled) return false;
+    operation.current = true;
+    lastFailure.current = "";
+    setBusy(true);
+    setError("");
+    report.current?.("");
+    try {
+      const selected = resolveTargets ? await resolveTargets() : targets || [song];
+      if (!active.current) return false;
+      // Standalone downloads still use their source-specific callbacks.
+      if (!batch && !resolveTargets && name === "downloadSelected" && onOfflineDownload && actions.allLibrary && event) await onOfflineDownload(event);
+      else if (!batch && !resolveTargets && name === "addToQueue" && onAddToQueue) await onAddToQueue(song);
+      else if (!batch && !resolveTargets && name === "downloadSelected" && onSpotdlDownload && !actions.allLibrary) await onSpotdlDownload(song);
+      else {
+        const result = await actions.execute(name, selected, destination);
+        if (result.queued || result.imported) successMessage = [
+          result.queued ? `${result.queued} device downloads queued.` : "",
+          result.imported ? `${result.imported} server imports queued.` : "",
+        ].filter(Boolean).join(" ");
+      }
+      complete(successMessage || EDIT_ACTIONS[name] || "Playlist updated.");
+      return true;
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : "The action failed. Please retry.";
+      lastFailure.current = message;
+      if (active.current) setError(message);
+      else report.current?.(message);
+      return false;
+    } finally {
+      operation.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  const disabled = actionsDisabled || busy || Boolean(actions.busy);
+  const unresolved = Boolean(resolveTargets) && (!targets?.length || count > targets.length);
+  const mayBeLibrary = unresolved && actions.tracks.every(isLibraryActionTrack);
+  const libraryOnly = actions.allLibrary || mayBeLibrary;
+  const downloadLabel = batch || unresolved ? "Download Selected" : offlineStatus === "queued" ? "Queued for Download"
+    : offlineStatus === "downloading" ? "Downloading to Device"
+    : actions.allLibrary ? offlineStatus === "needs-redownload" ? "Re-download to Device" : offlineStatus === "downloaded" ? "Downloaded to Device"
+      : "Download to Device" : "Download via spotDL";
+  const actionRole = mobile ? undefined : "menuitem";
+  const actionLabel = batch ? `Actions for ${count} selected tracks` : `Actions for ${song.title || "track"}`;
+  const pickerLabel = picker === "new" ? "New playlist" : picker === "all" ? "Choose playlist" : "Add to playlist";
+  const artist = !batch && mobile && toArtistRouteIdFromApiId(song.artistCredits?.find(({ id }) => id)?.id || song.artistId || song.metadata?.artistId);
+  const album = !batch && mobile && toTrackAlbumRouteId(song);
+  const doneSelecting = onDoneSelecting && <TrackMenuItem role={actionRole} label="Done selecting" icon="check" data-done-selecting=""
+    disabled={disabled} onClick={() => { onDoneSelecting(); dismiss(); }} />;
+
+  function item(name: TrackActionName, label: string, icon: TrackMenuIconName, hint: string, unavailable = false) {
+    return <TrackMenuItem role={actionRole} label={label} icon={icon} hint={hint} disabled={disabled || unavailable}
+      onClick={(event) => { void run(name, event); }} />;
+  }
+
+  const divider = <div className="track-context-menu-divider" role={actionRole ? "separator" : undefined} aria-hidden="true" />;
+  const pickerContent = picker && <>
+    <header className="track-menu-header">
+      <button type="button" className="track-menu-header-button" aria-label="Back" data-track-picker-back=""
+        disabled={busy} onClick={leavePicker}><TrackMenuIcon name="back" /></button>
+      <div><strong>{pickerLabel}</strong></div>
+      {busy && <span className="track-menu-progress" role="status">Saving…</span>}
+      {mobile && <button type="button" className="track-menu-header-button" aria-label="Close track actions"
+        onClick={dismiss}><TrackMenuIcon name="close" /></button>}
+    </header>
+    <div ref={pickerBody} className="track-menu-body">
+      <TrackPlaylistPicker key={`${owner}:${String(song.id)}`} view={picker} onView={view => {
+        keepPickerOpen.current = true;
+        setPicker(view);
+      }} trackId={String(song.id)} batch={batch || unresolved} busy={disabled} owner={owner}
+        onSelect={(playlist, removal) => run(removal ? "removeFromPlaylist" : "addToPlaylist", undefined, removal ?? String(playlist.id),
+          `${removal ? "Removed from" : "Added to"} ${playlist.name || "playlist"}.`)}
+        onCreate={(name) => { void run("createPlaylistAndAdd", undefined, { name }, `Added to ${name}.`); }} />
+      {error && <p role="alert" className="track-context-menu-error">{error}</p>}
+    </div>
+  </>;
+
+  const actionsContent = <>
+    {(mobile || batch) && <header className="track-menu-header">
+      <div>
+        <strong>{batch ? `${count} selected tracks` : "Track actions"}</strong>
+        {mobile && !batch && <p title={song.title}>{song.title}</p>}
+      </div>
+      {busy && !picker && <span className="track-menu-progress" role="status">Saving…</span>}
+      {mobile && <button type="button" className="track-menu-header-button" aria-label="Close track actions"
+        onClick={dismiss}><TrackMenuIcon name="close" /></button>}
+    </header>}
+    <div ref={body} className="track-menu-body">
+      {item("playNext", "Play next", "next", "Play after the current track")}
+      {item("addToQueue", "Add to queue", "queue", "Play after your current queue")}
+      {libraryOnly && <TrackMenuItem role={actionRole} label="Add to playlist" icon="playlist" trailing="chevron"
+        data-open-playlist-picker="" aria-haspopup="dialog" aria-expanded={Boolean(picker)}
+        aria-controls={!mobile && picker ? `${menuId}-playlist-picker` : undefined}
+        disabled={disabled || !owner} onClick={openPicker} onPointerEnter={hoverPlaylist} onPointerLeave={leaveHover} />}
+      {mobile && doneSelecting}
+      {divider}
+      {libraryOnly && <TrackMenuItem role={mobile ? undefined : batch || unresolved ? "menuitem" : "menuitemcheckbox"}
+        aria-checked={mobile || batch || unresolved ? undefined : actions.allFavorite}
+        aria-pressed={mobile && !batch && !unresolved ? actions.allFavorite : undefined}
+        label={batch || unresolved ? "Toggle favorites" : actions.allFavorite ? "Remove from Liked Songs" : "Save to Liked Songs"}
+        icon="heart" trailing={actions.allFavorite && !batch ? "check" : undefined} disabled={disabled}
+        onClick={() => { void run("toggleFavorite"); }} />}
+      {item("saveForLater", "Save for Later", "bookmark", "Library tracks go to Saved for Later; discoveries stay in Saved")}
+      {item("downloadSelected", downloadLabel, "download", offlineError || (offlineStatus === "needs-redownload" ? "Offline copy is missing or damaged"
+        : actions.allLibrary ? downloadQualityLabel(downloadQuality) : "Import this track to your server"),
+        (!actions.canDownload && !mayBeLibrary) || (!batch && ["downloaded", "downloading", "queued"].includes(offlineStatus || "")))}
+      {!batch && actions.allLibrary && item("startRadio", "Start radio", "radio", "Start playing a station based on this track")}
+      {artist && <Link className="playlist-menu-item track-context-menu-item" onClick={dismiss} to={`/artist/${encodeURIComponent(artist)}`}>
+        <TrackMenuIcon name="artist" /><span className="track-context-menu-label">Go to artist</span></Link>}
+      {album && <Link className="playlist-menu-item track-context-menu-item" onClick={dismiss} to={`/album/${encodeURIComponent(album)}`}>
+        <TrackMenuIcon name="album" /><span className="track-context-menu-label">Go to album</span></Link>}
+      {divider}
+      {item("hideFromRecommendations", "Hide from recommendations", "hide", "Stop suggesting this track")}
+      {!batch && <RecommendationMenuItems song={song} onComplete={complete} excludeHide disabled={disabled}
+        allowRadio={actions.allLibrary} menu={!mobile} />}
+      {!batch && !unresolved && <TrackTasteOption tracks={[song]} disabled={disabled} menu={!mobile} onComplete={complete} />}
+      {(children || (!mobile && doneSelecting) || (!batch && deletion?.canDelete && actions.allLibrary)) && divider}
+      {children}
+      {!batch && deletion?.canDelete && actions.allLibrary && <TrackMenuItem role={actionRole} label="Delete from Server"
+        className="server-delete-menu-item" icon="delete" disabled={disabled} onClick={() => { deletion.openTrack(song); close.current?.(); }} />}
+      {!mobile && doneSelecting}
+      {busy && !mobile && !picker && !batch && <span className="sr-only" role="status">Updating…</span>}
+      {!picker && (error || actions.error) && <p role="alert" className="track-context-menu-error">{error || actions.error}</p>}
+    </div>
+  </>;
+
+  if (mobile) return <MobileTrackActionSheet label={picker ? pickerLabel : actionLabel} triggerRef={triggerRef}
+    onClose={dismiss} onCancel={picker ? leavePicker : dismiss}>{picker ? pickerContent : actionsContent}</MobileTrackActionSheet>;
+
+  const panelClass = "glass-dropdown playlist-menu track-context-menu track-context-menu-portal universal-track-context-menu";
+  return createPortal(<div ref={overlays} className="track-menu-overlays" onKeyDown={keyDown}
+    onBlur={(event) => {
+      if (picker && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)
+        && !triggerRef?.current?.contains(event.relatedTarget)) close.current?.();
+    }}
     onClick={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()}
     onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
-    <div className="playlist-menu-title">{batch ? `${count} selected tracks` : "Track actions"}</div>
-    {item("addToQueue", "Add to Queue", "≡", "Play after your current queue")}
-    {item("playNext", "Play Next", "↳", "Keep the selected track order")}
-    <button type="button" role="menuitem" className="playlist-menu-item track-context-menu-item" disabled={disabled || !libraryOnly}
-      aria-label="Add to Playlist..." aria-describedby={`${menuId}-playlist-hint`}
-      aria-expanded={choosing} onClick={() => setChoosing(!choosing)}><span className="track-context-menu-icon" aria-hidden="true">＋</span>
-      <span className="track-context-menu-copy"><span>Add to Playlist…</span><small id={`${menuId}-playlist-hint`}>{libraryOnly ? "Choose a destination playlist" : "Import to your library first"}</small></span></button>
-    {choosing && <div role="group" aria-label="Destination playlist">
-      {loading ? <p role="status" className="playlist-menu-empty">Loading playlists…</p> : destinations.length ? destinations.map((playlist) =>
-        <button key={playlist.id} type="button" role="menuitem" disabled={disabled} className="playlist-menu-item"
-          onClick={() => { void run("addToPlaylist", String(playlist.id)); }}>{playlist.name || "Untitled playlist"}</button>)
-        : <p className="playlist-menu-empty">No playlists yet. Create a playlist first.</p>}
-      {error && <button type="button" role="menuitem" className="playlist-menu-item" disabled={disabled} onClick={() => setAttempt(attempt + 1)}>Retry playlists</button>}
-    </div>}
-    {item("saveForLater", "Save for Later", "◇", "Library tracks go to Saved for Later; discoveries stay in Saved")}
-    <div className="track-context-menu-divider" aria-hidden="true" />
-    <button type="button" role={batch || unresolved ? "menuitem" : "menuitemcheckbox"} className="playlist-menu-item track-context-menu-item" aria-checked={batch || unresolved ? undefined : actions.allFavorite}
-      disabled={disabled || !libraryOnly} onClick={() => { void run("toggleFavorite"); }}>
-      <span className="track-context-menu-icon" aria-hidden="true">{actions.allFavorite ? "♥" : "♡"}</span>
-      <span className="track-context-menu-copy"><span>{batch || unresolved ? "Toggle Favorites" : actions.allFavorite ? "Remove from Liked Songs" : "Save to Liked Songs"}</span><small>{libraryOnly ? "Like tracks" : "Available after the track is in your library"}</small></span></button>
-    {secondary}
-    {onDoneSelecting && <button type="button" role="menuitem" className="playlist-menu-item" disabled={disabled} onClick={doneSelecting}>Done selecting</button>}
-    {messages}
+    <div ref={menu} role="menu" aria-label={actionLabel} className={panelClass}
+      data-track-selection-menu="" aria-busy={(busy && !picker) || undefined}>{actionsContent}</div>
+    {picker && <div ref={flyout} id={`${menuId}-playlist-picker`} role="dialog" aria-label={pickerLabel}
+      className={`${panelClass} track-playlist-flyout`} data-track-selection-menu="" aria-busy={busy || undefined}
+      onPointerEnter={() => clearTimeout(closeTimer.current)} onPointerLeave={leaveHover}>{pickerContent}</div>}
   </div>, document.body);
 }

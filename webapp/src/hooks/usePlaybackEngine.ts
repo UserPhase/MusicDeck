@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { PlaybackEngine } from "../services/audio/PlaybackEngine";
 import type { PlaybackEngineOptions } from "../services/audio/PlaybackEngine";
+import { createAndroidAudioOutput } from "../services/audio/AndroidAudioOutput";
 
 /**
  * Creates one PlaybackEngine per mounted owner and destroys it (audio nodes,
@@ -13,7 +14,7 @@ export function usePlaybackEngine(options: PlaybackEngineOptions = {}): Playback
   const { transitionMode, crossfadeSeconds, crossfadeCurve, volume, albumAware } = options;
 
   useEffect(() => {
-    const instance = new PlaybackEngine(initialOptions.current);
+    const instance = new PlaybackEngine({ ...initialOptions.current, nativeOutput: createAndroidAudioOutput() });
     setEngine(instance);
     return () => {
       instance.destroy();

@@ -6,6 +6,7 @@
 //! - `GET /api/public/config`: Unauthenticated endpoint returning `{ "appName": "MusicDeck" }`
 //!   (or the custom persisted `branding.appName` value) so the login screen and document
 //!   title render the instance brand before authentication, without exposing any secrets.
+//! - `GET /api/admin/config`: Admin-only endpoint returning the configured public URL.
 //! - `PATCH /api/admin/config`: Admin-only endpoint updating `branding.appName` after
 //!   validating that `appName` is a non-empty string of `1..=40` characters after trimming
 //!   and contains no ASCII control characters (`0x00..=0x1F` or `0x7F`).
@@ -16,7 +17,8 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::get;
+use serde::Serialize;
 
 use crate::auth::RequireAdmin;
 use crate::domain::settings::{
@@ -30,7 +32,10 @@ use crate::state::AppState;
 pub fn config_routes() -> Router<AppState> {
     Router::new()
         .route("/api/public/config", get(get_public_config))
-        .route("/api/admin/config", patch(patch_admin_config))
+        .route(
+            "/api/admin/config",
+            get(get_admin_config).patch(patch_admin_config),
+        )
 }
 
 /// `GET /api/public/config` (unauthenticated)
@@ -40,6 +45,21 @@ async fn get_public_config(State(state): State<AppState>) -> Json<PublicAppConfi
     } else {
         Json(PublicAppConfig::default())
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminConfig {
+    public_url: String,
+}
+
+async fn get_admin_config(
+    State(state): State<AppState>,
+    _admin: RequireAdmin,
+) -> Json<AdminConfig> {
+    Json(AdminConfig {
+        public_url: state.config().network.public_url.clone(),
+    })
 }
 
 /// `PATCH /api/admin/config` (admin only)

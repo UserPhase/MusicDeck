@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { useBranding } from "../context/BrandingContext";
 import BrandMark from "../components/BrandMark";
@@ -168,7 +168,10 @@ function Login({ redirectTo } = {}) {
           {loading ? "Signing in..." : "Sign in"}
         </button>
 
-        {isAndroidTauriRuntime() && <a className="login-change-server" href={ANDROID_CONNECTION_URL}>Change server</a>}
+        {isAndroidTauriRuntime() && <>
+          <Link className="login-change-server" to="/downloads">Open downloads</Link>
+          <a className="login-change-server" href={ANDROID_CONNECTION_URL}>Change server</a>
+        </>}
 
         {isDesktop && (
           <div

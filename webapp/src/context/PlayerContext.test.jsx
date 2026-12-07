@@ -52,6 +52,7 @@ global.structuredClone = require("vm").runInThisContext("structuredClone");
 
 
 jest.mock("../api/musicdeck", () => ({
+  getCoverUrl: (id, size) => id ? `/api/artwork/${encodeURIComponent(id)}?size=${size}` : null,
   getCurrentSession: jest.fn(),
   request: jest.fn(),
   getRecentlyPlayed: jest.fn(),

@@ -136,10 +136,6 @@
 .detail-secondary-action:hover { background: var(--nav-hover); color: var(--text); transform: scale(1.04); }
 .detail-secondary-action.is-active { color: var(--accent-text); }
 .collection-download-action:disabled { cursor: default; opacity: 0.45; }
-.collection-download-action.is-active { opacity: 1; }
-.collection-download-progress { position: relative; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; background: conic-gradient(var(--accent) var(--collection-progress), rgb(var(--tint-rgb) / 12%) 0); }
-.collection-download-progress::after { content: ""; position: absolute; inset: 3px; border-radius: inherit; background: var(--bg-chrome); }
-.collection-download-progress > span { position: relative; z-index: 1; width: 4px; height: 4px; border-radius: 50%; background: var(--accent); }
 .liked-action { width: 40px; height: 40px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 50%; background: var(--card); color: var(--text-secondary); font-size: 18px; transition: background 0.15s ease, color 0.15s ease; }
 .liked-action:hover { background: var(--card-hover); color: var(--text); }
 .playlist-options { position: relative; display: flex; }
@@ -203,6 +199,8 @@
 .unified-album { min-width: 0; margin: calc(-1 * var(--space-2)); padding: var(--space-2); border-radius: var(--radius-lg); color: var(--text); text-decoration: none; opacity: .74; filter: grayscale(.35); transition: background var(--transition-base), transform var(--transition-base), opacity var(--transition-base), filter var(--transition-base); }
 .unified-album-cover { position: relative; display: grid; min-height: 10.5rem; place-items: center; overflow: hidden; border: 1px dashed color-mix(in srgb, var(--accent) 50%, var(--border)); border-radius: var(--radius-md); background: var(--placeholder-surface); }
 .unified-album-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.artist-album-row { --shelf-min: 10.5rem; --shelf-visible: 6; }
+.artist-album-row .unified-album-cover { min-height: 0; aspect-ratio: 1; }
 .unified-album:hover, .unified-album:focus-visible, .unified-album:focus-within { background: var(--card-hover); transform: translateY(-2px); opacity: 1; filter: none; }
 .unified-album-import { position: absolute; right: .65rem; bottom: .65rem; display: grid; place-items: center; width: 2.5rem; height: 2.5rem; border: 0; border-radius: 50%; background: var(--accent); color: var(--bg-app); cursor: pointer; box-shadow: 0 .4rem 1.2rem rgb(0 0 0 / 35%); }
 .unified-album > strong, .unified-album > span, .unified-album > small { display: block; margin-top: var(--space-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -485,8 +483,6 @@
 .settings-cache-button:disabled { cursor: wait; opacity: 0.65; }
 .settings-cache-button:focus-visible { outline: 2px solid var(--danger); outline-offset: 3px; }
 .settings-cache-message { margin: var(--space-2) 0 0; color: var(--accent-hover); font-size: 11px; }
-.settings-backup-row { align-items: center; }
-.settings-backup-actions { display: flex; align-items: center; gap: var(--space-2); flex: none; }
 .settings-import-button { display: inline-flex; align-items: center; }
 .settings-import-button input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .settings-section-placeholder { opacity: 0.72; }

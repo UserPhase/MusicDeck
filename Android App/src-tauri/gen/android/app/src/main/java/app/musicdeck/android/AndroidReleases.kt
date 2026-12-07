@@ -6,12 +6,12 @@ import org.json.JSONArray
 
 internal const val ANDROID_RELEASES_URL = "https://github.com/UserPhase/MusicDeck/releases"
 private const val RELEASES_API = "https://api.github.com/repos/UserPhase/MusicDeck/releases?per_page=100"
-private val VERSION = Regex("""(\d+)\.(\d+)\.(\d+)""")
+private val VERSION = Regex("""(\d+)\.(\d+)\.(\d+)(-preview)?""")
 private val SHA256 = Regex("""sha256:([0-9a-f]{64})""", RegexOption.IGNORE_CASE)
 private val ABI_FLAVORS = mapOf("arm64-v8a" to "arm64", "armeabi-v7a" to "arm", "x86_64" to "x86_64", "x86" to "x86")
 
-private data class Version(val major: Int, val minor: Int, val patch: Int) : Comparable<Version> {
-    override fun compareTo(other: Version): Int = compareValuesBy(this, other, Version::major, Version::minor, Version::patch)
+private data class Version(val major: Int, val minor: Int, val patch: Int, val stable: Boolean) : Comparable<Version> {
+    override fun compareTo(other: Version): Int = compareValuesBy(this, other, Version::major, Version::minor, Version::patch, Version::stable)
 
     companion object {
         fun parse(value: String): Version? {
@@ -19,7 +19,7 @@ private data class Version(val major: Int, val minor: Int, val patch: Int) : Com
             val major = match.groupValues[1].toIntOrNull() ?: return null
             val minor = match.groupValues[2].toIntOrNull() ?: return null
             val patch = match.groupValues[3].toIntOrNull() ?: return null
-            return Version(major, minor, patch)
+            return Version(major, minor, patch, match.groupValues[4].isEmpty())
         }
     }
 }
@@ -33,14 +33,14 @@ internal data class AndroidApk(val url: URI, val size: Long, val sha256: String)
 internal fun findAndroidUpdate(
     installedVersion: String, releases: JSONArray, abis: List<String>, buildType: String,
 ): AndroidRelease? {
-    val installed = Version.parse(installedVersion.removeSuffix("-preview")) ?: return null
+    val installed = Version.parse(installedVersion) ?: return null
     if (buildType !in listOf("debug", "release")) return null
     val apkNames = (abis.mapNotNull(ABI_FLAVORS::get) + "universal").map { "app-$it-$buildType.apk" }
     val updates = (0 until releases.length()).asSequence().mapNotNull { index ->
         val release = releases.optJSONObject(index) ?: return@mapNotNull null
         val tag = release.optString("tag_name")
         if (release.optBoolean("draft") || !tag.startsWith("android-")) return@mapNotNull null
-        val version = Version.parse(tag.removePrefix("android-").removeSuffix("-preview")) ?: return@mapNotNull null
+        val version = Version.parse(tag.removePrefix("android-")) ?: return@mapNotNull null
         if (version <= installed) return@mapNotNull null
         val assets = release.optJSONArray("assets") ?: return@mapNotNull null
         val apk = (0 until assets.length()).asSequence().mapNotNull asset@{ assetIndex ->
@@ -56,7 +56,7 @@ internal fun findAndroidUpdate(
         }.minByOrNull { it.first }?.second ?: return@mapNotNull null
         version to AndroidRelease(tag, apk)
     }
-    return updates.maxWithOrNull(compareBy({ it.first }, { !it.second.tag.endsWith("-preview") }))?.second
+    return updates.maxByOrNull { it.first }?.second
 }
 
 internal fun checkForAndroidUpdate(installedVersion: String, abis: List<String>, buildType: String): AndroidRelease? {

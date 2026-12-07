@@ -8,7 +8,7 @@
   background: var(--main-surface);
   color: var(--text);
 }
-.android-connection form { display: grid; gap: 12px; width: min(100%, 25rem); }
+.android-connection :is(form, .android-connection-resume) { display: grid; gap: 12px; width: min(100%, 25rem); }
 .android-connection .brand-mark { justify-self: center; }
 .android-connection h1 { margin-block: 4px 12px; font-size: 1.65rem; }
 .android-connection input[type="url"] {

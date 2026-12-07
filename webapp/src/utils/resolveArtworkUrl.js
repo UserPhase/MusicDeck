@@ -1,6 +1,7 @@
 import { getCoverUrl } from "../api/musicdeck";
 import { isDefaultPlaceholder } from "./placeholderDetector";
 import { isBrowserIntegrationAllowed } from "../services/privacyPolicy";
+import { ALBUM_ARTWORK_LOOKUP_PATH, isExternalArtworkPath } from "../services/storage/cachePolicy";
 import { resolveDesktopApiUrl, stripDesktopApiOrigin } from "../services/desktop/desktopRuntime";
 
 function ownArtwork(entity, size) {
@@ -17,9 +18,17 @@ function ownArtwork(entity, size) {
     const valid = /^https?:\/\//i.test(relative) || (relative.startsWith("/") && !relative.startsWith("//"));
     if (!valid) return false;
     return isBrowserIntegrationAllowed("artwork") || (
-      relative.startsWith("/") && !relative.startsWith("//") && !relative.startsWith("/api/artwork/external/")
+      relative.startsWith("/") && !relative.startsWith("//") && !isExternalArtworkPath(relative.split("?")[0])
     );
   });
+}
+
+export function albumArtworkFallback(entity) {
+  const artist = entity?.artist || entity?.artistName;
+  const album = typeof entity?.album === "string" ? entity.album : entity?.album?.name || entity?.albumName || entity?.name;
+  if (typeof artist !== "string" || typeof album !== "string" || !artist.trim() || !album.trim() ||
+      /^unknown artist$/i.test(artist.trim()) || /^unknown album$/i.test(album.trim())) return null;
+  return `${ALBUM_ARTWORK_LOOKUP_PATH}?${new URLSearchParams({ artist: artist.trim(), album: album.trim() })}`;
 }
 
 /** Native IDs always use the authenticated proxy; URLs are never encoded as IDs. */
@@ -39,6 +48,7 @@ export function artworkCandidates(entity, size) {
   return [...new Set(candidates)].filter((url) => url && !blocked.has(stripDesktopApiOrigin(url).split("?")[0]));
 }
 
-export function resolveArtworkUrl(entity, size) {
-  return artworkCandidates(entity, size)[0] || null;
+export function resolveArtworkUrl(entity, size, accepts) {
+  const candidates = artworkCandidates(entity, size);
+  return (accepts ? candidates.find(accepts) : candidates[0]) || null;
 }

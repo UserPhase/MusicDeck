@@ -43,8 +43,13 @@ export async function getPlaylistRecommendations(playlistId, source = "library",
  */
 
 
-export async function getPlaylists() {
-  return fetchPlaylists();
+export async function getPlaylists(signal) {
+  return fetchPlaylists(signal);
+}
+
+export async function getPinnedPlaylists(signal) {
+  const { playlists = [] } = await request("/api/v1/playlist-organization", { signal, cache: "no-store" });
+  return playlists.filter((playlist) => playlist.pinned).sort((a, b) => (a.pinPosition ?? 0) - (b.pinPosition ?? 0));
 }
 
 export async function getRecentlyPlayedPlaylists(signal) {
@@ -53,8 +58,8 @@ export async function getRecentlyPlayedPlaylists(signal) {
 }
 
 
-export async function getPlaylist(playlistId, signal) {
-  return fetchPlaylist(playlistId, signal);
+export async function getPlaylist(playlistId, signal, options) {
+  return fetchPlaylist(playlistId, signal, options);
 }
 
 export async function updatePlaylist(playlistId, updates) {

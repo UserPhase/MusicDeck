@@ -37,13 +37,14 @@
 .activity-trends { margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--border); }
 .activity-trends header { display: flex; justify-content: space-between; gap: 12px; }
 .activity-trends h3 { font-size: 12px; font-weight: 500; margin: 12px 0; }
-.activity-chart { display: flex; gap: 5px; height: 156px; overflow-x: auto; padding: 12px 0 4px; }
+.activity-chart { display: flex; gap: 5px; height: 156px; padding: 12px 0 4px; }
 .activity-chart-column { flex: 1; min-width: 22px; max-width: 64px; display: flex; flex-direction: column; gap: 7px; }
 .activity-chart-bar-space { height: 110px; display: flex; align-items: flex-end; }
 .activity-chart-bar { width: 100%; border-radius: 3px 3px 0 0; background: var(--accent); opacity: .72; }
 .activity-chart-column:hover .activity-chart-bar { opacity: 1; }
 .activity-chart-column small { font-size: 9px; text-align: center; color: var(--text-muted); }
 .activity-trends-bottom { display: grid; grid-template-columns: 2fr 1fr; gap: 36px; margin-top: 20px; }
+.activity-trends-bottom > section { min-width: 0; }
 .activity-active-days { list-style: none; padding: 0; margin: 0; }
 .activity-active-days li { display: flex; gap: 12px; align-items: baseline; padding: 7px 0; font-size: 11px; border-bottom: 1px solid var(--border); }
 .activity-active-days span { flex: 1; }

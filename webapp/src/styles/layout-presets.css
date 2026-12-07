@@ -191,10 +191,6 @@
   [data-apple-layout] .main :is(.home-continue .home-continue-grid, .home-discovery-split, .home-deep-cuts, .recent-list) {
     grid-template-columns: minmax(0, 1fr);
   }
-  [data-apple-layout] .main [aria-labelledby="recent-albums-title"] > .explore-album-row {
-    grid-auto-flow: row;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 9rem), 1fr));
-  }
 }
 
 .app-layout--docked {

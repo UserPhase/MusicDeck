@@ -4,12 +4,14 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import AdminUsers from "../../pages/admin/AdminUsers";
 import {
   createUser,
+  getAdminConfig,
   getUsers,
 } from "../../api/musicdeck";
 
 
 jest.mock("../../api/musicdeck", () => ({
   createUser: jest.fn(),
+  getAdminConfig: jest.fn(),
   getUsers: jest.fn(),
 }));
 
@@ -97,6 +99,31 @@ describe("Users page", () => {
 
     expect(screen.getAllByText("listener")).toHaveLength(1);
     expect(screen.getAllByText("disabledlistener")).toHaveLength(1);
+  });
+
+  test("shares the configured public URL instead of the current admin address", async () => {
+    const publicUrl = "https://musicdeck.example.ts.net";
+    getAdminConfig.mockResolvedValue({ publicUrl });
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+    try {
+      renderUsers();
+      fireEvent.click(await screen.findByRole("button", { name: "Share server link" }));
+      expect(await screen.findByRole("textbox", { name: "Server link" })).toHaveValue(publicUrl);
+
+      fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+      expect(await screen.findByText("Server link copied.")).toBeInTheDocument();
+      expect(writeText).toHaveBeenCalledWith(publicUrl);
+
+      writeText.mockRejectedValueOnce(new Error("Clipboard denied"));
+      fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+      expect(await screen.findByText("Select and copy the server link above.")).toBeInTheDocument();
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else delete navigator.clipboard;
+    }
   });
 
   test("searches users by name", async () => {

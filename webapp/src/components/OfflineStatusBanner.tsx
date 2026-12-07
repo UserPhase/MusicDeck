@@ -1,4 +1,6 @@
 import { useSyncExternalStore } from "react";
+import { useAuth } from "../context/AuthContext";
+import { ANDROID_CONNECTION_URL, isAndroidTauriRuntime } from "../services/desktop/desktopRuntime";
 import "../styles/offline-storage.css";
 
 function subscribe(listener: () => void): () => void {
@@ -11,6 +13,17 @@ export function useOnlineStatus(): boolean {
 }
 export default function OfflineStatusBanner() {
   const online = useOnlineStatus();
+  const auth = useAuth();
+  const reconnecting = auth?.isReconnecting;
+  if (isAndroidTauriRuntime()) {
+    if (online && !reconnecting) return null;
+    return <aside className="offline-status-banner" role="status" aria-live="polite">
+      <span className="offline-status-dot" aria-hidden="true" />
+      <strong>{auth?.gatewayAccessBlocked ? "Gateway access blocked." : "Offline · Reconnecting…"}</strong>
+      <span>Saved music is available in <a href="/downloads">Downloads</a>.</span>
+      <a href={ANDROID_CONNECTION_URL}>Change server</a>
+    </aside>;
+  }
   if (online) return null;
   return <aside className="offline-status-banner" role="status" aria-live="polite">
     <span className="offline-status-dot" aria-hidden="true" />

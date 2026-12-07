@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, u
 import { readLocalQueue, writeLocalQueue, writeQueueCheckpoint, sanitizeQueueTrack, queueStorageError,
   type QueueCheckpoint, type QueueHead, type LocalQueue, type PersistedQueueEntry } from "../services/storage/QueueDatabase";
 import type { QueuePlaybackEngine } from "../services/audio/PlaybackEngine";
+import type { NativeQueueContext } from "../services/audio/AndroidAudioOutput";
 import type { EngineState, PlayableTrack } from "../services/audio/types";
 import { weightedShuffle } from "../utils/shuffle";
 import type { ShuffleTrack, SmartShuffleOptions } from "../utils/shuffle";
@@ -143,6 +144,7 @@ export type QueueAction<T extends QueueTrackLike> =
   | { type: "CANCEL_LOAD"; sequence: number }
   | { type: "STOP" }
   | { type: "ENGINE_STATE"; key: string | null; state: EngineState }
+  | { type: "ENGINE_NATIVE_SELECT"; key: string; state: EngineState; entry?: { track: object; index: number; unshuffledIndex?: number } }
   | { type: "ENGINE_TRACK_END"; key: string }
   | { type: "ENGINE_BUFFER_STALL"; key: string }
   | { type: "ENGINE_STREAM_RECOVERED"; key: string }
@@ -563,6 +565,25 @@ export function queueReducer<T extends QueueTrackLike>(
       return event ? withStatus(state, event) : state;
     }
 
+    case "ENGINE_NATIVE_SELECT": {
+      const retained = state.entries.findIndex(entry => entry.entryId === action.key);
+      let entries = state.entries;
+      let currentIndex = retained;
+      if (retained < 0) {
+        if (!action.entry || !("id" in action.entry.track)) return state;
+        // The player passed a removed occurrence before the edit reached Android.
+        currentIndex = Math.max(0, Math.min(action.entry.index, entries.length));
+        entries = [...entries.slice(0, currentIndex), {
+          entryId: action.key, track: action.entry.track as T, unshuffledIndex: action.entry.unshuffledIndex,
+        }, ...entries.slice(currentIndex)];
+      }
+      const status = action.state === "playing" ? "PLAYING"
+        : action.state === "transitioning" ? "TRANSITIONING" : action.state === "stalled" ? "STALLED"
+          : action.state === "loading" || action.state === "buffering" ? "BUFFERING" : "PAUSED";
+      return { ...state, entries, currentIndex, status, lastError: null, loadRequest: null,
+        revision: state.revision + (retained < 0 || currentIndex !== state.currentIndex ? 1 : 0) };
+    }
+
     case "ENGINE_TRACK_END": {
       if (!isCurrentKey(state, action.key)) return state;
       if (state.repeatOne) return loadIndex(state, state.entries, state.currentIndex);
@@ -636,6 +657,8 @@ export function queueReducer<T extends QueueTrackLike>(
 }
 
 export interface UseQueueStoreOptions<T extends QueueTrackLike> {
+  nativeOwner?: string | null;
+  nativeContext?: Omit<NativeQueueContext, "shuffleSeed">;
   /** Maps a queue entry to an engine track; `key` must be `entry.entryId`. */
   toPlayable: (entry: QueueEntry<T>) => PlayableTrack;
   restartThresholdSeconds?: number;
@@ -680,7 +703,7 @@ export interface QueueStore<T extends QueueTrackLike> {
   loadCurrent: (options?: { startAt?: number; autoplay?: boolean }) => void;
   waitForLoad: (sequence: number, signal?: AbortSignal, cancelOnAbort?: boolean) => Promise<void>;
   cancelPendingLoad: () => void;
-  stop: () => void;
+  stop: (accountChanged?: boolean) => void;
   play: () => void;
   pause: () => void;
   seek: (seconds: number) => void;
@@ -698,7 +721,8 @@ function playableFor<T extends QueueTrackLike>(
   toPlayable: (entry: QueueEntry<T>) => PlayableTrack
 ): PlayableTrack {
   const playable = toPlayable(entry);
-  return playable.key === entry.entryId ? playable : { ...playable, key: entry.entryId };
+  return playable.key === entry.entryId && playable.unshuffledIndex === entry.unshuffledIndex ? playable
+    : { ...playable, key: entry.entryId, unshuffledIndex: entry.unshuffledIndex };
 }
 
 /**
@@ -787,6 +811,12 @@ export function useQueueStore<T extends QueueTrackLike>(
         dispatch({ type: "ENGINE_STATE", key, state: engineState });
       }),
       engine.on("trackEnd", ({ key }) => dispatch({ type: "ENGINE_TRACK_END", key })),
+      engine.on("nativeTrackChange", ({ key, state: engineState, entry }) => {
+        const request = stateRef.current.loadRequest;
+        if (request && request.sequence === load.current?.sequence && load.current.phase === "LOADING" && request.entryId !== key) return;
+        dispatch({ type: "ENGINE_NATIVE_SELECT", key, state: engineState, entry });
+      }),
+      engine.on("nativeStop", () => dispatch({ type: "STOP" })),
       engine.on("bufferStall", ({ key }) => dispatch({ type: "ENGINE_BUFFER_STALL", key })),
       engine.on("streamRecovered", ({ key }) => dispatch({ type: "ENGINE_STREAM_RECOVERED", key })),
       engine.on("recoveryFailed", ({ key }) => dispatch({ type: "ENGINE_RECOVERY_FAILED", key })),
@@ -810,6 +840,16 @@ export function useQueueStore<T extends QueueTrackLike>(
   }, [engine, notifyLoad]);
 
   const { loadRequest, entries } = state;
+  const nativeOwner = options.nativeOwner ?? null;
+  const nativeContext = options.nativeContext;
+  useEffect(() => {
+    if (!engine?.nativeOutput) return;
+    const tracks = nativeOwner ? entries.flatMap(entry => unplayableRef.current?.(entry) ? [] : [playableFor(entry, toPlayableRef.current)]) : [];
+    engine.nativeOutput.setQueue(tracks, nativeOwner, repeatModeOf(state), currentEntryOf(state)?.entryId ?? null,
+      nativeContext && { ...nativeContext, shuffleSeed: state.shuffleSeed });
+    // Queue revisions do not include clock or playback status updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engine, entries, nativeOwner, nativeContext, state.currentIndex, state.repeatOne, state.repeatAll, state.shuffleSeed]);
   useEffect(() => {
     if (!engine || !loadRequest || loadRequest.sequence === handledLoadRef.current ||
         loadRequest.sequence === cancelledLoadRef.current) return;
@@ -884,7 +924,18 @@ export function useQueueStore<T extends QueueTrackLike>(
     setRepeatMode: (mode: RepeatMode) => dispatch({ type: "SET_REPEAT_MODE", mode }),
     loadCurrent: (loadOptions: { startAt?: number; autoplay?: boolean } = {}) =>
       dispatch({ type: "LOAD_CURRENT", ...loadOptions }),
-    stop: () => dispatch({ type: "STOP" }),
+    stop: (accountChanged?: boolean) => {
+      const generation = stateRef.current.generation;
+      const stopping = engine?.stopNativePlayback?.();
+      if (!stopping || accountChanged) {
+        dispatch({ type: "STOP" });
+        void stopping?.catch(() => undefined);
+        return;
+      }
+      void stopping.then(() => {
+        if (stateRef.current.generation === generation) dispatch({ type: "STOP" });
+      }, () => { /* The engine reports the failure and keeps the current queue. */ });
+    },
     play: () => {
       engine?.play().catch(() => undefined);
     },
@@ -907,6 +958,7 @@ export function useQueueStore<T extends QueueTrackLike>(
 export function usePersistentQueue<T extends QueueTrackLike>(store: QueueStore<T>, binding: {
   ownerId: string | null; checkpointKey?: unknown; getCheckpoint(): QueueCheckpoint;
   canPersist?: () => boolean;
+  restoreActive?: (owner: string, isCurrent: () => boolean, saved: Promise<LocalQueue | null>) => Promise<boolean>;
   onRestore(saved: LocalQueue): SetQueueOptions; onReady(owner: string): void; onError(message: string): void;
 }) {
   const [readyOwner, setReadyOwner] = useState<string | null>(null);
@@ -919,9 +971,18 @@ export function usePersistentQueue<T extends QueueTrackLike>(store: QueueStore<T
     previousOwner.current = owner; head.current = null; savedEntries.current = null; setReadyOwner(null);
     const current = latest.current.store.state;
     const baseline = current.generation + (reset && (current.entries.length > 0 || current.loadRequest !== null) ? 1 : 0);
-    if (reset) { latest.current.store.pause(); latest.current.store.stop(); }
+    if (reset) { latest.current.store.pause(); latest.current.store.stop(true); }
     if (!owner) return;
-    void readLocalQueue(owner).then(saved => {
+    const isCurrent = () => version === epoch.current && latest.current.store.state.generation === baseline;
+    const restoreActive = latest.current.binding.restoreActive;
+    const savedQueue = readLocalQueue(owner).catch(error => {
+      if (isCurrent()) latest.current.binding.onError(queueStorageError(error));
+      return null;
+    });
+    const pending = restoreActive
+      ? restoreActive(owner, isCurrent, savedQueue).then(restored => restored || !isCurrent() ? null : savedQueue)
+      : savedQueue;
+    void pending.then(saved => {
       if (version !== epoch.current) return;
       if (saved && latest.current.store.state.generation === baseline) {
         const options = latest.current.binding.onRestore(saved);

@@ -57,6 +57,10 @@ export function isAndroidConnectionScreen(win = typeof window !== "undefined" ? 
   return isAndroidTauriRuntime(win) && win.location?.origin === new URL(ANDROID_CONNECTION_URL).origin;
 }
 
+export function openAndroidServerSetup(logout = false) {
+  window.location.assign(logout ? `${ANDROID_CONNECTION_URL}?setup=logout` : ANDROID_CONNECTION_URL);
+}
+
 export function normalizeDesktopServerUrl(raw) {
   if (typeof raw !== "string") {
     throw new Error("Server URL must be a string.");

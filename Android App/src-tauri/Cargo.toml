@@ -1,6 +1,6 @@
 [package]
 name = "musicdeck-android"
-version = "0.2.1"
+version = "4.0.0"
 description = "MusicDeck Android Client"
 authors = ["MusicDeck"]
 edition = "2021"

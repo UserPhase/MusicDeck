@@ -51,6 +51,11 @@ test("returns null when the server has no authenticated session", async () => {
   await expect(isAuthenticated()).resolves.toBe(false);
 });
 
+test("does not interpret an unrelated gateway response as a signed-out session", async () => {
+  getCurrentSession.mockResolvedValue({ message: "Gateway sign-in required" });
+  await expect(getAuthSession()).rejects.toThrow("The gateway did not return a MusicDeck session response.");
+});
+
 
 test("clears the server session", async () => {
   logout.mockResolvedValue(undefined);

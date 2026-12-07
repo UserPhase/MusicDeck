@@ -96,7 +96,7 @@ test("right-click opens a keyboard-accessible row menu and leaves links' native 
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   fireEvent.contextMenu(row, { clientX: 240, clientY: 160 });
   expect(screen.getByRole("menu", { name: "Actions for Midnight Signal" })).toHaveStyle({ top: "160px" });
-  expect(screen.getByRole("menuitem", { name: /Add to Queue/ })).toHaveFocus();
+  expect(screen.getByRole("menuitem", { name: "Play next" })).toHaveFocus();
   expect(onPlay).not.toHaveBeenCalled();
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
@@ -181,8 +181,7 @@ test("renders the shared columns and page-specific action menu slot", () => {
   expect(directLayoutChildren(queryLayoutElement(container, ".track"))).toHaveLength(6);
   expect(screen.queryByTestId("download-status")).not.toBeInTheDocument();
   expect(queryLayoutElement(container, ".track-server-placeholder")).toHaveTextContent("\u2063");
-  expect(screen.getByRole("menuitem", { name: "Download to Device" })).toBeInTheDocument();
-  expect(screen.getByText("Up to 320 kbps")).toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: "Download to Device" })).toHaveAttribute("title", "Up to 320 kbps");
 });
 
 
@@ -206,7 +205,7 @@ test("downloads a server track for offline playback at the selected quality", as
   fireEvent.click(screen.getByRole("menuitem", { name: "Download to Device" }));
 
   await waitFor(() => expect(mockDownloadToDevice).toHaveBeenCalledWith("track-1", "320kbps", song));
-  expect(await screen.findByText("Downloaded")).toBeInTheDocument();
+  expect(await screen.findByText("Downloaded to Device")).toBeInTheDocument();
 });
 
 
@@ -226,8 +225,7 @@ test("offers a re-download for a damaged offline copy and explains failures", as
     </MemoryRouter>
   );
 
-  expect(await screen.findByText("Re-download to Device")).toBeInTheDocument();
-  expect(screen.getByText("Offline copy is missing or damaged")).toBeInTheDocument();
+  expect(await screen.findByRole("menuitem", { name: "Re-download to Device" })).toHaveAttribute("title", "Offline copy is missing or damaged");
   expect(screen.queryByText(/� Downloaded/)).not.toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("menuitem", { name: "Re-download to Device" }));

@@ -57,7 +57,7 @@ function progressPercent(position, duration) {
 }
 
 function PlayerProgress({ player, compact = false, inline = false, label = "Song progress" }) {
-  const { currentSong, isPlaying, isBuffering, isRemotePlayback, duration, seek, readPlaybackPosition } = player;
+  const { currentSong, isPlaying, isBuffering, isRemotePlayback, duration, isSeekable, seek, readPlaybackPosition } = player;
   const currentTime = usePlaybackDisplayPosition(player);
   const progressRef = useRef(null);
   const visualActive = useVisualActivity();
@@ -104,7 +104,7 @@ function PlayerProgress({ player, compact = false, inline = false, label = "Song
         paintProgress(event.currentTarget, percent);
         seek(percent);
       }}
-      disabled={!currentSong || !(duration > 0)}
+      disabled={!currentSong || !(duration > 0) || isSeekable === false}
       className={`progress tactile-slider${inline ? " progress--inline" : ""}`}
       aria-label={label}
     />

@@ -935,12 +935,12 @@ function Settings() {
 
         <section className="settings-section" id="settings-backup" aria-labelledby="settings-backup-title">
           <div className="settings-section-heading"><span aria-hidden="true">06</span><h2 id="settings-backup-title">Backup &amp; Data Portability</h2></div>
-          <article className="settings-row settings-backup-row">
+          <article className="settings-row settings-row-multi-control">
             <div className="settings-row-copy">
               <h3>Backup &amp; Restore Preferences</h3>
               <p>Move your playback and interface preferences to another device.</p>
             </div>
-            <div className="settings-backup-actions">
+            <div className="settings-row-controls">
               <button type="button" className="settings-storage-refresh" onClick={handleExportBackup}>Export Backup</button>
               <label className="settings-storage-refresh settings-import-button">
                 Import Backup

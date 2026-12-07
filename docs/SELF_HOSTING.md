@@ -694,6 +694,100 @@ proxy to forward `X-Forwarded-Proto: https`. Keep the web container's port
 private and use a valid certificate; secure cookies do not protect
 credentials sent over a publicly reachable HTTP endpoint.
 
+### Tailscale Funnel on Ubuntu
+
+[Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel) gives
+MusicDeck a public HTTPS URL under `ts.net` without router port forwarding or
+a purchased domain. Listeners can open the URL in a browser or enter it in
+MusicDeck's server connection dialog and sign in with their MusicDeck account.
+Keep MusicDeck authentication enabled.
+
+#### Run Tailscale in Docker Compose
+
+Add the `tailscale` service and `tailscale-state` named volume under the existing
+`services` and `volumes` keys in the production `docker-compose.yml`.
+
+```yaml
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    network_mode: host
+    environment:
+      TS_HOSTNAME: musicdeck
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    restart: unless-stopped
+
+volumes:
+  tailscale-state:
+```
+
+On Ubuntu, host networking gives Tailscale access to MusicDeck's gateway on
+`127.0.0.1`. Set `MUSICDECK_WEB_BIND=127.0.0.1` and
+`MUSICDECK_SECURE_COOKIES=true` in the deployment's `.env`, then run:
+
+```sh
+docker compose up -d --wait
+docker compose logs -f tailscale
+```
+
+Open the Tailscale sign-in link printed in the logs. After completing sign-in,
+press Ctrl+C to exit the log view, then check the gateway and enable Funnel:
+
+```sh
+curl -fsS http://127.0.0.1:8080/api/health
+docker compose exec tailscale tailscale funnel --bg --https=443 8080
+docker compose exec tailscale tailscale funnel status
+```
+
+If `MUSICDECK_WEB_PORT` differs from `8080`, use that port in the health check
+and Funnel command. Open the Funnel approval link if prompted, then rerun the
+Funnel command if the public URL isn't shown in `funnel status`. The named
+volume preserves the node identity and background Funnel configuration.
+
+Set `MUSICDECK_PUBLIC_URL` in the deployment's `.env` to the exact HTTPS URL
+shown by Funnel. Remove an old `MUSICDECK_CORS_ORIGIN` override so it follows
+`MUSICDECK_PUBLIC_URL`. Run `docker compose up -d --wait` again and check
+sign-in, playback, and seeking on a device off your home network. To turn
+off the public endpoint, append `off` to the same `funnel` command.
+
+#### Run Tailscale on the Ubuntu host
+
+1. Follow the [Tailscale Linux install guide](https://tailscale.com/docs/install/linux)
+   and run `sudo tailscale up` on the Ubuntu host. Open the sign-in link on
+   your workstation to enroll the server.
+2. From your MusicDeck Compose directory, check the gateway port with
+   `docker compose port musicdeck-web 80`. If you are switching from LAN HTTP,
+   set `MUSICDECK_WEB_BIND=127.0.0.1` and `MUSICDECK_SECURE_COOKIES=true` in
+   that deployment's `.env`, then run `docker compose up -d --wait`.
+   With a loopback binding, clients use the HTTPS URL instead of the host's LAN
+   IP and HTTP port.
+3. Check the local gateway and start Funnel. Replace `8080` in both commands
+   if your gateway uses a different host port. If Tailscale prints an approval
+   link, open it and approve Funnel for this server.
+
+   ```sh
+   curl -fsS http://127.0.0.1:8080/api/health
+   sudo tailscale funnel --bg --https=443 8080
+   sudo tailscale funnel status
+   ```
+
+4. Set `MUSICDECK_PUBLIC_URL` in the deployment's `.env` to the exact HTTPS
+   URL shown by Funnel. If `MUSICDECK_CORS_ORIGIN` still points to an old URL,
+   remove that override so it follows `MUSICDECK_PUBLIC_URL`. Apply the change
+   with `docker compose up -d --wait`. From cellular data or another network,
+   open the new URL and verify sign-in, playback, and seeking.
+
+Funnel's [bandwidth limits](https://tailscale.com/docs/features/tailscale-funnel#requirements-and-limitations)
+are separate from MusicDeck's login limits. One 128 kbps audio stream averages
+about 58 MB per hour before overhead. Test typical concurrent playback and any
+simultaneous offline downloads against your home upload speed and Funnel.
+To stop sharing this HTTPS endpoint, run `sudo tailscale funnel --bg --https=443 8080 off`
+with the same target port you used to start it.
+
 ## Backup Basics
 
 Back up these volumes/paths:

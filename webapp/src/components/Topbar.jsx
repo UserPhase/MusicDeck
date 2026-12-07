@@ -89,7 +89,7 @@ function Topbar({ leading = null, showPrimaryNav = false, playerSlot = null, mob
   function handleLogout() {
     closeAccountMenu();
     signOut();
-    navigate("/login");
+    if (!isAndroidTauriRuntime()) navigate("/login");
   }
 
   return (

@@ -89,7 +89,7 @@ createRoot(document.getElementById('root')).render(<MemoryRouter initialEntries=
     assert(bounds.left>=0&&bounds.right<=390&&bounds.top>=0&&bounds.bottom<=844,'Menu must fit the mobile viewport');
     const screenshot=process.env.MUSICDECK_TOUCH_SCREENSHOT_PATH;
     if(screenshot){fs.mkdirSync(path.dirname(path.resolve(screenshot)),{recursive:true});const shot=await rpc('Page.captureScreenshot',{format:'png'});fs.writeFileSync(screenshot,Buffer.from(shot.data,'base64'));}
-    await tap('.track-action-sheet .track-sheet-action');
+    await tap('.track-action-sheet [data-track-menu-item]');
     assert.deepEqual(await evaluate(`window.actions.find(action=>action[0]==='next')`),['next',['track-0','track-1']],'Batch action must preserve track order through the portal');
     await rpc('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape'});await rpc('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape'});
     await clearSelection();

@@ -31,6 +31,16 @@ test("reset requires explicit confirmation and explains what remains saved", asy
   expect(tasteProfileStore.request).toHaveBeenCalledWith("/reset", { revision: 5, confirmation: "RESET" });
   expect(screen.getByRole("link", { name: "Party set" })).toBeInTheDocument(); expect(screen.getByRole("button", { name: "Restore Midnight" })).toBeInTheDocument();
 });
+test("searches exclusions by artist and includes the matching track again", async () => {
+  show();
+  await screen.findByRole("link", { name: "Party set" });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search exclusions" }), { target: { value: "Sleep" } });
+  expect(screen.queryByRole("link", { name: "Party set" })).not.toBeInTheDocument();
+  (tasteProfileStore.request as jest.Mock).mockResolvedValueOnce({ ...initial, trackExclusions: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Include Rain in taste" }));
+  expect(await screen.findByText("No matching exclusions.")).toBeInTheDocument();
+  expect(tasteProfileStore.request).toHaveBeenCalledWith("/track", { trackId: "rain", excluded: false });
+});
 test("a failed restore remains visible after the list reloads", async () => {
   show(); await screen.findByRole("button", { name: "Restore Midnight" });
   (tasteProfileStore.request as jest.Mock).mockRejectedValueOnce(new Error("Connection interrupted. Try again."));

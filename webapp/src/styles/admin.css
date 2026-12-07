@@ -44,6 +44,9 @@
 .admin-subnav-item.active { background: var(--nav-active); color: var(--text); }
 
 .admin-toolbar { display: flex; gap: var(--space-2); margin-bottom: var(--space-4); }
+.admin-user-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.admin-user-actions .admin-search { flex-basis: 12rem; }
+.admin-user-actions button { white-space: nowrap; }
 .admin-search { flex: 1; min-width: 0; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); color: var(--text); }
 .admin-search:focus { outline: var(--focus-ring); outline-offset: -1px; border-color: var(--accent); }
 .admin-filter { padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card); color: var(--text); }

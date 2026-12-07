@@ -130,6 +130,42 @@ async fn count_user_rows(pool: &DbPool, table: &str, user_id: &str) -> i64 {
         .unwrap_or(0)
 }
 
+#[tokio::test]
+async fn discovery_seeds_use_eligible_account_history_without_the_original_library_tracks() {
+    let pool = setup_test_db().await;
+    sqlx::raw_sql(
+        r#"
+        WITH RECURSIVE sessions(number) AS (
+            SELECT 1 UNION ALL SELECT number + 1 FROM sessions WHERE number < 1152
+        )
+        INSERT INTO listening_events (id, user_id, track_id, event_type, counted,
+            listened_seconds, created_at, track_json)
+        SELECT 'public-' || number, 'alice', 'removed-track', 'complete', 1, 300,
+            '2025-01-01T00:00:00Z', '{"title":"Archived song","artist":"Account Artist","album":"Archive"}'
+        FROM sessions;
+        INSERT INTO listening_events (id, user_id, track_id, event_type, counted,
+            listened_seconds, created_at, track_json, taste_excluded)
+        VALUES ('private-first', 'alice', 'private-track', 'complete', 1, 300,
+            '2026-01-01T00:00:00Z', '{"title":"Private song","artist":"Private Artist","album":""}', 1),
+            ('bob-first', 'bob', 'other-track', 'complete', 1, 300,
+            '2026-01-01T00:00:00Z', '{"title":"Other song","artist":"Other Account","album":""}', 0);
+        "#,
+    )
+    .execute(pool.inner())
+    .await
+    .unwrap();
+
+    let recommendations = RecommendationService::new(Some(pool.clone()));
+    let seeds = recommendations.discovery_seeds("alice", &[], 3).await;
+    assert_eq!(seeds.len(), 1);
+    assert_eq!(seeds[0].name, "Account Artist");
+
+    let manager = TasteProfileManager::new(pool);
+    let state = manager.state("alice").await;
+    manager.reset("alice", state.revision).await.unwrap();
+    assert!(recommendations.discovery_seeds("alice", &[], 3).await.is_empty());
+}
+
 // Helper for creating 128-D axis test vectors
 fn axis_vector(first: f32, second: f32) -> [f32; SONIC_DIMENSIONS] {
     let mut vec = [0.0_f32; SONIC_DIMENSIONS];

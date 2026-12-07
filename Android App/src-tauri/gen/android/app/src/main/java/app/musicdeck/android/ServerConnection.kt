@@ -8,14 +8,37 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 
 private const val TIMEOUT_MS = 4000
 private const val MAX_CONFIG_BYTES = 4096
 
-private fun <T> get(url: URL, accept: String, read: (HttpURLConnection) -> T): T {
+internal class GatewayProbe {
+    @Volatile private var cancelled = false
+    private val active = AtomicReference<HttpURLConnection?>()
+
+    fun cancel() {
+        cancelled = true
+        active.getAndSet(null)?.let { connection ->
+            Thread({ runCatching { connection.disconnect() } }, "MusicDeck cancel gateway probe").start()
+        }
+    }
+
+    fun begin(connection: HttpURLConnection) {
+        active.set(connection)
+        if (cancelled) throw IOException("Gateway check cancelled.")
+    }
+
+    fun end(connection: HttpURLConnection) {
+        if (active.compareAndSet(connection, null)) connection.disconnect()
+    }
+}
+
+private fun <T> GatewayProbe.get(url: URL, accept: String, read: (HttpURLConnection) -> T): T {
     val connection = url.openConnection() as HttpURLConnection
     try {
+        begin(connection)
         connection.instanceFollowRedirects = false
         connection.connectTimeout = TIMEOUT_MS
         connection.readTimeout = TIMEOUT_MS
@@ -26,11 +49,11 @@ private fun <T> get(url: URL, accept: String, read: (HttpURLConnection) -> T): T
         }
         return read(connection)
     } finally {
-        connection.disconnect()
+        end(connection)
     }
 }
 
-internal fun checkMusicDeckGateway(serverUrl: String): String? {
+internal fun GatewayProbe.checkMusicDeckGateway(serverUrl: String): String? {
     val gateway = URI(serverUrl)
     return try {
         val configError = get(gateway.resolve("/api/public/config").toURL(), "application/json") { response ->

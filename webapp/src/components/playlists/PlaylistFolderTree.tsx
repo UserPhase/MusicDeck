@@ -6,13 +6,14 @@ import { useAuth } from "../../context/AuthContext";
 import { playlistCommands } from "../../services/playlists/PlaylistCommandStore";
 import PlaylistCover from "../PlaylistCover";
 import TrackPlaybackIndicator from "../TrackPlaybackIndicator";
+import { CollectionOfflineBadge } from "../OfflineAvailabilityBadge";
 import FloatingPanel from "../ui/FloatingPanel";
 import PlaylistSearchHighlight from "./PlaylistSearchHighlight";
 import { normalizePlaylistSearch } from "../../utils/playlistSearch";
 import "../../styles/playlist-organization.css";
 
 interface Folder { id: string; name: string; parent_folder_id: string | null; user_id: string; pinned: boolean; position: number }
-interface Playlist { id: string; name: string; artworkId?: string | null; coverArt?: string | null; folderId?: string | null; ownerUserId?: string | null; pinned?: boolean; position?: number; pinPosition?: number | null; createdAt?: string; creator?: string | null }
+interface Playlist { id: string; name: string; artworkId?: string | null; coverArt?: string | null; folderId?: string | null; ownerUserId?: string | null; pinned?: boolean; position?: number; pinPosition?: number | null; createdAt?: string; creator?: string | null; songCount?: number }
 interface Tree { revision: number; folders: Folder[]; playlists: Playlist[] }
 interface Trash { id: string; name: string; deletedAt: string; revision: number; trackCount: number }
 type Operation = { kind: "createFolder"; name: string; parentId: string | null } | { kind: "deleteFolder"; id: string }
@@ -341,7 +342,9 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
               <span className="folder-playlist-name"><PlaylistSearchHighlight text={playlist.name} tokens={tokens} /></span>
               {playingFromPlaylist && <span className="sidebar-playlist-indicator" aria-hidden="true"><TrackPlaybackIndicator isCurrentTrack isPlaying={isPlaying} /></span>}
             </span>
-            <span className="folder-playlist-meta">{playlist.pinned && <svg role="img" aria-label="Pinned playlist" viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="m16 3 5 5-2 1-3 3v4l-1 1-4-4-6 6-1-1 6-6-4-4 1-1h4l3-3z" /></svg>}
+            <span className="folder-playlist-meta offline-sidebar-meta">
+              <CollectionOfflineBadge kind="playlist" id={playlist.id} trackCount={playlist.songCount} />
+              {playlist.pinned && <svg role="img" aria-label="Pinned playlist" viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="m16 3 5 5-2 1-3 3v4l-1 1-4-4-6 6-1-1 6-6-4-4 1-1h4l3-3z" /></svg>}
               <span>Playlist{playlist.creator ? ` · ${playlist.creator}` : ""}</span>
             </span>
           </span>

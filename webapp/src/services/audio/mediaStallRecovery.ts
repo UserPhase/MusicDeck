@@ -108,7 +108,7 @@ export class MediaStallRecovery {
   notifyError(code: number | undefined, retryAtStart: boolean, startAt?: number): boolean {
     const deck = this.deck;
     if (!deck || !deck.isLoaded()) return false;
-    // A failed run stays failed until the user retries; it must not restart on its own.
+    // Keep ownership of the failed load until playback or connectivity triggers a retry.
     if (this.run) return true;
     const interruptedDecode = code === MEDIA_ERR_DECODE && this.lastPosition > 0;
     if (code !== MEDIA_ERR_NETWORK && !interruptedDecode &&
@@ -124,7 +124,7 @@ export class MediaStallRecovery {
     if (this.run) this.run.position = Math.max(0, seconds);
   }
 
-  /** Manual retry after all automatic attempts failed (e.g. the user pressed play). */
+  /** Restart an exhausted run after playback or connectivity is requested. */
   retryNow(): boolean {
     const run = this.run;
     if (!run || !run.failed) return false;

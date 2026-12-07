@@ -2,15 +2,18 @@ import { useRef, useState } from "react";
 import { sendRecommendationFeedback, startRadio } from "../api/musicdeck";
 import { usePlayer } from "../context/PlayerContext";
 import type { Song } from "../context/PlayerContext";
+import TrackMenuItem, { type TrackMenuIconName } from "./ui/TrackMenuItem";
 
 type Action = "more-like-this" | "hide" | "block-artist";
 
-export default function RecommendationMenuItems({ song, onRequestClose, excludeHide = false, disabled = false, allowRadio = true }: {
+export default function RecommendationMenuItems({ song, onRequestClose, onComplete, excludeHide = false, disabled = false, allowRadio = true, menu = true }: {
   song: Song;
   onRequestClose?: () => void;
+  onComplete?: (message: string) => void;
   excludeHide?: boolean;
   disabled?: boolean;
   allowRadio?: boolean;
+  menu?: boolean;
 }) {
   const player = usePlayer();
   const [pending, setPending] = useState<Action | null>(null);
@@ -40,7 +43,9 @@ export default function RecommendationMenuItems({ song, onRequestClose, excludeH
         }
         for (const track of tracks) player.addToQueue({ ...track, recommendationGenerated: true });
       }
-      onRequestClose?.();
+      if (onComplete) onComplete(action === "more-like-this" ? "Similar tracks added to the queue."
+        : action === "hide" ? "Track hidden from recommendations." : "Artist hidden from recommendations.");
+      else onRequestClose?.();
     } catch (failure) {
       console.error("Could not update recommendations", failure);
       setError(failure instanceof Error ? failure.message : "Could not update recommendations. Please try again.");
@@ -50,24 +55,16 @@ export default function RecommendationMenuItems({ song, onRequestClose, excludeH
     }
   }
 
-  const actions: Array<{ action: Action; label: string; hint: string; icon: string }> = [
-    { action: "more-like-this", label: "More like this", hint: "Queue similar music from your library", icon: "+" },
-    { action: "hide", label: "Hide from recommendations", hint: "Never suggest this track", icon: "x" },
-    ...(artistId || song.artist || song.artistName ? [{ action: "block-artist" as const, label: "Hide artist from recommendations", hint: "Never suggest this artist", icon: "x" }] : []),
+  const actions: Array<{ action: Action; label: string; hint: string; icon: TrackMenuIconName }> = [
+    { action: "more-like-this", label: "Queue similar tracks", hint: "Add similar songs to the queue and tune recommendations toward this track", icon: "similar" },
+    { action: "hide", label: "Hide from recommendations", hint: "Never suggest this track", icon: "hide" },
+    ...(artistId || song.artist || song.artistName ? [{ action: "block-artist" as const, label: "Hide artist from recommendations", hint: "Never suggest this artist", icon: "hideArtist" as const }] : []),
   ];
 
   return <>
-    <div className="track-context-menu-divider" aria-hidden="true" />
     {actions.filter(({ action }) => (!excludeHide || action !== "hide") && (allowRadio || action === "hide" || action === "block-artist")).map(({ action, label, hint, icon }) => (
-      <button key={action} type="button" role="menuitem"
-        className="playlist-menu-item track-context-menu-item"
-        disabled={disabled || pending !== null} onClick={() => { void apply(action); }}>
-        <span className="track-context-menu-icon" aria-hidden="true">{icon}</span>
-        <span className="track-context-menu-copy">
-          <span>{pending === action ? "Updating recommendations..." : label}</span>
-          <small>{hint}</small>
-        </span>
-      </button>
+      <TrackMenuItem key={action} role={menu ? "menuitem" : undefined} label={label} hint={hint} icon={icon}
+        aria-busy={pending === action || undefined} disabled={disabled || pending !== null} onClick={() => { void apply(action); }} />
     ))}
     {error && <p role="alert" className="track-context-menu-error">{error}</p>}
   </>;

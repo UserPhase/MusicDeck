@@ -247,7 +247,11 @@ export class OfflineAuditor {
       if (trackId) void this.recordDownloaded(trackId);
     };
     window.addEventListener(OFFLINE_DOWNLOAD_EVENT, onDownloaded);
-    const onPurged = () => this.reset();
+    const onPurged = (event: Event) => {
+      const ids = (event as CustomEvent<{ removedTrackIds?: string[] }>).detail?.removedTrackIds;
+      if (ids) ids.forEach((id) => this.forget(id));
+      else this.reset();
+    };
     window.addEventListener("musicdeck:offline-purged", onPurged);
     this.detachWindowListener = () => {
       window.removeEventListener(OFFLINE_DOWNLOAD_EVENT, onDownloaded);
@@ -288,7 +292,11 @@ export function offlineDisplayStatus(result: OfflineAuditResult, isDownloading: 
 }
 
 /** Subscribes a component to one track's audit and triggers verification on mount. */
-export function useOfflineAudit(trackId: string | number | null | undefined, auditor: OfflineAuditor = offlineAuditor) {
+export function useOfflineAudit(
+  trackId: string | number | null | undefined,
+  auditor: OfflineAuditor = offlineAuditor,
+  hasVerifiedManifest = false,
+) {
   const key = trackId === null || trackId === undefined ? "" : String(trackId);
   const subscribe = useCallback(
     (listener: () => void) => (key ? auditor.subscribe(key, listener) : () => undefined),
@@ -298,8 +306,11 @@ export function useOfflineAudit(trackId: string | number | null | undefined, aud
   const result = useSyncExternalStore(subscribe, getSnapshot, () => UNCHECKED);
 
   useEffect(() => {
-    if (key) void auditor.audit(key);
-  }, [auditor, key]);
+    if (key) {
+      // An account reset or earlier absence can precede a newly loaded manifest.
+      void auditor.audit(key, { force: hasVerifiedManifest && auditor.getSnapshot(key).status === "absent" });
+    }
+  }, [auditor, hasVerifiedManifest, key]);
 
   return result;
 }

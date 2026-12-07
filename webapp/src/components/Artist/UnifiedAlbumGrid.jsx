@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 
 import { getCoverUrl } from "../../api/musicdeck";
+import { AlbumOfflineBadge } from "../OfflineAvailabilityBadge";
 
 function UnifiedAlbumGrid({ albums, artistId }) {
   return <>
@@ -16,7 +17,10 @@ function UnifiedAlbumGrid({ albums, artistId }) {
           {external && <span className="unified-album-import" aria-label="Available to import">☁</span>}
         </div>
         <strong>{album.title || album.name}</strong>
-        <span>{album.year || "External release"}</span>
+        <span className="offline-metadata">
+          <AlbumOfflineBadge albumId={album.localAlbumId || album.id} trackCount={album.trackCount ?? album.songCount} />
+          <span className="offline-metadata-text">{album.year || "External release"}</span>
+        </span>
         {external && <small>Available to import</small>}
       </Link>;
     })}

@@ -46,6 +46,10 @@ pub fn external_discovery_routes() -> Router<AppState> {
             get(get_external_discovery_charts_handler),
         )
         .route(
+            "/api/discovery/personalized",
+            get(super::personalized_discovery::get_personalized_discovery),
+        )
+        .route(
             "/api/discovery/itunes-preview",
             get(get_itunes_preview_handler),
         )
@@ -217,7 +221,11 @@ async fn get_external_artwork_proxy_handler(
         );
     }
 
-    let Some(cdn_url) = state.artwork_tokens().resolve(&artwork_id) else {
+    external_artwork_response(&state, &artwork_id).await
+}
+
+async fn external_artwork_response(state: &AppState, artwork_id: &str) -> Response {
+    let Some(cdn_url) = state.artwork_tokens().resolve(artwork_id) else {
         return send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND");
     };
 
@@ -451,10 +459,68 @@ async fn get_track_artist_biography_handler(
     Json(serde_json::json!({ "biography": null })).into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct AlbumArtworkQuery {
+    artist: String,
+    album: String,
+}
+
 async fn get_metadata_album_artwork_handler(
-    _auth: AuthenticatedUser,
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+    axum::extract::Query(query): axum::extract::Query<AlbumArtworkQuery>,
 ) -> Response {
-    Json(serde_json::json!({ "artworkUrl": null })).into_response()
+    use crate::catalog::{normalize_music_text, version_signature};
+    use crate::external::{DeezerAdapter, ExternalProvider, ExternalSearchItem, ItunesAdapter};
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::time::Duration;
+
+    if !auth.user.is_admin() && !auth.user.external_search_enabled {
+        return send_error_response(
+            StatusCode::FORBIDDEN,
+            "External catalog is not available for this user",
+            "FORBIDDEN",
+        );
+    }
+    let artist = query.artist.trim();
+    let album = query.album.trim();
+    let artist_key = normalize_music_text(Some(artist));
+    let album_key = normalize_music_text(Some(album));
+    if artist.len() > 200 || album.len() > 300 || artist_key.is_empty() || album_key.is_empty() {
+        return send_error_response(StatusCode::BAD_REQUEST, "Invalid album artwork lookup", "VALIDATION_ERROR");
+    }
+    let album_version = version_signature(Some(album));
+    let term = format!("{album} {artist}");
+    let deezer = DeezerAdapter::new(state.artwork_tokens().clone(), 8);
+    let itunes = ItunesAdapter::new(state.artwork_tokens().clone(), 8);
+    let matches_album = |item: &ExternalSearchItem| {
+        normalize_music_text(Some(&item.title)) == album_key
+            && normalize_music_text(item.artist.as_deref()) == artist_key
+            && version_signature(Some(&item.title)) == album_version
+    };
+    let lookup = async {
+        let state = &state;
+        let term = &term;
+        let mut providers: FuturesUnordered<_> = [&deezer as &dyn ExternalProvider, &itunes]
+            .into_iter()
+            .map(|provider| async move {
+                let artwork = provider.search_albums(term).await.ok()?.into_iter()
+                    .filter(matches_album).find_map(|item| item.artwork)?;
+                let response = external_artwork_response(state, &artwork.id).await;
+                response.status().is_success().then_some(response)
+            })
+            .collect();
+        while let Some(cover) = providers.next().await {
+            if let Some(response) = cover {
+                return response;
+            }
+        }
+        send_error_response(StatusCode::NOT_FOUND, "Album artwork not found", "NOT_FOUND")
+    };
+    match tokio::time::timeout(Duration::from_secs(3), lookup).await {
+        Ok(response) => response,
+        Err(_) => send_error_response(StatusCode::GATEWAY_TIMEOUT, "Album artwork lookup timed out", "BACKEND_ERROR"),
+    }
 }
 
 async fn resolve_external_artist_detail(

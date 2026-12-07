@@ -1,3 +1,5 @@
+import type { PersistedQueueTrack } from "../storage/QueueDatabase";
+
 export type TransitionMode = "off" | "gapless" | "crossfade";
 export type TransitionKind = "gapless" | "crossfade";
 export type CrossfadeCurve = "linear" | "equal-power";
@@ -25,10 +27,13 @@ export interface TrackAudioSettings {
 }
 
 export interface PlayableTrack extends TrackAudioSettings {
+  readonly nativeMetadata?: { title: string; artist: string; album: string; artwork?: string | null; artworkCandidates?: string[]; track: PersistedQueueTrack };
+  readonly unshuffledIndex?: number;
   readonly offlineTrackId?: string;
   readonly offlineOnly?: boolean;
   /** Original audio and its level when a prepared normalization artifact fails. */
   readonly normalizedFallback?: () => { src: string; gain: number };
+  readonly nativeFallback?: { src: string; gain: number };
   readonly cast?: {
     trackId: string; title: string; artist: string; album: string;
     maxBitRate?: number;
@@ -77,6 +82,8 @@ export interface PlaybackEngineEventMap {
   /** The incoming track is now the audible, active track. Replaces `trackEnd` for the outgoing one. */
   transitionCommit: { kind: TransitionKind; fromKey: string; toKey: string };
   transitionCancel: { kind: TransitionKind; fromKey: string; toKey: string; reason: string };
+  nativeTrackChange: { key: string; state: EngineState; restarted?: boolean; entry?: { track: object; index: number; unshuffledIndex?: number } };
+  nativeStop: undefined;
   error: { key: string | null; message: string };
 }
 
@@ -95,6 +102,7 @@ export interface PlaybackSnapshot {
   state: EngineState;
   position: number;
   duration: number;
+  seekable?: boolean;
   mode: TransitionMode;
   transition: TransitionKind | null;
 }

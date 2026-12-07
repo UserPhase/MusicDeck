@@ -21,7 +21,7 @@ beforeEach(() => {
 test("more-like-this saves feedback before requesting local candidates and queues explanations", async () => {
   const close = jest.fn();
   render(<RecommendationMenuItems song={song} onRequestClose={close} />);
-  fireEvent.click(screen.getByRole("menuitem", { name: /More like this/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Queue similar tracks/ }));
   await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
   expect(sendRecommendationFeedback).toHaveBeenCalledWith({ action: "more-like-this", itemType: "track", itemId: "track", title: "Neon", artist: "Night Pilot" });
   expect(startRadio).toHaveBeenCalledWith({ type: "track", id: "track" }, 10);
@@ -32,7 +32,7 @@ test("more-like-this saves feedback before requesting local candidates and queue
 
 test("external artists can be hidden by metadata when no provider artist ID is available", async () => {
   render(<RecommendationMenuItems song={{ id: "external_song", title: "Outside", artistName: "Distant Artist" }} allowRadio={false} />);
-  expect(screen.queryByRole("menuitem", { name: /More like this/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("menuitem", { name: /Queue similar tracks/ })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("menuitem", { name: /Hide artist/ }));
   await waitFor(() => expect(sendRecommendationFeedback).toHaveBeenCalledWith(expect.objectContaining({ action: "block-artist", itemType: "artist", artist: "Distant Artist" })));
   expect(startRadio).not.toHaveBeenCalled();
@@ -64,7 +64,7 @@ test("keeps a visible, retryable error when feedback fails", async () => {
 test("reports an empty local candidate pool without pretending tracks were queued", async () => {
   startRadio.mockResolvedValue([]);
   render(<RecommendationMenuItems song={song} />);
-  fireEvent.click(screen.getByRole("menuitem", { name: /More like this/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Queue similar tracks/ }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Preference saved. No eligible local tracks");
   expect(mockAddToQueue).not.toHaveBeenCalled();
 });

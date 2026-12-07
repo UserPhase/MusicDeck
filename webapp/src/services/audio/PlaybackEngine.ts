@@ -27,6 +27,7 @@ import type { PlaybackOutput } from "./outputs";
 import type { FetchLike } from "./resumableFetch";
 import type { TransitionHost, TransitionTicket } from "./transitionHost";
 import type { RemoteAudioOutput } from "./remoteOutput";
+import type { AndroidAudioOutput, AndroidPlaybackSnapshot } from "./AndroidAudioOutput";
 import { normalizeEqualizerSettings, readEqualizerSettings, saveEqualizerSettings, type EqualizerSettings } from "./EqualizerEngine";
 import { SleepTimerService, type SleepMinutes } from "./SleepTimerService";
 import type {
@@ -63,6 +64,7 @@ export type {
 } from "./types";
 
 export interface PlaybackEngineOptions {
+  nativeOutput?: AndroidAudioOutput;
   transitionMode?: TransitionMode;
   albumAware?: boolean;
   /** Clamped to 1–10 s. */
@@ -91,6 +93,8 @@ export interface PlaybackEngineOptions {
 
 /** The subset the queue store depends on; lets tests substitute a fake engine. */
 export interface QueuePlaybackEngine {
+  readonly nativeOutput?: AndroidAudioOutput;
+  stopNativePlayback?(): Promise<void> | void;
   load(track: PlayableTrack, options?: LoadOptions): Promise<void>;
   setUpcoming(track: PlayableTrack | null): void;
   play(): Promise<void>;
@@ -136,6 +140,13 @@ function mediaErrorMessage(code: number | undefined): string {
  * it commits or is cancelled.
  */
 export class PlaybackEngine implements QueuePlaybackEngine {
+  readonly nativeOutput?: AndroidAudioOutput;
+  private nativeEndedKey: string | null = null;
+  private nativeError: string | undefined;
+  private nativeStopPending: Promise<void> | null = null;
+  private nativeSleepEnded = false;
+  private nativeVisit: number | undefined;
+  private loadSequence = 0;
   readonly sleepTimer: SleepTimerService;
   private equalizerSettings = readEqualizerSettings();
   private sleepStoppedKey: string | null = null;
@@ -159,6 +170,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   private activeSourceTrack: PlayableTrack | null = null;
   private upcomingSourceTrack: PlayableTrack | null = null;
   private offlineLookup: symbol | null = null;
+  private offlineStartAt: number | undefined;
+  private retryOnReconnect = false;
   private upcomingOfflineLookup: symbol | null = null;
   private stagedMode: TransitionMode | null = null;
   private crossfadeSeconds: number;
@@ -178,6 +191,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   private remoteGeneration = 0;
 
   constructor(options: PlaybackEngineOptions = {}) {
+    this.nativeOutput = options.nativeOutput;
     this.mode = options.transitionMode ?? "off";
     this.albumAware = options.albumAware ?? false;
     this.crossfadeSeconds = clampCrossfadeSeconds(
@@ -236,12 +250,13 @@ export class PlaybackEngine implements QueuePlaybackEngine {
           this.emitTime();
         },
         onFailed: (info) => {
+          this.retryOnReconnect = this.wantsPlayback;
           this.wantsPlayback = false;
           this.setState("error");
           this.emit("recoveryFailed", info);
           this.emit("error", {
             key: info.key,
-            message: "Lost connection to the server. Press play to try again.",
+            message: "Lost connection to the server. Playback will retry when your connection returns.",
           });
         },
       },
@@ -252,6 +267,20 @@ export class PlaybackEngine implements QueuePlaybackEngine {
         backoffMs: streamRecoveryBackoffMs,
       }
     );
+    if (typeof window !== "undefined") {
+      const reconnect = () => {
+        if (this.destroyed || this.remoteOutput || !this.retryOnReconnect || !this.recovery.hasFailed()) return;
+        this.retryOnReconnect = false;
+        this.wantsPlayback = true;
+        this.recovery.retryNow();
+      };
+      window.addEventListener("online", reconnect);
+      window.addEventListener("musicdeck:android-network-available", reconnect);
+      this.detachers.push(() => {
+        window.removeEventListener("online", reconnect);
+        window.removeEventListener("musicdeck:android-network-available", reconnect);
+      });
+    }
 
     const host = this.createTransitionHost();
     this.gapless = new GaplessTransition(host, {
@@ -383,12 +412,12 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   startSleepTimer(choice: SleepMinutes | "track" | "album", albumKeys: readonly string[] = []): void {
-    if (this.destroyed || this.remoteOutput) throw new Error("Sleep timer needs a local player.");
+    if (this.destroyed || this.isRemoteOutput) throw new Error("Sleep timer needs a local player.");
     if (typeof choice === "number") {
       this.sleepTimer.armDuration(choice);
       return;
     }
-    const key = this.active?.key;
+    const key = this.isNativeOutput ? this.activeSourceTrack?.key : this.active?.key;
     if (!key) throw new Error("Start playback to select a track or album boundary.");
     const keys = choice === "track" ? [key] : albumKeys;
     if (keys[0] !== key) throw new Error("The active album changed. Try again.");
@@ -466,7 +495,104 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   // ---------------------------------------------------------------- commands
 
-  get isRemoteOutput(): boolean { return this.remoteOutput !== null; }
+  get isRemoteOutput(): boolean { return this.remoteOutput !== null && this.remoteOutput !== this.nativeOutput; }
+  get isNativeOutput(): boolean { return this.remoteOutput !== null && this.remoteOutput === this.nativeOutput; }
+
+  private attachNativeOutput(output: AndroidAudioOutput, restored?: AndroidPlaybackSnapshot) {
+    this.recovery.cancel();
+    this.cancelTransition("native-output");
+    this.gapless.discardPrepared(); this.crossfade.discardPrepared();
+    this.stopTicker();
+    this.active?.release(); this.active = null;
+    this.pendingStartAt = null;
+    this.upcoming = null;
+    this.remoteOutput = output;
+    const accept = (snapshot: AndroidPlaybackSnapshot) => {
+      if (this.remoteOutput !== output || this.offlineLookup) return;
+      if (snapshot.sleep) {
+        this.sleepTimer.syncDelegated(snapshot.sleep.plan, snapshot.sleep.fading, snapshot.sleep.ended);
+        if (snapshot.sleep.ended && !this.nativeSleepEnded) this.emit("sleepStop", { key: snapshot.key });
+        this.nativeSleepEnded = Boolean(snapshot.sleep.ended);
+      }
+      if (!snapshot.key) {
+        if (this.nativeStopPending) return;
+        if (snapshot.state === "idle" && this.activeSourceTrack) {
+          this.activeSourceTrack = null;
+          this.wantsPlayback = false;
+          this.setState("idle");
+          this.emit("nativeStop", undefined);
+        }
+        return;
+      }
+      const restarted = snapshot.key === this.activeSourceTrack?.key && snapshot.visit !== undefined &&
+        this.nativeVisit !== undefined && this.nativeVisit !== snapshot.visit;
+      this.nativeVisit = snapshot.visit;
+      if (snapshot.key !== this.activeSourceTrack?.key || restarted) {
+        const track = output.trackFor(snapshot.key);
+        if (!track) return;
+        this.activeSourceTrack = track;
+        this.emit("nativeTrackChange", {
+          key: snapshot.key, state: snapshot.state, ...(restarted ? { restarted: true } : {}),
+          ...(snapshot.current && snapshot.index !== undefined && track.nativeMetadata ? {
+            entry: { track: { ...track.nativeMetadata.track, ...(track.offlineOnly ? { offlineOnly: true } : {}) },
+              index: snapshot.index, unshuffledIndex: track.unshuffledIndex },
+          } : {}),
+        });
+      }
+      this.wantsPlayback = ["playing", "loading", "buffering", "stalled", "transitioning"].includes(snapshot.state);
+      this.setState(snapshot.state);
+      this.emit("timeUpdate", { key: snapshot.key, position: snapshot.position, duration: snapshot.duration });
+      if (snapshot.error && snapshot.error !== this.nativeError) this.emit("error", { key: snapshot.key, message: snapshot.error });
+      this.nativeError = snapshot.error;
+      // Let the restored queue enter React state before asking it to continue.
+      if (snapshot !== restored) {
+        if (snapshot.ended && this.nativeEndedKey !== snapshot.key) this.emit("trackEnd", { key: snapshot.key });
+        this.nativeEndedKey = snapshot.ended ? snapshot.key : null;
+      }
+    };
+    this.detachRemote = output.subscribe(accept);
+    this.sleepTimer.setDelegate(plan => {
+      void output.setSleepPlan(plan).catch(error => {
+        this.sleepTimer.syncDelegated(null, false);
+        this.emit("error", { key: this.activeSourceTrack?.key ?? null, message: error.message });
+      });
+    }, !restored);
+    if (restored) accept(restored);
+    this.syncNativeAudioSettings();
+    void output.setVolume(this.volume).catch(() => undefined);
+  }
+
+  adoptNativePlayback(snapshot: AndroidPlaybackSnapshot, owner: string) {
+    if (!this.nativeOutput || this.remoteOutput || !this.nativeOutput.adopt(snapshot, owner)) return false;
+    this.attachNativeOutput(this.nativeOutput, snapshot);
+    return true;
+  }
+
+  stopNativePlayback() {
+    this.offlineLookup = null;
+    this.retryOnReconnect = false;
+    ++this.loadSequence;
+    this.nativeOutput?.cancelQueuePreparation();
+    return this.releaseNativePlayback();
+  }
+
+  private releaseNativePlayback() {
+    if (!this.nativeOutput || this.remoteOutput !== this.nativeOutput) return;
+    if (this.nativeStopPending) return this.nativeStopPending;
+    const output = this.nativeOutput;
+    this.nativeStopPending = output.stop().then(() => {
+      this.detachRemote?.(); this.detachRemote = null;
+      this.remoteOutput = null;
+      this.activeSourceTrack = null;
+      this.wantsPlayback = false;
+      this.sleepTimer.setDelegate(null);
+      this.setState("idle");
+    }).catch(error => {
+      this.emit("error", { key: this.activeSourceTrack?.key ?? null, message: error.message });
+      throw error;
+    }).finally(() => { this.nativeStopPending = null; });
+    return this.nativeStopPending;
+  }
 
   async setRemoteOutput(output: RemoteAudioOutput | null): Promise<void> {
     if (this.destroyed) return;
@@ -480,11 +606,16 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     if (output) this.sleepTimer.cancel();
     const position = this.getPosition();
     const autoplay = this.state === "playing" || this.wantsPlayback;
+    this.offlineLookup = null;
     const previous = this.remoteOutput;
-    if (previous) await previous.pause();
+    if (previous && previous === this.nativeOutput) {
+      await this.releaseNativePlayback();
+      this.activeSourceTrack = track;
+    } else if (previous) await previous.pause();
     this.detachRemote?.(); this.detachRemote = null;
     const generation = ++this.remoteGeneration;
     this.offlineLookup = null;
+    this.retryOnReconnect = false;
     this.upcomingOfflineLookup = null;
     this.cancelTransition("output-changed");
     this.recovery.cancel();
@@ -520,7 +651,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   /** Called after the receiver has been stopped, or a lost session has been acknowledged. */
   async releaseRemoteOutput(expected?: RemoteAudioOutput): Promise<void> {
-    if (!this.remoteOutput || (expected && expected !== this.remoteOutput)) return;
+    if (!this.isRemoteOutput || !this.remoteOutput || (expected && expected !== this.remoteOutput)) return;
     this.detachRemote?.(); this.detachRemote = null;
     const track = this.activeSourceTrack;
     const position = this.getPosition();
@@ -540,26 +671,30 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   async load(track: PlayableTrack, options: LoadOptions = {}): Promise<void> {
     if (this.destroyed) return;
+    const sequence = ++this.loadSequence;
+    if (this.nativeStopPending) {
+      await this.nativeStopPending;
+      if (this.destroyed || sequence !== this.loadSequence) return;
+    }
     this.offlineLookup = null;
+    this.retryOnReconnect = false;
     this.sleepStoppedKey = null;
     this.sleepTimer.updateBoundary(track.key, null, false);
+    const native = this.nativeOutput;
+    native?.cancelQueuePreparation();
     this.activeSourceTrack = track;
-    if (this.remoteOutput) {
-      const output = this.remoteOutput;
-      const generation = ++this.remoteGeneration;
-      this.wantsPlayback = options.autoplay ?? true;
-      this.setState("loading");
-      try { await output.load(track, options); }
-      catch (error) { if (generation === this.remoteGeneration) this.remoteFailure(error); }
-      return;
-    }
-    if (track.offlineTrackId && offlineDownloadEngine.getSnapshot().tracks.some((item) => item.track_id === track.offlineTrackId && item.status === "verified")) {
+    let local: string | null = null;
+    if (!this.isRemoteOutput && track.offlineTrackId && offlineDownloadEngine.getSnapshot().tracks.some((item) =>
+      item.track_id === track.offlineTrackId && item.status === "verified")) {
       // Gain and trim updates can replace the track object during verification.
       // Only a newer load or an output change can supersede this selection.
       const request = Symbol();
       this.offlineLookup = request;
+      this.offlineStartAt = options.startAt;
       this.wantsPlayback = options.autoplay ?? true;
       this.cancelTransition("superseded");
+      this.recovery.cancel();
+      if (this.isNativeOutput && native?.getSnapshot().key !== track.key) void native?.pause().catch(() => undefined);
       if (this.active && this.active.key !== track.key) {
         const previous = this.active;
         this.active = null;
@@ -569,19 +704,23 @@ export class PlaybackEngine implements QueuePlaybackEngine {
         previous.release();
       }
       this.setState(this.wantsPlayback ? "loading" : "paused");
-      let local: string | null = null;
+      let nativeLocal = false;
       let readError: unknown;
       try {
-        local = await offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId);
+        if (native?.hasLocalPlayback()) {
+          nativeLocal = await native.prepareDownload(track, () => !this.destroyed && this.offlineLookup === request);
+        }
+        if (!nativeLocal && this.offlineLookup === request) local = await offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId);
       } catch (error) {
         readError = error;
       }
       if (this.destroyed || this.offlineLookup !== request) return;
       this.offlineLookup = null;
       track = this.activeSourceTrack ?? track;
-      options = { ...options, autoplay: this.wantsPlayback };
-      if (local) track = { ...track, src: local };
-      else if (track.offlineOnly || navigator.onLine === false) {
+      options = { startAt: this.offlineStartAt, autoplay: this.wantsPlayback };
+      if (!local && !nativeLocal && (track.offlineOnly || navigator.onLine === false)) {
+        if (this.isNativeOutput) await this.releaseNativePlayback();
+        if (this.destroyed || sequence !== this.loadSequence) return;
         this.active?.pause();
         this.wantsPlayback = false;
         this.setState("error");
@@ -589,10 +728,34 @@ export class PlaybackEngine implements QueuePlaybackEngine {
           : "This track has no verified offline audio. Download it again when connected." });
         return;
       }
-    } else if (track.offlineOnly || (track.offlineTrackId && navigator.onLine === false)) {
+    } else if (!this.isRemoteOutput && (track.offlineOnly || (track.offlineTrackId && navigator.onLine === false))) {
+      if (this.isNativeOutput) await this.releaseNativePlayback();
+      if (this.destroyed || sequence !== this.loadSequence) return;
       this.active?.pause(); this.wantsPlayback = false; this.setState("error");
       this.emit("error", { key: track.key, message: "Open Downloads for this device before playing saved audio." }); return;
     }
+    if (native && (!this.remoteOutput || this.remoteOutput === native)) {
+      if (!local && native.canPlay(track)) {
+        if (!this.remoteOutput) this.attachNativeOutput(native);
+      } else if (this.remoteOutput === native) {
+        await this.releaseNativePlayback();
+        if (this.destroyed || sequence !== this.loadSequence) return;
+        this.activeSourceTrack = track;
+      }
+    }
+    if (this.remoteOutput) {
+      const output = this.remoteOutput;
+      const generation = ++this.remoteGeneration;
+      this.wantsPlayback = options.autoplay ?? true;
+      this.nativeEndedKey = null;
+      this.nativeVisit = undefined;
+      this.nativeError = undefined;
+      this.setState("loading");
+      try { await output.load(track, options); }
+      catch (error) { if (generation === this.remoteGeneration && sequence === this.loadSequence) this.remoteFailure(error); }
+      return;
+    }
+    if (local) track = { ...track, src: local };
     track = this.albumTrack(track);
     const startAt = Math.max(0, options.startAt ?? 0);
     const autoplay = options.autoplay ?? true;
@@ -656,14 +819,15 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   async play(): Promise<void> {
-    if (this.remoteOutput) {
-      this.wantsPlayback = true;
-      try { await this.remoteOutput.play(); } catch (error) { this.remoteFailure(error); }
-      return;
-    }
+    this.retryOnReconnect = false;
     if (this.offlineLookup) {
       this.wantsPlayback = true;
       this.setState("loading");
+      return;
+    }
+    if (this.remoteOutput) {
+      this.wantsPlayback = true;
+      try { await this.remoteOutput.play(); } catch (error) { this.remoteFailure(error); }
       return;
     }
     const output = this.active;
@@ -690,6 +854,9 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   isReadyForResume(): boolean {
+    if (this.remoteOutput && this.remoteOutput === this.nativeOutput) {
+      return this.remoteOutput.getSnapshot().state === "paused";
+    }
     if (this.remoteOutput) return false;
     const output = this.active;
     if (!output || this.pendingStartAt) return false;
@@ -699,7 +866,14 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   pause(): void {
+    this.retryOnReconnect = false;
     this.wantsPlayback = false;
+    if (this.offlineLookup) {
+      this.active?.pause();
+      if (this.isNativeOutput) void this.nativeOutput?.pause().catch(() => undefined);
+      this.setState("paused");
+      return;
+    }
     if (this.remoteOutput) {
       void this.remoteOutput.pause().catch((error) => this.remoteFailure(error));
       return;
@@ -710,6 +884,10 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   seek(seconds: number): void {
+    if (this.offlineLookup && Number.isFinite(seconds)) {
+      this.offlineStartAt = Math.max(0, seconds);
+      return;
+    }
     if (this.remoteOutput && Number.isFinite(seconds)) {
       void this.remoteOutput.seek(Math.max(0, seconds)).catch((error) => this.remoteFailure(error));
       return;
@@ -783,11 +961,13 @@ export class PlaybackEngine implements QueuePlaybackEngine {
       this.cancelTransition("transition-off");
     }
     this.applyMode(mode);
+    this.syncNativeAudioSettings();
   }
 
   setAlbumAware(enabled: boolean): void {
     if (this.albumAware === enabled) return;
     this.albumAware = enabled;
+    this.syncNativeAudioSettings();
     this.cancelTransition("album-mode-changed");
     this.gapless.discardPrepared();
     this.crossfade.discardPrepared();
@@ -821,6 +1001,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     if (this.destroyed || !key) return;
     if (this.activeSourceTrack?.key === key) this.activeSourceTrack = { ...this.activeSourceTrack, ...settings };
     if (this.upcomingSourceTrack?.key === key) this.upcomingSourceTrack = { ...this.upcomingSourceTrack, ...settings };
+    if (this.isNativeOutput && this.nativeOutput && this.activeSourceTrack) this.nativeOutput.updateTrack(key, settings);
     if (this.albumAware && ((this.active?.key === key && this.activeSourceTrack?.albumPlaybackId) ||
       (this.upcoming?.key === key && this.upcoming.albumPlaybackId))) {
       settings = { ...settings, trimStart: undefined, trimEnd: undefined, silenceTrim: undefined };
@@ -846,11 +1027,25 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   setCrossfadeSeconds(seconds: number): void {
     this.crossfadeSeconds = clampCrossfadeSeconds(seconds);
+    this.syncNativeAudioSettings();
     this.crossfade.replan();
   }
 
   setCrossfadeCurve(curve: CrossfadeCurve): void {
     this.crossfadeCurve = curve;
+    this.syncNativeAudioSettings();
+  }
+
+  private syncNativeAudioSettings() {
+    if (!this.isNativeOutput) return;
+    this.nativeOutput?.setAudioSettings({ mode: this.mode, seconds: this.crossfadeSeconds,
+      curve: this.crossfadeCurve, albumAware: this.albumAware });
+  }
+
+  isSeekable(): boolean | undefined {
+    if (this.remoteOutput) return this.remoteOutput.getSnapshot().seekable;
+    if (this.active instanceof MediaDeck && this.active.element.readyState < HAVE_METADATA) return undefined;
+    return this.active?.isSeekable();
   }
 
   setVolume(volume: number): void {
@@ -865,6 +1060,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   getPosition(): number {
+    if (this.offlineLookup) return this.offlineStartAt ?? 0;
     if (this.remoteOutput) return this.remoteOutput.getSnapshot().position;
     const saved = this.recovery.savedPosition();
     if (saved !== null) return saved;
@@ -872,6 +1068,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   getTrimmedStart(): number {
+    if (this.isNativeOutput) return this.nativeOutput?.getSnapshot().trimStart ?? 0;
     return this.active?.trim().start ?? 0;
   }
 
@@ -879,7 +1076,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     if (this.remoteOutput) {
       const remote = this.remoteOutput.getSnapshot();
       return { key: this.activeSourceTrack?.key ?? null, state: this.state,
-        position: remote.position, duration: remote.duration, mode: "off", transition: null };
+        position: remote.position, duration: remote.duration, seekable: remote.seekable,
+        mode: this.isNativeOutput ? this.mode : "off", transition: this.isNativeOutput && this.state === "transitioning" ? "crossfade" : null };
     }
     const duration = this.active?.duration() ?? Number.NaN;
     return {
@@ -909,6 +1107,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     this.cancelTransition("destroyed");
     this.detachRemote?.(); this.detachRemote = null;
     this.remoteOutput = null; ++this.remoteGeneration;
+    this.nativeOutput?.destroy();
     this.destroyed = true;
     this.wantsPlayback = false;
     this.sleepTimer.dispose();

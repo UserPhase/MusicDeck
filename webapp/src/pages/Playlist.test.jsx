@@ -36,6 +36,8 @@ jest.mock("../api/playlists", () => ({
   reorderPlaylistItems: jest.fn(),
   editPlaylistTracks: jest.fn(),
   getPlaylists: jest.fn(),
+  getPinnedPlaylists: jest.fn(async () => []),
+  getRecentlyPlayedPlaylists: jest.fn(async () => []),
   getPlaylistRecommendations: jest.fn(),
 }));
 
@@ -199,10 +201,10 @@ test("selection distinguishes duplicate occurrences and queues the selected grou
   fireEvent.contextMenu(screen.getByRole("row", { name: "Third by Artist" }), { clientX: 400, clientY: 250 });
   expect(screen.getByRole("row", { name: "First by Artist" })).toHaveAttribute("aria-selected", "true");
   expect(screen.getByRole("row", { name: "Second by Artist" })).toHaveAttribute("aria-selected", "false");
-  fireEvent.click(screen.getByRole("menuitem", { name: "Play Next" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Play next" }));
   await waitFor(() => expect(playTracksNext).toHaveBeenCalledWith([editablePlaylist.entry[0], editablePlaylist.entry[2]]));
   fireEvent.contextMenu(screen.getByRole("row", { name: "Third by Artist" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: /Add to Queue/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Add to queue/ }));
   await waitFor(() => expect(queueTracks).toHaveBeenCalledWith([editablePlaylist.entry[0], editablePlaylist.entry[2]]));
 });
 
@@ -234,7 +236,7 @@ test("Ctrl/Cmd+A selects the entire playlist without row focus and background cl
   fireEvent.keyDown(document.body, { key: "a", metaKey: true });
   rows().forEach((row) => expect(row).toHaveAttribute("aria-selected", "true"));
   fireEvent.contextMenu(screen.getByRole("row", { name: "Second by Artist" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: /Add to Queue/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Add to queue/ }));
   await waitFor(() => expect(queueTracks).toHaveBeenCalledWith(editablePlaylist.entry));
   rows().forEach((row) => expect(row).toHaveAttribute("aria-selected", "true"));
   fireEvent.click(document.body);
@@ -271,9 +273,9 @@ test("right-clicking an unselected row replaces the old selection and opens acti
   expect(screen.getByRole("row", { name: "First by Artist" })).toHaveAttribute("aria-selected", "false");
   expect(second).toHaveAttribute("aria-selected", "true");
   expect(playContext).not.toHaveBeenCalled();
-  expect(within(menu).getByRole("menuitem", { name: "Add to Playlist..." })).toBeInTheDocument();
+  expect(within(menu).getByRole("menuitem", { name: "Add to playlist" })).toBeInTheDocument();
   expect(within(menu).getByRole("menuitem", { name: "Remove from Playlist" })).toBeInTheDocument();
-  fireEvent.click(within(menu).getByRole("menuitem", { name: /Add to Queue/ }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: /Add to queue/ }));
   await waitFor(() => expect(queueTracks).toHaveBeenCalledWith([editablePlaylist.entry[1]]));
 });
 
@@ -329,12 +331,12 @@ test("Add to Playlist loads destinations and sends one idempotent batch", async 
   editPlaylistTracks.mockResolvedValue(editablePlaylist);
   fireEvent.keyDown(await screen.findByRole("row", { name: "First by Artist" }), { key: "a", ctrlKey: true });
   fireEvent.contextMenu(screen.getByRole("row", { name: "First by Artist" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Add to Playlist..." }));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Road Trip" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add to playlist" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Road Trip" }));
   await waitFor(() => expect(editPlaylistTracks).toHaveBeenCalledWith("destination", {
     action: "add", trackIds: ["same", "two"],
   }));
-  await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add to playlist" })).not.toBeInTheDocument());
 });
 
 test("downloads deduplicate song IDs and clearly report partial failures", async () => {

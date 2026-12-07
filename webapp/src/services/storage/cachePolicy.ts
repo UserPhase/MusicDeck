@@ -7,6 +7,7 @@ export const ARTWORK_CACHE_PREFIX = `${PWA_CACHE_PREFIX}artwork-${CACHE_VERSION}
 export const CATALOG_CACHE_PREFIX = `${PWA_CACHE_PREFIX}catalog-${CACHE_VERSION}-`;
 export const ARTWORK_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const ARTWORK_MAX_ITEMS = 1000;
+export const ALBUM_ARTWORK_LOOKUP_PATH = "/api/metadata/album-artwork";
 
 export function isArtworkCache(name: string): boolean {
   return name.startsWith(`${PWA_CACHE_PREFIX}artwork-`);
@@ -43,5 +44,8 @@ export function isAudioRequest(request: Pick<Request, "url" | "destination"> & {
 }
 export function isArtworkPath(path: string): boolean {
   try { if (/^\/api\/artwork\/mdplart_/.test(decodeURIComponent(path))) return false; } catch { return false; }
-  return /^\/api\/artwork\/[^/]+(?:\/[^/]+)?$/.test(path);
+  return path === ALBUM_ARTWORK_LOOKUP_PATH || /^\/api\/artwork\/[^/]+(?:\/[^/]+)?$/.test(path);
+}
+export function isExternalArtworkPath(path: string): boolean {
+  return path === ALBUM_ARTWORK_LOOKUP_PATH || path.startsWith("/api/artwork/external/");
 }

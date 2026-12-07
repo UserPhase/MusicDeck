@@ -656,11 +656,15 @@ async fn auth_session_handler(
     headers: HeaderMap,
     opt_user: OptionalUser,
 ) -> Response {
+    // A missing or expired session is an ordinary signed-out state. Clients
+    // must be able to distinguish this from a proxy-level 401/403.
     let mut resp = Json(json!({
         "authenticated": opt_user.0.is_some(),
         "user": opt_user.0.as_ref().map(|u| &u.user),
     }))
     .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 
     if let (Some(user), Some(sessions), Some(sid)) = (
         &opt_user.0,

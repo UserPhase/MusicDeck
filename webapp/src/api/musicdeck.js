@@ -289,12 +289,14 @@ export async function login(username, password, options = {}) {
   return data.user;
 }
 
-export async function logout() {
-  await request("/api/auth/logout", { method: "POST" });
+export async function logout(signal) {
+  await request("/api/auth/logout", { method: "POST", signal });
 }
 
 export async function getCurrentSession(signal) {
-  return request("/api/auth/session", signal ? { signal } : {});
+  return request("/api/auth/session", {
+    cache: "no-store", redirect: "error", headers: { Accept: "application/json" }, signal,
+  });
 }
 
 export async function changePassword(currentPassword, newPassword) {
@@ -356,6 +358,10 @@ export const USER_SETTINGS_CHANGED_EVENT = "musicdeck:user-settings-changed";
 
 export async function getPublicConfig() {
   return request("/api/public/config");
+}
+
+export async function getAdminConfig(signal) {
+  return request("/api/admin/config", { signal });
 }
 
 export async function updateAppConfig(config) {
@@ -1040,8 +1046,8 @@ export async function searchNavidrome(query, options = {}) {
   };
 }
 
-export async function getPlaylists() {
-  const data = await request("/api/playlists", { cache: "no-store" });
+export async function getPlaylists(signal) {
+  const data = await request("/api/playlists", { cache: "no-store", ...(signal && { signal }) });
   return (data.playlists || []).map(toPlaylist);
 }
 
@@ -1194,7 +1200,11 @@ export async function getExternalCharts() {
 }
 
 export async function getPersonalizedDiscovery() {
-  return request("/api/discovery/personalized");
+  const result = await request("/api/discovery/personalized", { cache: "no-store" });
+  if (!["tracks", "artists", "albums"].every((key) => Array.isArray(result?.[key]))) {
+    throw new Error("The server returned an unexpected Discover response.");
+  }
+  return result;
 }
 
 export async function hydrateExternalPreviews(tracks) {

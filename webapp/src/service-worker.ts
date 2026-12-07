@@ -5,7 +5,7 @@ import { autoDownloadPolicies } from "./services/storage/AutoDownloadPolicyManag
 import {
   ARTWORK_CACHE_PREFIX, ARTWORK_MAX_AGE_MS, ARTWORK_MAX_ITEMS, CATALOG_CACHE_PREFIX,
   METADATA_CACHE, SHELL_CACHE as SHELL_PREFIX, STATIC_CACHE as STATIC_PREFIX, isAudioRequest, isArtworkCache,
-  isArtworkPath, isStaleWebCache, isCatalogPath, isCatalogCache, isPurgeableWebCache,
+  isArtworkPath, isExternalArtworkPath, isStaleWebCache, isCatalogPath, isCatalogCache, isPurgeableWebCache,
 } from "./services/storage/cachePolicy";
 
 declare const self: ServiceWorkerGlobalScope & {
@@ -74,7 +74,7 @@ self.addEventListener("install", (event) => {
       const response = await fetch(new Request(target, {
         cache: revision === null ? "default" : "reload", credentials: "same-origin",
       }));
-      if (!acceptable(response) || (target !== shellUrl && isHtml(response))) {
+      if (target === shellUrl ? !(await isMusicDeckShell(response)) : !usableAsset(target, response)) {
         throw new Error(`Could not prepare offline asset (${response.status})`);
       }
       await (target === shellUrl ? shell : assets).put(target, response);
@@ -132,26 +132,54 @@ async function accountCache(request: Request, event: FetchEvent, kind: "artwork"
 function isHtml(response: Response): boolean {
   return response.headers.get("content-type")?.includes("text/html") ?? false;
 }
+async function isMusicDeckShell(response: Response): Promise<boolean> {
+  return acceptable(response) && !response.redirected && isHtml(response) &&
+    /<meta\s+name=["']musicdeck-shell["']\s+content=["']1["']/i.test(await response.clone().text());
+}
+
+function usableAsset(url: string, response: Response): boolean {
+  if (!acceptable(response) || response.redirected || isHtml(response)) return false;
+  const path = new URL(url).pathname;
+  const mime = response.headers.get("content-type")?.split(";", 1)[0].trim();
+  if (/\.m?js$/i.test(path)) return Boolean(mime && /^(text|application)\/(x-)?(java|ecma)script$/i.test(mime));
+  if (/\.css$/i.test(path)) return mime === "text/css";
+  return true;
+}
+
 async function cacheFirstAsset(request: Request, event: FetchEvent): Promise<Response> {
   const cache = await caches.open(STATIC_CACHE);
   const cached = await cache.match(request);
-  if (cached) return cached;
+  if (cached && usableAsset(request.url, cached)) return cached;
   const response = await fetch(request);
-  if (acceptable(response) && !isHtml(response)) {
+  if (usableAsset(request.url, response)) {
     event.waitUntil(cache.put(request, response.clone()).catch(report));
   }
   return response;
 }
 async function navigate(request: Request): Promise<Response> {
-  try { return await fetch(request); }
+  let shell: Response | undefined;
+  try { shell = await (await caches.open(SHELL_CACHE)).match(shellUrl); }
+  catch (error) { report(error); }
+  const search = new URL(request.url).searchParams;
+  const androidResume = search.get("android-resume") === "1";
+  if (androidResume && search.get("android-shell") === "cache" && shell) return shell;
+  const controller = new AbortController();
+  const timeout = shell ? setTimeout(() => controller.abort(), androidResume ? 1000 : 5000) : undefined;
+  try {
+    const response = await fetch(request, { signal: controller.signal });
+    if (shell && (response.status >= 500 ||
+      (androidResume && (response.status === 401 || response.status === 403 || (response.ok && !await isMusicDeckShell(response)))))) {
+      return shell;
+    }
+    return response;
+  }
   catch (error) {
-    const shell = await (await caches.open(SHELL_CACHE)).match(shellUrl);
     if (shell) return shell;
     report(error);
     return new Response("MusicDeck is offline. Reconnect once to prepare this device.", {
       status: 503, headers: { "Content-Type": "text/plain; charset=utf-8" },
     });
-  }
+  } finally { clearTimeout(timeout); }
 }
 self.addEventListener("fetch", (event) => {
   const { request } = event;
@@ -170,7 +198,7 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate" && !url.pathname.startsWith("/api/")) {
     event.respondWith(navigate(request));
   } else if (isArtworkPath(url.pathname)) {
-    const external = url.pathname.startsWith("/api/artwork/external/");
+    const external = isExternalArtworkPath(url.pathname);
     if (!owner && event.clientId) event.waitUntil(self.clients.get(event.clientId).then((client) => {
       client?.postMessage({ type: "MUSICDECK_REQUEST_CACHE_POLICY" });
     }));
@@ -206,7 +234,7 @@ self.addEventListener("message", (event) => {
           else {
             const cache = await caches.open(name);
             for (const key of await cache.keys()) {
-              if (new URL(key.url).pathname.startsWith("/api/artwork/external/")) await cache.delete(key);
+              if (isExternalArtworkPath(new URL(key.url).pathname)) await cache.delete(key);
             }
           }
         }

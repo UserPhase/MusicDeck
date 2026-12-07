@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import DownloadsView from "./DownloadsView";
 import { offlineDownloadEngine as engine, storageBoundary } from "../services/storage/OfflineDownloadEngine";
@@ -105,11 +105,11 @@ test("mobile downloads remove a verified track through its track actions and con
     mount();
     await screen.findByRole("button", { name: "Play Saved song" });
     expect(screen.getByRole("table", { name: "Verified offline tracks" })).toHaveClass("track-list--mobile");
-    const remove = screen.getByRole("menuitem", { name: "Remove download" });
+    const remove = screen.getByRole("button", { name: "Remove download" });
     expect(screen.getByTestId("track-actions")).toContainElement(remove);
     fireEvent.click(remove);
     expect(engine.purgeDownloadedTrack).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Remove download" }));
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Remove download" }));
     expect(engine.purgeDownloadedTrack).toHaveBeenCalledWith("one");
     await screen.findByText("Offline audio removed.");
   } finally {

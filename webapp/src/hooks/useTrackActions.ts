@@ -11,7 +11,9 @@ import { externalActions } from "../services/externalActions";
 import { discoveryInput, useSavedDiscoveries } from "./useSavedDiscoveries";
 import type { Track } from "../components/TrackRow";
 
-export type TrackActionName = "playNext" | "addToQueue" | "addToPlaylist" | "toggleFavorite" | "downloadSelected" | "hideFromRecommendations" | "saveForLater" | "startRadio";
+export type TrackActionName = "playNext" | "addToQueue" | "addToPlaylist" | "removeFromPlaylist" | "createPlaylistAndAdd" | "toggleFavorite" | "downloadSelected" | "hideFromRecommendations" | "saveForLater" | "startRadio";
+export type PlaylistRemoval = { id: string; itemIds: string[]; expectedItemIds: string[] };
+type PlaylistDestination = string | { name: string } | PlaylistRemoval;
 export interface TrackActionResult { completed: number; imported: number; queued: number; playlistId?: string }
 export class TrackActionError extends Error {
   constructor(message: string, readonly completed = 0, readonly failedIds: readonly string[] = []) { super(message); this.name = "TrackActionError"; }
@@ -63,15 +65,16 @@ export function useTrackActions(target: Track | readonly Track[]) {
   const mounted = useRef(false), locked = useRef(false);
   const operationToken = useRef<symbol | null>(null);
   const favoriteRetry = useRef<{ key: string; favorite: boolean; ids: ReadonlySet<string> } | null>(null);
+  const createdPlaylist = useRef<{ name: string; id: string } | null>(null);
   const live = useRef({ player, owner, canImport, saved, target });
   live.current = { player, owner, canImport, saved, target };
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { operationToken.current = null; locked.current = false; favoriteRetry.current = null; setBusy(null); setError(""); }, [owner]);
+  useEffect(() => { operationToken.current = null; locked.current = false; favoriteRetry.current = null; createdPlaylist.current = null; setBusy(null); setError(""); }, [owner]);
   const tracks = (Array.isArray(target) ? target : [target]).map(normalizeActionTrack);
   const allLibrary = tracks.length > 0 && tracks.every(isLibraryActionTrack);
   const allFavorite = tracks.length > 0 && tracks.every((track) => player?.likedSongIds?.has(track.id));
 
-  async function perform(name: TrackActionName, playlistId?: string, targets?: readonly Track[]): Promise<TrackActionResult> {
+  async function perform(name: TrackActionName, destination?: PlaylistDestination, targets?: readonly Track[]): Promise<TrackActionResult> {
     if (locked.current) throw new TrackActionError("Another track action is still running.");
     const current = live.current;
     const ownerAtStart = current.owner;
@@ -94,7 +97,7 @@ export function useTrackActions(target: Track | readonly Track[]) {
     if (!chosen.length) reject("Select at least one track.");
     if (chosen.some((track) => !String(track.id).trim())) reject("A selected track has no valid ID. Refresh this collection and select it again.");
     const unique = [...new Map(chosen.map((track) => [String(track.id), track])).values()];
-    if (["addToPlaylist", "toggleFavorite"].includes(name) && !unique.every(isLibraryActionTrack)) {
+    if (["addToPlaylist", "removeFromPlaylist", "createPlaylistAndAdd", "toggleFavorite"].includes(name) && !unique.every(isLibraryActionTrack)) {
       reject("Import external tracks to your library before liking them or adding them to a playlist.");
     }
     if (!["playNext", "addToQueue", "startRadio"].includes(name) && !ownerAtStart) reject("Sign in to change your saved music.");
@@ -102,6 +105,7 @@ export function useTrackActions(target: Track | readonly Track[]) {
     const token = Symbol(name); operationToken.current = token; locked.current = true; setBusy(name); setError("");
     window.addEventListener("musicdeck:navigation", navigation);
     let completed = 0, imported = 0, queued = 0;
+    let playlistId: string | undefined;
     const failed: string[] = [], messages: string[] = [];
     const each = async (items: Track[], operation: (track: Track) => Promise<void>) => {
       for (const track of items) {
@@ -136,8 +140,34 @@ export function useTrackActions(target: Track | readonly Track[]) {
         if (!radio.length) throw new TrackActionError("No eligible tracks are available for this radio station.");
         await current.player.playQueue(radio, 0); completed = radio.length;
       } else if (name === "addToPlaylist") {
-        if (!playlistId) throw new TrackActionError("Choose a destination playlist.");
+        if (typeof destination !== "string" || !destination) throw new TrackActionError("Choose a destination playlist.");
+        playlistId = destination;
+        await add(destination, unique);
+      } else if (name === "removeFromPlaylist") {
+        if (unique.length !== 1 || typeof destination !== "object" || !("itemIds" in destination) || !destination.itemIds.length) {
+          throw new TrackActionError("Refresh the playlist membership and try again.");
+        }
+        const { id, itemIds, expectedItemIds } = destination;
+        const playlist = await editPlaylistTracks(id, { action: "remove", itemIds, expectedItemIds });
+        assertCurrent();
+        playlistId = id;
+        completed = 1;
+        window.dispatchEvent(new CustomEvent("playlistsChanged", { detail: { playlistId: id, playlist } }));
+      } else if (name === "createPlaylistAndAdd") {
+        if (typeof destination !== "object" || !("name" in destination) || !destination.name.trim()) {
+          throw new TrackActionError("Enter a playlist name.");
+        }
+        const name = destination.name.trim();
+        if (createdPlaylist.current?.name !== name) {
+          const playlist = await createPlaylist(name);
+          assertCurrent();
+          if (!playlist?.id) throw new TrackActionError("The server did not confirm the new playlist.");
+          createdPlaylist.current = { name, id: String(playlist.id) };
+          window.dispatchEvent(new Event("playlistsChanged"));
+        }
+        playlistId = createdPlaylist.current.id;
         await add(playlistId, unique);
+        createdPlaylist.current = null;
       } else if (name === "toggleFavorite") {
         const key = JSON.stringify(unique.map((track) => String(track.id)));
         const retry = favoriteRetry.current?.key === key ? favoriteRetry.current : null;
@@ -188,7 +218,7 @@ export function useTrackActions(target: Track | readonly Track[]) {
     }
   }
   return { busy, error, allLibrary, allFavorite, tracks,
-    execute: (name: TrackActionName, targets: readonly Track[], playlistId?: string) => perform(name, playlistId, targets),
+    execute: (name: TrackActionName, targets: readonly Track[], destination?: PlaylistDestination) => perform(name, destination, targets),
     canDownload: allLibrary || canImport,
     playNext: () => perform("playNext"), addToQueue: () => perform("addToQueue"),
     addToPlaylist: (id: string) => perform("addToPlaylist", id), toggleFavorite: () => perform("toggleFavorite"),

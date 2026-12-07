@@ -63,7 +63,9 @@ import DownloadsView from "./views/DownloadsView";
 import NewReleasesView from "./views/NewReleasesView";
 import { PartyHostBridge } from "./components/playlists/PlaylistPartyPanel";
 import PlaylistUndoShortcuts from "./components/playlists/PlaylistUndoShortcuts";
+import TrackActionFeedback from "./components/TrackActionFeedback";
 import useAutoDownloadSync from "./hooks/useAutoDownloadSync";
+import { markAppShellReady } from "./services/serviceWorkerRegistration";
 import useGlobalHotkeys from "./hooks/useGlobalHotkeys";
 import DesktopServerModal from "./components/desktop/DesktopServerModal";
 import DesktopUpdateBanner from "./components/desktop/DesktopUpdateBanner";
@@ -335,21 +337,29 @@ function AuthenticatedApp() {
 
 
 function AppContent() {
-  const { isLoading, isAuthenticated } = useAuth();
+  const { status, isLoading, isAuthenticated, isReconnecting } = useAuth();
+
+  useEffect(() => {
+    document.documentElement.dataset.musicdeckBooted = "true";
+    if (!isLoading) markAppShellReady();
+  }, [isLoading]);
 
   if (isLoading) {
     return <div className="loading">Loading...</div>;
   }
 
   if (!isAuthenticated) {
+    const downloads = <><DownloadsView /><Player /></>;
+    const fallbackPath = isReconnecting || status === "downloads-only" || navigator.onLine === false ? "/downloads" : "/login";
     return (
       <>
         {isDesktopRuntime() && <DesktopPlaybackBridge />}
         <Routes>
-          <Route path="/login" element={<Login />} />
-          <Route path="/playlist-share" element={<Login redirectTo="/playlist-share" />} />
-          <Route path="/downloads" element={<><DownloadsView /><Player /></>} />
-          <Route path="*" element={<Navigate to={navigator.onLine === false ? "/downloads" : "/login"} replace />} />
+          {!isReconnecting && <Route path="/login" element={<Login />} />}
+          {!isReconnecting && <Route path="/playlist-share" element={<Login redirectTo="/playlist-share" />} />}
+          <Route path="/downloads" element={downloads} />
+          {status === "checking-with-downloads" && <Route path="/" element={downloads} />}
+          <Route path="*" element={<Navigate to={fallbackPath} replace />} />
         </Routes>
       </>
     );
@@ -372,12 +382,13 @@ function App() {
   return (
     <QueryClientProvider client={artistOverviewQueryClient}>
       <BrowserRouter>
-        <OfflineStatusBanner />
         <BrandingProvider>
           <AuthProvider>
+            <OfflineStatusBanner />
             <PrivacyProvider>
             <PlayerProvider>
               <PlaylistUndoShortcuts />
+              <TrackActionFeedback />
               <AppContent />
               {isDesktopRuntime() && (
                 <>

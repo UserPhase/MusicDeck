@@ -19,7 +19,7 @@ class RouteErrorBoundary extends Component {
 
   render() {
     if (!this.state.failed) return this.props.children;
-    return <div className="loading" role="alert">
+    return <div className="loading" role="alert" data-musicdeck-route-failed>
       <p>This page could not load. Reconnect if you are offline, then reload.</p>
       <button type="button" onClick={() => window.location.reload()}>Reload MusicDeck</button>
     </div>;
@@ -29,7 +29,7 @@ class RouteErrorBoundary extends Component {
 export default function RouteBoundary({ children }) {
   const { pathname } = useLocation();
   return <RouteErrorBoundary path={pathname}>
-    <Suspense fallback={<div className="loading" role="status">Loading page…</div>}>
+    <Suspense fallback={<div className="loading" role="status" data-musicdeck-route-loading>Loading page…</div>}>
       {children}
     </Suspense>
   </RouteErrorBoundary>;
