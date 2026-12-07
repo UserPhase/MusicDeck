@@ -39,7 +39,6 @@ import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.MediaStyleNotificationHelper
-import com.google.common.util.concurrent.Futures
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONArray
@@ -327,9 +326,11 @@ class MusicDeckPlaybackService : MediaSessionService() {
     private fun expectsPlayback() = player.playWhenReady && player.currentMediaItem != null &&
         (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_READY || recovery != null)
 
-    override fun onUpdateNotificationAsync(session: MediaSession, startInForegroundRequired: Boolean) =
-        if (startingPlayback) Futures.immediateFuture<Void?>(null)
-        else super.onUpdateNotificationAsync(session, startInForegroundRequired || expectsPlayback())
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        if (!startingPlayback) {
+            super.onUpdateNotification(session, startInForegroundRequired || expectsPlayback())
+        }
+    }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (queuedStart == null && !startingPlayback && !expectsPlayback()) super.onTaskRemoved(rootIntent)
