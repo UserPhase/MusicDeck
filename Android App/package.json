@@ -1,6 +1,6 @@
 {
   "name": "musicdeck-android",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "private": true,
   "description": "Android Tauri shell for the shared MusicDeck React app.",
   "scripts": {
