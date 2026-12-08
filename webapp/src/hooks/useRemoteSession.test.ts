@@ -11,6 +11,7 @@ const snapshot: RemotePlaybackSnapshot = { trackId: "one", exactPositionMs: 1234
 class FakeSocket {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
+  static readonly CLOSED = 3;
   static readonly instances: FakeSocket[] = [];
   readyState = 0;
   bufferedAmount = 0;
@@ -329,8 +330,10 @@ test("requires an explicit target gesture and preserves exact preparation/start 
   expect(ws.sent).toContainEqual({ type: "STARTED", transferId: "transfer" });
   await receive(ws, { type: "TRANSFER_COMPLETE", transferId: "transfer" });
 });
-test("source keeps playing until PAUSE_FOR_TRANSFER and captures before pausing", async () => {
+test("source acknowledges only after pause and sends its final position and prior play intent", async () => {
   const player = adapter();
+  let confirmPause!: () => void;
+  player.pause.mockImplementationOnce(() => new Promise<void>(resolve => { confirmPause = resolve; }));
   renderHook(() => useRemoteSession("user", player));
   const ws = FakeSocket.instances[0]; act(() => ws.open());
   await receive(ws, { type: "REQUEST_SNAPSHOT", transferId: "transfer" });
@@ -339,9 +342,78 @@ test("source keeps playing until PAUSE_FOR_TRANSFER and captures before pausing"
   await receive(ws, { type: "PAUSE_FOR_TRANSFER", transferId: "transfer" });
   expect(player.capture).toHaveBeenCalledTimes(2);
   expect(player.pause).toHaveBeenCalledTimes(1);
-  expect(ws.sent).toContainEqual({ type: "SOURCE_PAUSED", transferId: "transfer", snapshot });
+  expect(ws.sent.some(frame => frame.type === "SOURCE_PAUSED")).toBe(false);
+  const exactPositionMs = snapshot.exactPositionMs + 123.5;
+  player.state.mockReturnValue({ ...initial, position_ms: exactPositionMs });
+  player.capture.mockReturnValue({ ...snapshot, exactPositionMs, playing: false });
+  await act(async () => confirmPause());
+  expect(ws.sent).toContainEqual({ type: "SOURCE_PAUSED", transferId: "transfer", snapshot: { ...snapshot, exactPositionMs } });
   await receive(ws, { type: "ABORT_TRANSFER", transferId: "transfer", resume: true });
   expect(player.command).toHaveBeenCalledWith({ type: "PLAY" }, expect.any(AbortSignal));
+});
+
+test("sends a transfer failure instead of acknowledging a rejected source pause", async () => {
+  const player = adapter();
+  player.pause.mockRejectedValueOnce(new Error("Native pause failed"));
+  renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0]; act(() => ws.open());
+  await receive(ws, { type: "REQUEST_SNAPSHOT", transferId: "transfer" });
+  await receive(ws, { type: "PAUSE_FOR_TRANSFER", transferId: "transfer" });
+  expect(ws.sent.some(frame => frame.type === "SOURCE_PAUSED")).toBe(false);
+  expect(ws.sent).toContainEqual({ type: "TRANSFER_FAILED", transferId: "transfer", message: "Native pause failed" });
+});
+
+test.each([true, false])("waits for staged target rollback, acknowledged on success only (%s)", async succeeds => {
+  let finish!: () => void;
+  let fail!: (error: Error) => void;
+  const rollbackTransfer = jest.fn(() => new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; }));
+  const player = { ...adapter(), rollbackTransfer };
+  const { result } = renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0]; act(() => ws.open());
+  await act(async () => { await result.current.enable(); });
+  await receive(ws, { type: "INITIALIZE_PLAYER", transferId: "handoff", snapshot });
+  await receive(ws, { type: "ABORT_TRANSFER", transferId: "handoff" });
+  expect(rollbackTransfer).toHaveBeenCalledTimes(1);
+  expect(ws.sent.some(frame => frame.type === "TRANSFER_ROLLED_BACK")).toBe(false);
+  await act(async () => { if (succeeds) finish(); else fail(new Error("Native rollback failed")); });
+  expect(ws.sent.some(frame => frame.type === "TRANSFER_ROLLED_BACK")).toBe(succeeds);
+  if (!succeeds) expect(result.current.error).toBe("Native rollback failed");
+});
+
+test("aborts delayed target startup at the server deadline without sending STARTED", async () => {
+  let finish!: () => void;
+  const player = adapter();
+  player.start.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  const { result } = renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0]; act(() => ws.open());
+  await act(async () => { await result.current.enable(); });
+  await receive(ws, { type: "INITIALIZE_PLAYER", transferId: "handoff", snapshot });
+  await receive(ws, { type: "START_TRANSFER", transferId: "handoff", snapshot, timeoutMs: 1000 });
+  expect(ws.sent.some(frame => frame.type === "STARTED")).toBe(false);
+  await act(async () => { jest.advanceTimersByTime(900); finish(); });
+  expect(player.prepare.mock.calls[0][1].aborted).toBe(true);
+  expect(ws.sent.some(frame => frame.type === "STARTED")).toBe(false);
+  expect(ws.sent).toContainEqual({ type: "TRANSFER_FAILED", transferId: "handoff", message: "Playback handoff timed out" });
+});
+
+test.each([
+  [{ type: "PAUSE" }, { playing: false }],
+  [{ type: "SEEK", position_ms: 5000 }, { position_ms: 5000 }],
+  [{ type: "SET_VOLUME", volume: .25 }, { volume: .25 }],
+])("reports %j only after confirmed completion and reports errors", async (command, applied) => {
+  let finish!: () => void;
+  const player = adapter();
+  player.command.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0]; act(() => ws.open());
+  await receive(ws, { type: "EXECUTE", requestId: "action", command });
+  expect(ws.sent.some(frame => frame.type === "COMMAND_RESULT")).toBe(false);
+  player.state.mockReturnValue({ ...initial, ...applied });
+  await act(async () => finish());
+  expect(ws.sent).toContainEqual({ type: "COMMAND_RESULT", requestId: "action", ok: true, state: { ...initial, ...applied } });
+  player.command.mockRejectedValueOnce(new Error("Output rejected the operation"));
+  await receive(ws, { type: "EXECUTE", requestId: "failed", command });
+  expect(ws.sent).toContainEqual({ type: "COMMAND_RESULT", requestId: "failed", ok: false, message: "Output rejected the operation" });
 });
 
 test.each([true, false])("sends playlist attribution only when the server supports it (%s)", async (supported) => {
@@ -533,6 +605,53 @@ async function acknowledgeLease(ws: FakeSocket) {
     device_id: probe?.device_id, leaseGeneration: probe?.leaseGeneration });
 }
 
+test("keeps a detached playback owner remote until authoritative ownership clears", async () => {
+  const { result } = renderHook(() => useRemoteSession("user", adapter()));
+  const ws = FakeSocket.instances[0];
+  act(() => ws.open());
+  const phone = { ...initial, device_id: "phone", device_name: "Phone", device_type: "phone",
+    is_active_player: true, can_receive: true, playing: true };
+  await receive(ws, { type: "DEVICES", devices: [phone], live_state_protocol: true });
+  await receive(ws, { type: "INITIAL_STATE", state: ownedState("phone", Date.now()), server_time: Date.now() });
+  expect(result.current.activeDevice?.device_id).toBe("phone");
+  await receive(ws, { type: "DEVICES", devices: [], live_state_protocol: true });
+  expect(result.current.activeDevice).toBeNull();
+  expect(result.current.isRemote).toBe(true);
+  await act(async () => {
+    await expect(result.current.command({ type: "PLAY" })).rejects.toThrow("The active device is reconnecting.");
+  });
+  expect(ws.sent.some(frame => frame.type === "COMMAND")).toBe(false);
+  await receive(ws, { type: "STATE_SYNC", server_time: Date.now(),
+    state: { ...ownedState("phone", Date.now(), 2), device_id: null, track: null, is_playing: false } });
+  expect(result.current.isRemote).toBe(false);
+});
+
+test.each([true, false])("session revocation silences immediately and acknowledges only a confirmed stop (%s)", async stopped => {
+  const player = { ...adapter(), setPlaybackLeaseDeadline: jest.fn() };
+  player.state.mockReturnValue({ ...initial, playing: true });
+  let confirm!: () => void;
+  let reject!: (error: Error) => void;
+  player.pause.mockReturnValue(new Promise<void>((resolve, fail) => { confirm = resolve; reject = fail; }));
+  const { result } = renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0];
+  act(() => ws.open());
+  await receive(ws, { type: "INITIAL_STATE", server_time: Date.now(), playbackLeaseProtocol: 1,
+    playbackLeaseMs: 5000, leaseGeneration: "owner", state: ownedState(result.current.deviceId, Date.now()) });
+  await acknowledgeLease(ws);
+  await receive(ws, { type: "SESSION_REVOKED" });
+  expect(player.setPlaybackLeaseDeadline).toHaveBeenLastCalledWith(0);
+  expect(player.pause).toHaveBeenCalledTimes(1);
+  expect(ws.sent.some(frame => frame.type === "PLAYBACK_STOPPED")).toBe(false);
+  await receive(ws, { type: "EXECUTE", requestId: "late", command: { type: "PLAY" } });
+  expect(player.command).not.toHaveBeenCalled();
+  await act(async () => { if (stopped) confirm(); else reject(new Error("Pause failed")); });
+  expect(ws.sent.some(frame => frame.type === "PLAYBACK_STOPPED")).toBe(stopped);
+  act(() => ws.close(4001, "Session revoked"));
+  act(() => jest.advanceTimersByTime(60_000));
+  expect(result.current.status).toBe("unavailable");
+  expect(FakeSocket.instances).toHaveLength(1);
+});
+
 test("rejoins the same owner after a socket error and pauses on authoritative takeover", async () => {
   const player = adapter();
   player.state.mockReturnValue({ ...initial, playing: true });
@@ -596,7 +715,7 @@ test("a backend restart within the lease keeps established audio playing", async
   expect(player.pause).not.toHaveBeenCalled();
 });
 
-test("a heartbeat timeout backs off and keeps audio playing through an extended outage", async () => {
+test("a heartbeat timeout backs off and fences the shared output at the last confirmed lease deadline", async () => {
   const player = adapter();
   player.state.mockReturnValue({ ...initial, playing: true });
   const { result } = renderHook(() => useRemoteSession("user", player));
@@ -614,9 +733,60 @@ test("a heartbeat timeout backs off and keeps audio playing through an extended 
   expect(ws.readyState).toBe(3);
   expect(result.current.status).toBe("reconnecting");
   expect(player.pause).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(3_899));
+  expect(player.pause).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(1));
+  expect(player.pause).toHaveBeenCalledTimes(1);
   act(() => jest.advanceTimersByTime(60_000));
   expect(FakeSocket.instances.length).toBeGreaterThan(1);
-  expect(player.pause).not.toHaveBeenCalled();
+  expect(player.pause).toHaveBeenCalledTimes(1);
+});
+
+test("the Android bridge publishes background state, detaches without releasing, and rejoins the same device", async () => {
+  const port = { postMessage: jest.fn(), onmessage: null as ((event: MessageEvent) => void) | null };
+  Object.defineProperty(window, "musicdeckAndroidRemote", { configurable: true, value: port });
+  const player = { ...adapter(), setPlaybackLeaseDeadline: jest.fn() };
+  const outgoing = () => port.postMessage.mock.calls.map(([text]) => JSON.parse(text));
+  const deliver = async (id: number, event: string, data?: object) =>
+    act(async () => port.onmessage?.(new MessageEvent("message", {
+      data: JSON.stringify({ id, event, data: data && JSON.stringify(data) }),
+    })));
+  try {
+    const first = renderHook(() => useRemoteSession("account", player));
+    const firstAttach = outgoing().at(-1);
+    expect(firstAttach).toMatchObject({ action: "attach", account: "account" });
+    await deliver(firstAttach.id, "open");
+    const id = first.result.current.deviceId;
+    await deliver(firstAttach.id, "message", { type: "INITIAL_STATE", server_time: Date.now(),
+      playbackLeaseProtocol: 1, playbackLeaseMs: 5000, leaseGeneration: "native", state: ownedState(id, Date.now()) });
+    expect(first.result.current.status).toBe("connected");
+    const leaseDeadline = performance.now() + 1_000;
+    await deliver(firstAttach.id, "message", { type: "ANDROID_OUTPUT_LEASE", remainingMs: 4900, expiresAt: Date.now() + 1000 });
+    expect(player.setPlaybackLeaseDeadline).toHaveBeenLastCalledWith(leaseDeadline);
+    expect(outgoing().filter(frame => frame.data).map(frame => JSON.parse(frame.data).type)).not.toContain("RENEW_PLAYBACK_LEASE");
+    act(() => setDesktopForeground(false));
+    await deliver(firstAttach.id, "message", { type: "STATE_SYNC", server_time: Date.now(),
+      state: { ...ownedState(id, Date.now(), 2), track: { id: "locked-screen", title: "Native transition" }, is_playing: false } });
+    expect(first.result.current.playback?.track?.id).toBe("locked-screen");
+    expect(first.result.current.playback?.is_playing).toBe(false);
+    first.unmount();
+    expect(outgoing().at(-1)).toMatchObject({ action: "detach", id: firstAttach.id });
+    expect(outgoing().filter(frame => frame.data).map(frame => JSON.parse(frame.data).type)).not.toContain("RELEASE_PLAYBACK_LEASE");
+
+    const rejoined = renderHook(() => useRemoteSession("account", player));
+    const next = outgoing().at(-1);
+    expect(next).toMatchObject({ action: "attach", deviceId: id });
+    await deliver(next.id, "open");
+    await deliver(next.id, "message", { type: "INITIAL_STATE", server_time: Date.now(),
+      playbackLeaseProtocol: 1, playbackLeaseMs: 5000, leaseGeneration: "native",
+      state: { ...ownedState(id, Date.now()), track: { id: "after-recents", title: "Native next track" }, is_playing: false } });
+    expect(rejoined.result.current.playback?.track?.id).toBe("after-recents");
+    expect(rejoined.result.current.playback?.is_playing).toBe(false);
+    rejoined.unmount();
+  } finally {
+    act(() => setDesktopForeground(true));
+    Reflect.deleteProperty(window, "musicdeckAndroidRemote");
+  }
 });
 
 test("an older server keeps playback working without a generation-based lease", async () => {
@@ -632,7 +802,7 @@ test("an older server keeps playback working without a generation-based lease", 
   expect(player.pause).not.toHaveBeenCalled();
 });
 
-test("a gateway close and an empty registry after reconnect keep the local stream playing", async () => {
+test("an empty registry after reconnect preserves playback once a fresh lease is confirmed", async () => {
   const player = adapter();
   player.state.mockReturnValue({ ...initial, playing: true });
   const { result } = renderHook(() => useRemoteSession("user", player));
@@ -650,8 +820,64 @@ test("a gateway close and an empty registry after reconnect keep the local strea
   act(() => next.open());
   await receive(next, { type: "INITIAL_STATE", server_time: Date.now(), playbackLeaseProtocol: 1, playbackLeaseMs: 5000,
     state: { ...ownedState(device, Date.now()), device_id: null, track: null, is_playing: false } });
-  act(() => jest.advanceTimersByTime(15_000));
+  expect(next.sent.at(-1)).toMatchObject({ type: "STATE", state: { playing: true } });
+  act(() => jest.advanceTimersByTime(1_000));
+  await receive(next, { type: "STATE_SYNC", server_time: Date.now(), leaseGeneration: "reclaimed",
+    state: ownedState(device, Date.now(), 2) });
+  await acknowledgeLease(next);
+  act(() => jest.advanceTimersByTime(4_000));
   expect(player.pause).not.toHaveBeenCalled();
+});
+
+test("an empty registry cannot extend a disconnected output's last lease without a fresh grant", async () => {
+  const player = { ...adapter(), setPlaybackLeaseDeadline: jest.fn() };
+  player.state.mockReturnValue({ ...initial, playing: true });
+  const { result } = renderHook(() => useRemoteSession("user", player));
+  const first = FakeSocket.instances[0];
+  act(() => first.open());
+  const device = result.current.deviceId;
+  await receive(first, { type: "INITIAL_STATE", server_time: Date.now(), playbackLeaseProtocol: 1, playbackLeaseMs: 5000,
+    leaseGeneration: "owner", state: ownedState(device, Date.now()) });
+  await acknowledgeLease(first);
+  act(() => first.close(1006));
+  act(() => jest.advanceTimersByTime(800));
+  const reconnect = FakeSocket.instances[1];
+  act(() => reconnect.open());
+  await receive(reconnect, { type: "INITIAL_STATE", server_time: Date.now(), playbackLeaseProtocol: 1, playbackLeaseMs: 5000,
+    state: { ...ownedState(device, Date.now()), device_id: null, track: null, is_playing: false } });
+  act(() => jest.advanceTimersByTime(4100));
+  expect(player.pause).toHaveBeenCalledTimes(1);
+  expect(player.setPlaybackLeaseDeadline).toHaveBeenLastCalledWith(0);
+});
+
+test("the disconnected output is already paused when another device takes over", async () => {
+  const previous = adapter();
+  previous.state.mockReturnValue({ ...initial, playing: true });
+  previous.pause.mockImplementation(() => {
+    previous.state.mockReturnValue({ ...initial, playing: false });
+  });
+  const first = renderHook(() => useRemoteSession("user", previous));
+  const oldSocket = FakeSocket.instances[0];
+  act(() => oldSocket.open());
+  const oldDevice = first.result.current.deviceId;
+  await receive(oldSocket, { type: "INITIAL_STATE", server_time: Date.now(), playbackLeaseProtocol: 1,
+    playbackLeaseMs: 5000, leaseGeneration: "old", state: ownedState(oldDevice, Date.now()) });
+  await acknowledgeLease(oldSocket);
+  act(() => oldSocket.close(1006));
+  act(() => jest.advanceTimersByTime(4_899));
+  expect(previous.state().playing).toBe(true);
+
+  const next = adapter();
+  const second = renderHook(() => useRemoteSession("user", next));
+  const newSocket = FakeSocket.instances.at(-1)!;
+  act(() => newSocket.open());
+  act(() => jest.advanceTimersByTime(101));
+  const newDevice = second.result.current.deviceId;
+  await receive(newSocket, { type: "INITIAL_STATE", server_time: Date.now(), playbackLeaseProtocol: 1,
+    playbackLeaseMs: 5000, leaseGeneration: "new", state: ownedState(newDevice, Date.now()) });
+  expect(second.result.current.playback?.device_id).toBe(newDevice);
+  expect(previous.state().playing).toBe(false);
+  expect(previous.pause).toHaveBeenCalledTimes(1);
 });
 
 test("a disconnected handoff rolls back through its signal without pausing unrelated audio", async () => {

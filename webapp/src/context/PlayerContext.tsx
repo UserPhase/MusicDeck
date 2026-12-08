@@ -21,7 +21,7 @@ import {
 } from "../services/desktop/desktopRuntime";
 import { usePrivacy } from "./PrivacyContext";
 import { useRemoteSession } from "../hooks/useRemoteSession";
-import type { RemotePlaybackSnapshot, RemotePlayerAdapter } from "../types/remoteSession";
+import type { RemoteDevice, RemotePlaybackSnapshot, RemotePlayerAdapter } from "../types/remoteSession";
 import type { LibraryPlaybackSelection } from "../types/libraryTracks";
 import { playlistOrder, playlistPlaybackContext, playlistViewTracks, type PlaylistPlaybackView } from "../utils/playlistPlayback";
 import {
@@ -713,7 +713,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     return () => { shuffleHistoryRef.current = { userId: null, plays: [], entryId: null }; };
   }, [sessionId]);
 
-  const transferTransaction = useRef<{ signal: AbortSignal; rollback: () => void } | null>(null);
+  const transferTransaction = useRef<{ signal: AbortSignal; rollback: () => Promise<void>; onAbort: () => void } | null>(null);
   const [stagingTransfer, setStagingTransfer] = useState(false);
   const mediaTrackerRef = useRef<ReturnType<typeof createMediaSessionTracker> | null>(null);
   const recordShufflePlay = useCallback((entry: QueueEntry<Song>) => {
@@ -2007,6 +2007,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       setCurrentTime(snapshot.position);
       setDuration(snapshot.duration);
       activeEngine.adoptNativePlayback(snapshot, owner);
+      if (typeof snapshot.volume === "number") setVolume(snapshot.volume);
       return true;
     } : undefined,
     onRestore: saved => {
@@ -2187,9 +2188,13 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   function changeVolume(value: number, persist = true) {
     if (!Number.isFinite(Number(value))) return;
     const next = Math.max(0, Math.min(1, Number(value)));
-    setVolume(next);
     engineRef.current?.setVolume(perceptualVolumeToGain(next));
-    if (persist) writeStored("playerVolume", String(next), "volume");
+    commitVolume(next, persist);
+  }
+
+  function commitVolume(value: number, persist: boolean) {
+    setVolume(value);
+    if (persist) writeStored("playerVolume", String(value), "volume");
   }
 
   function changeLayoutDensity(value: string) {
@@ -2825,15 +2830,17 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         )) * 1000),
         duration_ms: Math.max(0, (active?.duration || songDurationHint(currentSong) || 0) * 1000),
         playing: active?.state === "playing" || active?.state === "transitioning",
-        volume,
+        volume: engineRef.current?.isNativeOutput ? engineRef.current.nativeOutput?.getSnapshot().volume ?? volume : volume,
       };
     },
     capture: captureRemotePlayback,
     queue: liveQueue,
+    setPlaybackLeaseDeadline: deadline => engineRef.current?.setPlaybackLeaseDeadline(deadline),
+    canFenceBackgroundOutput: () => engineRef.current?.canFenceBackgroundOutput() ?? true,
     pause: () => {
       cancelRestoreResume();
       storeRef.current.cancelPendingLoad();
-      engineRef.current?.pause();
+      return engineRef.current?.pauseAndConfirm();
     },
     command: async (command, signal) => {
       const activeEngine = engineRef.current;
@@ -2852,9 +2859,17 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         flushSync(command.type === "TOGGLE_SHUFFLE" ? toggleShuffle : toggleLoop);
         return;
       }
-      if (command.type === "SET_VOLUME") { flushSync(() => changeVolume(command.volume)); return; }
+      if (command.type === "SET_VOLUME") {
+        await activeEngine.setVolumeAndConfirm(perceptualVolumeToGain(command.volume), signal);
+        checkCancellation();
+        flushSync(() => commitVolume(command.volume, true));
+        return;
+      }
       if (command.type === "PAUSE") {
-        flushSync(() => { storeRef.current.cancelPendingLoad(); activeEngine.pause(); });
+        cancelRestoreResume();
+        flushSync(() => storeRef.current.cancelPendingLoad());
+        await activeEngine.pauseAndConfirm(signal);
+        checkCancellation();
         return;
       }
       const load = stateRef.current.loadRequest;
@@ -2899,7 +2914,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         await applyAndWait(() => startSelection(tracks, startIndex, context, fromHere, true));
         return;
       }
-      if (!currentEntryOf(stateRef.current)) throw new Error("The selected device has no loaded queue");
+      const currentEntry = currentEntryOf(stateRef.current);
+      if (!currentEntry) throw new Error("The selected device has no loaded queue");
       if (command.type === "ENQUEUE") {
         const tracks = command.tracks.map(sanitizeQueueTrack) as Song[];
         flushSync(() => {
@@ -2928,9 +2944,14 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       } else if (command.type === "SKIP") {
         await applyAndWait(command.direction === "next" ? () => nextSong(signal) : previousSong);
       } else if (command.type === "SEEK") {
-        const total = activeEngine.getSnapshot().duration;
-        if (total <= 0) throw new Error("The active stream is not seekable yet");
-        flushSync(() => seekToSeconds(Math.min(total, command.position_ms / 1000)));
+        const clock = clockFor(currentEntry.entryId);
+        clock.seeking = true;
+        clock.emit("seeking");
+        try { await activeEngine.seekAndConfirm(command.position_ms / 1000, signal); }
+        finally {
+          clock.seeking = false;
+          clock.emit("seeked");
+        }
       }
     },
     enable: async () => {
@@ -2969,19 +2990,34 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
           occurrenceId: null,
         } : undefined),
       }));
+      await activeEngine.pauseAndConfirm(signal);
+      if (signal.aborted || stateRef.current.generation !== originalQueue.generation ||
+          stateRef.current.entries !== originalQueue.entries || stateRef.current.currentIndex !== originalQueue.currentIndex) {
+        throw new Error("Playback changed before the target could prepare.");
+      }
       const previous = stateRef.current;
       const previousCheckpoint = queueCheckpointRef.current();
       const previousContext = playbackContextRef.current;
       const owner = trackingUserRef.current;
       let staged: QueueState<Song> | undefined;
-      const rollback = () => {
-        if (transferTransaction.current?.signal !== signal) return;
-        transferTransaction.current = null;
-        if (mountedRef.current) setStagingTransfer(false);
+      const sameStagedQueue = () => {
         const current = stateRef.current;
-        if (!mountedRef.current || !staged || trackingUserRef.current !== owner || current.generation !== staged.generation ||
-            current.entries !== staged.entries || current.currentIndex !== staged.currentIndex) return;
-        activeEngine.pause();
+        return mountedRef.current && staged && trackingUserRef.current === owner && current.generation === staged.generation &&
+          current.entries === staged.entries && current.currentIndex === staged.currentIndex;
+      };
+      let rollbackTask: Promise<void> | undefined;
+      const rollback = () => rollbackTask ??= (async () => {
+        if (transferTransaction.current?.signal !== signal) return;
+        if (trackingUserRef.current !== owner) throw new Error("The playback account changed during transfer.");
+        if (sameStagedQueue()) flushSync(() => storeRef.current.cancelPendingLoad());
+        const key = activeEngine.getSnapshot().key;
+        if (sameStagedQueue() || staged?.entries.some(entry => entry.entryId === key)) await activeEngine.pauseAndConfirm();
+        if (!sameStagedQueue()) {
+          if (["playing", "transitioning", "buffering", "stalled", "loading"].includes(activeEngine.getSnapshot().state)) {
+            throw new Error("Playback changed before the target could roll back.");
+          }
+          return;
+        }
         flushSync(() => {
           storeRef.current.hydrate(previous.entries, previous.currentIndex, {
             autoplay: false, startAt: previousCheckpoint.position, shuffleSeed: previous.shuffleSeed,
@@ -2993,10 +3029,14 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
           cuedPositionRef.current = entry ? { trackId: String(entry.track.id), seconds: previousCheckpoint.position } : null;
           setCurrentTime(previousCheckpoint.position);
         });
-      };
-      transferTransaction.current = { signal, rollback };
-      signal.addEventListener("abort", rollback, { once: true });
-      activeEngine.pause();
+      })().finally(() => {
+        if (transferTransaction.current?.signal !== signal) return;
+        transferTransaction.current = null;
+        if (mountedRef.current) setStagingTransfer(false);
+      });
+      const onAbort = () => { void rollback().catch(() => undefined); };
+      transferTransaction.current = { signal, rollback, onAbort };
+      signal.addEventListener("abort", onAbort, { once: true });
       cancelRestoreResume();
       flushSync(() => {
         setStagingTransfer(true);
@@ -3039,10 +3079,14 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         if (signal.aborted) abort();
       });
     },
+    rollbackTransfer: async (signal) => {
+      const transaction = transferTransaction.current;
+      if (transaction?.signal === signal) await transaction.rollback();
+    },
     commitTransfer: (signal) => {
       const transaction = transferTransaction.current;
       if (transaction?.signal !== signal) return;
-      signal.removeEventListener("abort", transaction.rollback);
+      signal.removeEventListener("abort", transaction.onAbort);
       transferTransaction.current = null;
       setStagingTransfer(false);
       mediaTrackerRef.current?.captureCurrent();
@@ -3055,23 +3099,23 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     start: async (snapshot, signal) => {
       const activeEngine = engineRef.current;
       if (!activeEngine) throw new Error("The playback engine is not ready");
-      if (signal?.aborted) throw new Error("Transfer cancelled");
-      const entry = currentEntryOf(stateRef.current);
-      if (entry?.track.remoteOccurrenceId !== snapshot.queueState.entries[snapshot.queueState.index].occurrenceId ||
-          stateRef.current.entries.length !== snapshot.queueState.entries.length ||
-          stateRef.current.entries.some((item, index) => item.track.remoteOccurrenceId !== snapshot.queueState.entries[index].occurrenceId) ||
-          stateRef.current.currentIndex !== snapshot.queueState.index ||
-          repeatModeOf(stateRef.current) !== repeatModeOf(snapshot.queueState)) throw new Error("The target queue changed during handoff");
-      activeEngine.seek(snapshot.exactPositionMs / 1000);
+      const checkTransfer = () => {
+        if (signal?.aborted) throw new Error("Transfer cancelled");
+        const queue = stateRef.current;
+        if (queue.currentIndex !== snapshot.queueState.index || queue.entries.length !== snapshot.queueState.entries.length ||
+            queue.entries.some((item, index) => item.track.remoteOccurrenceId !== snapshot.queueState.entries[index].occurrenceId) ||
+            repeatModeOf(queue) !== repeatModeOf(snapshot.queueState)) throw new Error("The target queue changed during handoff");
+      };
+      checkTransfer();
+      await activeEngine.seekAndConfirm(snapshot.exactPositionMs / 1000, signal);
+      await activeEngine.setVolumeAndConfirm(perceptualVolumeToGain(snapshot.volume), signal);
+      checkTransfer();
       flushSync(() => {
-        changeVolume(snapshot.volume, false);
+        commitVolume(snapshot.volume, false);
         setCurrentTime(snapshot.exactPositionMs / 1000);
       });
-      if (snapshot.playing) {
-        await activeEngine.play();
-        if (signal?.aborted) throw new Error("Transfer cancelled");
-        if (activeEngine.getSnapshot().state !== "playing") { activeEngine.pause(); throw new Error(PLAYBACK_BLOCKED_MESSAGE); }
-      }
+      if (snapshot.playing) await activeEngine.playAndConfirm(signal);
+      checkTransfer();
     },
   };
   const remote = useRemoteSession(features.remoteControl && isAuthenticated ? sessionId : null, remoteAdapter);
@@ -3090,12 +3134,14 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   // A local saved queue stays cued while another device owns account playback.
   const live = remote.playback;
   const activeDevice = remote.activeDevice;
-  const liveRemote = live?.device_id && live.device_id !== remote.deviceId && activeDevice?.device_id === live.device_id ? live : null;
-  const remotePlayer = useMemo(() => {
-    if (!live) return remote.isRemote ? activeDevice : null;
-    if (activeDevice?.device_id !== live.device_id) return remote.isRemote ? activeDevice : null;
-    if (!liveRemote || !activeDevice) return null;
-    return { ...activeDevice, current_track: liveRemote.track, playing: liveRemote.is_playing,
+  const liveRemote = live?.device_id && live.device_id !== remote.deviceId ? live : null;
+  const remotePlayer = useMemo<RemoteDevice | null>(() => {
+    if (!liveRemote?.device_id) return !live && remote.isRemote ? activeDevice : null;
+    const device = activeDevice?.device_id === liveRemote.device_id ? activeDevice : {
+      device_id: liveRemote.device_id, device_name: "Reconnecting device", device_type: "web" as const,
+      is_active_player: true, can_receive: false,
+    };
+    return { ...device, current_track: liveRemote.track, playing: liveRemote.is_playing,
       position_ms: liveRemote.position_ms, duration_ms: liveRemote.duration_ms, volume: liveRemote.volume };
   }, [live, liveRemote, activeDevice, remote.isRemote]);
   const remoteTrack = remotePlayer?.current_track;
@@ -3232,7 +3278,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     repeatMode,
     previewDurationSeconds: !remotePlayer && isPreview ? PREVIEW_DURATION_SECONDS : null,
     playbackUnavailable: !remotePlayer && playbackUnavailable,
-    playbackMessage: remotePlayer ? remote.error || playbackMessage : playbackMessage,
+    playbackMessage: remotePlayer ? remote.error || (activeDevice ? playbackMessage : "The active device is reconnecting.") : playbackMessage,
     // Retained for existing layouts; loudness analysis never blocks playback.
     isPreparingPlayback: false,
     volume: remotePlayer ? remotePlayer.volume : castRendering && cast.volume !== null ? gainToPerceptualVolume(cast.volume) : accountQueue?.checkpoint.volume ?? volume,

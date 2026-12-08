@@ -50,6 +50,7 @@ import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.cos
+import kotlin.math.pow
 
 @UnstableApi
 class MusicDeckPlaybackService : MediaSessionService() {
@@ -209,6 +210,9 @@ class MusicDeckPlaybackService : MediaSessionService() {
 
     private fun transport(output: ExoPlayer) = object : ForwardingPlayer(output) {
         override fun play() = playSession()
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            if (playWhenReady) playSession() else output.pause()
+        }
         override fun stop() = stopPlayback()
     }
 
@@ -355,7 +359,8 @@ class MusicDeckPlaybackService : MediaSessionService() {
 
     private fun applyLevel(output: ExoPlayer, envelope: Double) {
         val gain = baseGain(output).coerceIn(0.0, 4.0)
-        output.volume = (volume * gain.coerceAtMost(1.0) * sleepLevel * envelope).coerceIn(0.0, 1.0).toFloat()
+        output.volume = if (AndroidRemoteConnection.outputFenced(gateway, owner)) 0f
+            else (volume * gain.coerceAtMost(1.0) * sleepLevel * envelope).coerceIn(0.0, 1.0).toFloat()
         val id = output.audioSessionId
         val existing = boosters[output]
         if (existing?.audioSession != id) {
@@ -596,7 +601,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
         val action = request.getString("action")
         val account = request.getString("owner")
         require(account.isNotBlank() && account.length <= 512)
-        if (action == "snapshot") return snapshot(origin, account, includeQueue = true)
+        if (action == "snapshot" || action == "state") return snapshot(origin, account, includeQueue = action == "snapshot")
         check(owner == null || (gateway == origin && owner == account)) { "Android playback belongs to another account." }
         if (action == "load") {
             val next = requireNotNull(prepared)
@@ -614,7 +619,8 @@ class MusicDeckPlaybackService : MediaSessionService() {
             else validateSleep(next.items, index)
             volume = request.optDouble("volume", 1.0).coerceIn(0.0, 1.0).toFloat()
             setRepeat(request.optString("repeat"), request.optString("requestedRepeat"))
-            player.playWhenReady = request.optBoolean("autoplay", true)
+            val autoplay = request.optBoolean("autoplay", true)
+            player.playWhenReady = autoplay && AndroidRemoteConnection.allowsPlayback(origin, account)
             player.setMediaItems(next.media, index, secondsToMs(request))
             applyVolume()
             player.prepare()
@@ -627,8 +633,13 @@ class MusicDeckPlaybackService : MediaSessionService() {
                     return snapshot(origin, account).put("queueApplied", applied)
                 }
                 "play" -> playSession()
-                "pause" -> player.pause()
-                "seek" -> if (player.isCurrentMediaItemSeekable) player.seekTo(secondsToMs(request))
+                "pause" -> { player.pause(); cancelFade() }
+                "seek" -> {
+                    if (request.optBoolean("requireSeekable")) {
+                        check(player.isCurrentMediaItemSeekable) { "The active stream is not seekable." }
+                    }
+                    if (player.isCurrentMediaItemSeekable) player.seekTo(secondsToMs(request))
+                }
                 "volume" -> { volume = request.getDouble("volume").coerceIn(0.0, 1.0).toFloat(); applyVolume() }
                 "stop" -> stopPlayback()
                 "settings" -> applySettings(request.getJSONObject("settings"))
@@ -641,6 +652,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
     private fun secondsToMs(request: JSONObject) = (request.optDouble("position", 0.0).coerceAtLeast(0.0) * 1000).roundToLong()
 
     private fun playSession() {
+        if (!AndroidRemoteConnection.allowsPlayback(gateway ?: return, owner ?: return)) return
         sleepEnded = false
         if (trimmedEndKey != null) { leadingPending = true; player.seekToDefaultPosition() }
         trimmedEndKey = null
@@ -800,14 +812,115 @@ class MusicDeckPlaybackService : MediaSessionService() {
     internal fun hasAdvancingPosition(origin: String, account: String): Boolean =
         hasPlayback(origin, account) && player.isPlaying
 
-    private fun notifySnapshotChanged() = snapshotObservers.toList().forEach { it() }
+    private fun notifySnapshotChanged() {
+        snapshotObservers.toList().forEach { it() }
+        AndroidRemoteConnection.playerChanged(this)
+    }
+
+    internal fun pauseRemoteOutput() {
+        player.pause()
+        cancelFade()
+        applyVolume()
+    }
+
+    internal fun applyRemoteFence() { applyVolume() }
+
+    private val remoteVolumeExponent = .5 / log10(2.0)
+    private fun remoteVolume() = volume.toDouble().pow(1 / remoteVolumeExponent)
+
+    internal fun remoteState(): JSONObject {
+        val item = items.getOrNull(player.currentMediaItemIndex)?.optJSONObject("metadata")
+        val track = item?.optJSONObject("track")
+        val id = track?.optString("id")?.takeIf { it.isNotBlank() }
+        val summary = if (id != null && item != null && track != null) {
+            JSONObject().put("id", id).put("title", item.optString("title").take(500))
+                .put("artist", item.optString("artist").take(500)).put("album", item.optString("album").take(500))
+                .put("cover_art", track.opt("coverArt") as? String)
+        } else JSONObject.NULL
+        return JSONObject().put("current_track", summary)
+            .put("position_ms", player.currentPosition.coerceIn(0, 604_800_000))
+            .put("duration_ms", player.duration.coerceIn(0, 604_800_000))
+            .put("playing", player.isPlaying || fade?.duration?.let { it > 0 } == true)
+            .put("volume", remoteVolume())
+    }
+
+    private data class RemoteQueueView(
+        val entries: JSONArray, val index: Int, val repeat: String, val context: JSONObject?,
+        val albumAware: Boolean, val payload: JSONObject,
+    )
+    private var remoteQueueView: RemoteQueueView? = null
+
+    internal fun remoteQueue(): JSONObject? {
+        val index = player.currentMediaItemIndex
+        val entries = queue?.remoteEntries ?: return null
+        if (index !in items.indices) return null
+        val context = queueContext
+        remoteQueueView?.takeIf { it.entries === entries && it.index == index && it.repeat == requestedRepeat &&
+            it.context === context && it.albumAware == albumAware }?.let { return it.payload }
+        val payload = JSONObject().put("entries", entries).put("index", index)
+            .put("repeatOne", requestedRepeat == "one").put("repeatAll", requestedRepeat == "all")
+            .put("shuffle", context?.optBoolean("shuffle") == true).put("shuffleMode", context?.optString("shuffleMode", "standard") ?: "standard")
+            .put("shuffleSeed", context?.opt("shuffleSeed") ?: JSONObject.NULL)
+            .put("loopPlaylistId", context?.opt("loopPlaylistId"))
+            .put("albumAware", albumAware).put("context", context?.opt("context") ?: JSONObject.NULL)
+        remoteQueueView = RemoteQueueView(entries, index, requestedRepeat, context, albumAware, payload)
+        return payload
+    }
+
+    internal fun remoteCapture(): JSONObject {
+        check(items.isNotEmpty() && items.all { item ->
+            val path = item.optString("src").toHttpUrlOrNull()?.encodedPath
+            item.optString("offlineTrackId").isNotEmpty() &&
+                (path?.startsWith("/api/tracks/") == true || path?.startsWith("/api/playback/normalized/") == true)
+        }) { "Device-only audio and previews cannot be transferred." }
+        val state = remoteState()
+        return JSONObject().put("trackId", state.getJSONObject("current_track").getString("id"))
+            .put("exactPositionMs", state.getLong("position_ms")).put("playing", state.getBoolean("playing"))
+            .put("volume", state.getDouble("volume")).put("queueState", checkNotNull(remoteQueue()))
+    }
+
+    internal fun remoteCommand(command: JSONObject) {
+        when (command.getString("type")) {
+            "PLAY" -> {
+                check(AndroidRemoteConnection.allowsPlayback(checkNotNull(gateway), checkNotNull(owner))) {
+                    "Select this Android device before starting playback."
+                }
+                playSession()
+            }
+            "PAUSE" -> pauseRemoteOutput()
+            "SEEK" -> {
+                check(player.isCurrentMediaItemSeekable) { "The active stream is not seekable." }
+                player.seekTo(command.getLong("position_ms").coerceIn(0, player.duration.coerceAtLeast(0)))
+            }
+            "SKIP" -> if (command.getString("direction") == "next") player.seekToNextMediaItem()
+                else if (player.currentPosition > 3_000 || !player.hasPreviousMediaItem()) player.seekToDefaultPosition()
+                else player.seekToPreviousMediaItem()
+            "SET_VOLUME" -> { volume = command.getDouble("volume").coerceIn(0.0, 1.0).pow(remoteVolumeExponent).toFloat(); applyVolume() }
+            "PLAY_QUEUE_ENTRY" -> {
+                check(AndroidRemoteConnection.allowsPlayback(checkNotNull(gateway), checkNotNull(owner)))
+                val index = queue?.indexOf(command.getString("entry_id")) ?: -1
+                check(index >= 0) { "That track is no longer in the native queue." }
+                player.seekToDefaultPosition(index)
+                playSession()
+            }
+            else -> error("Open MusicDeck on Android to perform this command.")
+        }
+        notifySnapshotChanged()
+    }
+
+    internal fun remoteCommandSettled(command: JSONObject): Boolean = when (command.optString("type")) {
+        "PLAY", "PLAY_QUEUE_ENTRY" -> player.isPlaying
+        "PAUSE" -> !player.playWhenReady && !player.isPlaying
+        "SEEK" -> player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED
+        else -> true
+    }
 
     internal fun snapshot(origin: String, account: String, includeQueue: Boolean = false): JSONObject {
         val key = player.currentMediaItem?.mediaId
         val result = JSONObject().put("owner", account).put("session", sessionId).put("revision", ++revision)
         if (gateway != origin || owner != account || key == null) {
             return result.put("key", JSONObject.NULL).put("state", "idle")
-                .put("position", 0).put("duration", 0).put("seekable", false)
+                .put("position", 0).put("duration", 0).put("seekable", false).put("prepared", false)
         }
         val failure = player.playerError
         val recovering = recovery?.key == key && (failure != null || player.playbackState == Player.STATE_IDLE)
@@ -822,7 +935,9 @@ class MusicDeckPlaybackService : MediaSessionService() {
         }
         val hint = items.getOrNull(player.currentMediaItemIndex)?.optDouble("duration", 0.0) ?: 0.0
         return result.put("key", key).put("state", state).put("ended", ended)
+            .put("volume", remoteVolume())
             .put("seekable", player.isCurrentMediaItemSeekable)
+            .put("prepared", player.playbackState == Player.STATE_READY && !player.currentTimeline.isEmpty() && player.duration > 0)
             .put("visit", visit)
             .put("trimStart", trimBounds(player).first / 1000.0)
             .put("index", player.currentMediaItemIndex)
@@ -879,6 +994,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         if (active === this) active = null
+        AndroidRemoteConnection.playerDestroyed()
         notifySnapshotChanged()
         snapshotObservers.clear()
         clearRetry()

@@ -53,6 +53,9 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
     private var view: WebView? = null
     private var visible = false
     private var closed = false
+    private var remoteView: AndroidRemoteConnection.View? = null
+    private var remoteConnection: AndroidRemoteConnection? = null
+    private var remoteId: Int? = null
     private var documentGeneration = 0L
     private val offlineFiles = OfflinePlaybackFiles(host, origin)
     private val offlineWorker = Executors.newSingleThreadExecutor()
@@ -63,6 +66,35 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
     fun install(view: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
         this.view = view
+        WebViewCompat.addWebMessageListener(view, "musicdeckAndroidRemote", setOf(origin)) { _, message, _, mainFrame, reply ->
+            if (!mainFrame || closed || message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+            val data = message.data ?: return@addWebMessageListener
+            if (data.length > 2_100_000) return@addWebMessageListener
+            val request = runCatching { JSONObject(data) }.getOrNull() ?: return@addWebMessageListener
+            val id = request.optInt("id")
+            runCatching {
+                when (request.optString("action")) {
+                    "attach" -> {
+                        detachRemote()
+                        val attachment = AndroidRemoteConnection.View({ event, fields ->
+                            post(reply, fields.put("id", id).put("event", event))
+                        }, visible)
+                        remoteId = id
+                        remoteView = attachment
+                        remoteConnection = AndroidRemoteConnection.attach(origin, request.getString("account"),
+                            request.getString("deviceId"), attachment)
+                    }
+                    "send" -> if (id == remoteId) remoteView?.let {
+                        remoteConnection?.sendFrom(it, request.getString("data"))
+                    }
+                    "detach" -> if (id == remoteId) detachRemote()
+                }
+            }.onFailure {
+                detachRemote()
+                post(reply, JSONObject().put("id", id).put("event", "close").put("code", 1006)
+                    .put("reason", "Android device control could not open the bridge."))
+            }
+        }
         WebViewCompat.addWebMessageListener(view, "musicdeckAndroidOffline", setOf(origin)) { _, message, _, mainFrame, reply ->
             if (!mainFrame || closed || message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
             val text = message.data ?: return@addWebMessageListener
@@ -177,25 +209,25 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
     private fun observePlayback() {
         val owner = targetOwner
         val service = MusicDeckPlaybackService.active?.takeIf {
-            visible && !closed && target != null && owner != null && it.hasPlayback(origin, owner)
+            !closed && target != null && owner != null && it.hasPlayback(origin, owner)
         }
         if (service === observedService) return
         unobserve?.invoke()
         observedService = service
         unobserve = service?.watchSnapshots {
             main.removeCallbacks(tick)
-            if (visible && !closed) main.post(tick)
+            if (!closed) main.post(tick)
         }
     }
 
     private fun pushSnapshot() {
-        if (!visible || closed) return
+        if (closed) return
         val reply = target ?: return
         val owner = targetOwner ?: return
         observePlayback()
         val service = observedService
         post(reply, JSONObject().put("snapshot", service?.snapshot(origin, owner) ?: idle(owner)))
-        if (target != null && service?.hasAdvancingPosition(origin, owner) == true) main.postDelayed(tick, 750)
+        if (visible && target != null && service?.hasAdvancingPosition(origin, owner) == true) main.postDelayed(tick, 750)
     }
 
     private fun handOffStart(request: JSONObject, queue: PlaybackQueue, reply: JavaScriptReplyProxy) {
@@ -266,7 +298,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
             val action = request.optString("action")
             check(request.optLong("deadline") > System.currentTimeMillis()) { "Android playback request expired." }
             service?.execute(origin, request, queue) ?: when (action) {
-                "snapshot", "stop" -> idle(request.getString("owner"))
+                "snapshot", "state", "stop" -> idle(request.getString("owner"))
                 else -> error("Android media service is unavailable.")
             }
         }
@@ -304,7 +336,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
         main.removeCallbacks(tick)
         observePlayback()
         val owner = targetOwner
-        if (owner != null && observedService?.hasAdvancingPosition(origin, owner) == true) main.postDelayed(tick, 750)
+        if (visible && owner != null && observedService?.hasAdvancingPosition(origin, owner) == true) main.postDelayed(tick, 750)
     }
 
     private fun idle(owner: String) = JSONObject().put("owner", owner).put("key", JSONObject.NULL)
@@ -345,6 +377,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
 
     fun setVisible(visible: Boolean) {
         this.visible = visible
+        remoteView?.let { remoteConnection?.visibility(it, visible) }
         main.removeCallbacks(tick)
         observePlayback()
         if (visible && !closed && target != null) main.post(tick)
@@ -357,6 +390,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
 
     private fun detachDocument() {
         ++documentGeneration
+        detachRemote()
         main.removeCallbacks(tick)
         target = null
         targetOwner = null
@@ -364,6 +398,13 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
         cancelledCommands.clear()
         cancelPending(notify = false)
         observePlayback()
+    }
+
+    private fun detachRemote() {
+        remoteView?.let { remoteConnection?.detach(it) }
+        remoteView = null
+        remoteConnection = null
+        remoteId = null
     }
 
     fun close(rendererGone: Boolean = false) {
@@ -380,6 +421,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
         if (!rendererGone) view?.let {
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidSession")
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidOffline")
+            WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidRemote")
         }
         view = null
     }

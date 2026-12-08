@@ -56,7 +56,10 @@ export interface RemotePlayerAdapter {
   prepare(snapshot: RemotePlaybackSnapshot, signal: AbortSignal): Promise<void>;
   start(snapshot: RemotePlaybackSnapshot, signal?: AbortSignal): Promise<void>;
   commitTransfer?(signal: AbortSignal): void;
-  pause(): void;
+  rollbackTransfer?(signal: AbortSignal): Promise<void>;
+  pause(): void | Promise<void>;
+  setPlaybackLeaseDeadline?(deadline: number | null): void;
+  canFenceBackgroundOutput?(): boolean;
   enable(): Promise<void>;
 }
 export interface RemoteSessionValue {

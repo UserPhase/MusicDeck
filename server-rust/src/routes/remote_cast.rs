@@ -29,7 +29,7 @@ use crate::catalog::{LibraryItemType, LibraryService, SourceResolver};
 use crate::config::AppConfig;
 use crate::error::{ApiErrorBody, ApiErrorEnvelope, ServerError};
 use crate::remote::{
-    REGISTRATION_TIMEOUT_MS, REMOTE_WS_PATH, RemoteClientMessage, RemoteControlHub,
+    REGISTRATION_TIMEOUT_MS, REMOTE_WS_PATH, RemoteClientMessage, RemoteControlHub, RemoteSocketState,
 };
 use crate::services::privacy::{PrivacyCategory, PrivacyError};
 use crate::state::AppState;
@@ -218,6 +218,30 @@ async fn send_remote_frame(socket: &mut WebSocket, frame: WsMessage) -> bool {
     )
 }
 
+async fn stop_revoked_output(socket: &mut WebSocket, hub: &RemoteControlHub, user_id: &str, conn_id: &str) {
+    let stopped = tokio::time::timeout(REMOTE_WRITE_TIMEOUT, async {
+        if !send_remote_frame(socket, WsMessage::Text(r#"{"type":"SESSION_REVOKED"}"#.into())).await {
+            return false;
+        }
+        while let Some(Ok(frame)) = socket.recv().await {
+            match frame {
+                WsMessage::Text(text) if serde_json::from_str::<serde_json::Value>(&text)
+                    .is_ok_and(|value| value == serde_json::json!({ "type": "PLAYBACK_STOPPED" })) => return true,
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        false
+    }).await;
+    if stopped == Ok(true) {
+        hub.confirm_revoked_output_stopped(user_id, conn_id);
+    }
+    send_remote_frame(socket, WsMessage::Close(Some(CloseFrame {
+        code: 4001,
+        reason: "Session revoked".into(),
+    }))).await;
+}
+
 async fn drive_remote_websocket(
     mut socket: WebSocket,
     connection: RemoteConnection,
@@ -248,10 +272,15 @@ async fn drive_remote_websocket(
 
     loop {
         let pong_deadline = heartbeat.deadline;
-        let revoked = *disconnected.borrow();
-        if revoked || pong_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        let socket_state = *disconnected.borrow();
+        if socket_state == RemoteSocketState::SessionRevoked {
+            stop_revoked_output(&mut socket, hub, &user_id, conn_id).await;
+            break;
+        }
+        if socket_state != RemoteSocketState::Open
+            || pong_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
         {
-            let (code, reason) = if revoked {
+            let (code, reason) = if socket_state == RemoteSocketState::Disconnected {
                 (4002, "Device playback control revoked")
             } else {
                 hub.disconnect_client(conn_id);
@@ -308,9 +337,9 @@ async fn drive_remote_websocket(
                 if let Some((code, reason)) = close {
                     if code == 4001 {
                         hub.revoke_sessions(Some(&user_id), |session| session == session_id);
-                    } else {
-                        hub.disconnect_client(conn_id);
+                        continue;
                     }
+                    hub.disconnect_client(conn_id);
                     send_remote_frame(&mut socket, WsMessage::Close(Some(CloseFrame {
                         code,
                         reason: reason.into(),

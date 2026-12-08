@@ -461,6 +461,22 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+test("schedules lease silence on the audio clock independently of the pause timer and volume", async () => {
+  const ctx = new FakeAudioContext();
+  const { engine } = setup({ audioContext: ctx as unknown as AudioContext });
+  try {
+    await engine.load(track("leased"));
+    ctx.currentTime = 3;
+    engine.setPlaybackLeaseDeadline(performance.now() + 4_900);
+    const gate = ctx.gains.at(-1)!.gain;
+    expect(gate.calls).toEqual([["cancel", 3], ["set", 1, 3], ["set", 0, 7.9]]);
+    engine.setVolume(.5);
+    expect(gate.calls.at(-1)).toEqual(["set", 0, 7.9]);
+    engine.setPlaybackLeaseDeadline(0);
+    expect(gate.calls.at(-1)).toEqual(["set", 0, 3]);
+  } finally { engine.destroy(); }
+});
+
 describe("verified offline sources", () => {
   test("starts saved audio with navigator.onLine false and never loads the server stream", async () => {
     const snapshot = offlineDownloadEngine.getSnapshot();
@@ -550,6 +566,7 @@ describe("PlaybackEngine basics", () => {
     expect(deck.currentTime).toBe(123.456789);
     expect(engine.isReadyForResume()).toBe(false);
     deck.readyState = 3;
+    deck.seekableEnd = deck.duration;
     expect(engine.isReadyForResume()).toBe(true);
     deck.duration = Infinity;
     expect(engine.isReadyForResume()).toBe(false);

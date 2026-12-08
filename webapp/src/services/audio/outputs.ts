@@ -141,6 +141,7 @@ export class AudioGraph {
   readonly master: GainNode;
   readonly equalizer: EqualizerEngine | null;
   private readonly sleep: GainNode;
+  private leaseGate: GainNode | null = null;
   private sleepEnvelope: { start: number; end: number; from: number; to: number } | null = null;
 
   constructor(readonly ctx: AudioContext, private readonly ownsContext: boolean) {
@@ -162,6 +163,21 @@ export class AudioGraph {
 
   setVolume(volume: number): void {
     this.master.gain.setValueAtTime(clamp(volume, 0, 1), this.ctx.currentTime);
+  }
+
+  setLeaseFence(milliseconds: number | null): void {
+    if (!this.leaseGate) {
+      if (milliseconds === null) return;
+      this.leaseGate = this.ctx.createGain();
+      this.leaseGate.connect(this.ctx.destination);
+      this.sleep.disconnect();
+      this.sleep.connect(this.leaseGate);
+    }
+    const now = this.ctx.currentTime;
+    const gain = this.leaseGate.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(milliseconds === 0 ? 0 : 1, now);
+    if (milliseconds !== null && milliseconds > 0) gain.setValueAtTime(0, now + milliseconds / 1000);
   }
 
   setSleepGain(to: number, delay: number, duration: number): void {
@@ -188,6 +204,7 @@ export class AudioGraph {
     this.master.disconnect();
     this.equalizer?.dispose();
     this.sleep.disconnect();
+    this.leaseGate?.disconnect();
     if (this.ownsContext) void closeOwnedAudioContext(this.ctx);
   }
 }

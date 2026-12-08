@@ -2,7 +2,7 @@ import type { EngineState, LoadOptions, PlayableTrack } from "./types";
 
 export interface RemoteAudioSnapshot {
   key: string | null; state: EngineState; position: number; duration: number;
-  ended?: boolean; disconnected?: boolean; seekable?: boolean;
+  ended?: boolean; disconnected?: boolean; seekable?: boolean; prepared?: boolean;
 }
 export interface RemoteAudioOutput {
   load(track: PlayableTrack, options: LoadOptions): Promise<void>;

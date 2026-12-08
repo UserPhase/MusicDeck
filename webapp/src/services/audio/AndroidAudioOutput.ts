@@ -16,6 +16,7 @@ export type NativeAudioSettings = { mode: TransitionMode; seconds: number; curve
 export type NativeSleepPlan = { mode: "duration"; deadline: number } | { mode: "track" | "album"; keys: readonly string[] };
 type NativeReply = { id?: number; snapshot?: AndroidPlaybackSnapshot; error?: string; ready?: boolean };
 export type AndroidPlaybackSnapshot = RemoteAudioSnapshot & {
+  volume?: number;
   owner?: string; items?: NativeItem[]; repeat?: Repeat; error?: string; context?: NativeQueueContext;
   queueOrder?: string[]; offlineKeys?: string[]; unpreparedEntries?: PersistedQueueEntry[];
   trimStart?: number;
@@ -160,7 +161,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     if (offlinePort) offlinePort.onmessage = receive;
   }
 
-  private request(port: NativePort, action: string, args: object): Promise<NativeReply> {
+  private request(port: NativePort, action: string, args: object, signal?: AbortSignal): Promise<NativeReply> {
     return new Promise((resolve, reject) => {
       if (this.closed) { reject(new Error("Android playback UI closed.")); return; }
       const id = ++nextCommandId;
@@ -168,15 +169,21 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       const period = mediaCommand ? 8000 : 30_000;
       const deadline = Date.now() + period;
       if (mediaCommand) this.pendingNativeCommands.add(id);
-      const timeout = window.setTimeout(() => {
+      const cancel = (reason: string) => {
         this.commands.delete(id);
+        window.clearTimeout(timeout);
+        signal?.removeEventListener("abort", abort);
         if (this.pendingNativeCommands.delete(id)) this.cancelCommand(id);
-        reject(new Error("Android playback did not respond."));
-      }, period);
+        reject(new Error(reason));
+      };
+      const abort = () => cancel("Android playback command cancelled.");
+      const timeout = window.setTimeout(() => cancel("Android playback did not respond."), period);
+      const finish = () => { this.pendingNativeCommands.delete(id); signal?.removeEventListener("abort", abort); };
       this.commands.set(id, {
-        resolve: reply => { this.pendingNativeCommands.delete(id); resolve(reply); },
-        reject: error => { this.pendingNativeCommands.delete(id); reject(error); }, timeout,
+        resolve: reply => { finish(); resolve(reply); },
+        reject: error => { finish(); reject(error); }, timeout,
       });
+      signal?.addEventListener("abort", abort, { once: true });
       try {
         const message = JSON.stringify({ id, action, ...args, deadline });
         if (message.length > (mediaCommand ? MAX_PLAYBACK_MESSAGE : MAX_FILE_MESSAGE)) {
@@ -189,7 +196,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       catch (error) {
         window.clearTimeout(timeout);
         this.commands.delete(id);
-        this.pendingNativeCommands.delete(id);
+        finish();
         reject(error);
       }
     });
@@ -200,16 +207,16 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     catch { /* The native deadline independently expires pending requests. */ }
   }
 
-  private send(action: string, args: object = {}, owner = this.owner): Promise<AndroidPlaybackSnapshot> {
+  private send(action: string, args: object = {}, owner = this.owner, signal?: AbortSignal): Promise<AndroidPlaybackSnapshot> {
     const generation = this.operationGeneration;
     const result = this.commandTail.then(async () => {
       if (!owner || (action !== "stop" && action !== "snapshot" && owner !== this.owner)) {
         throw new Error("Android playback account changed.");
       }
-      if (action !== "stop" && action !== "snapshot" && generation !== this.operationGeneration) {
+      if (signal?.aborted || (action !== "stop" && action !== "snapshot" && generation !== this.operationGeneration)) {
         throw new Error("Android playback command cancelled.");
       }
-      const reply = await this.request(this.port, action, { ...args, owner });
+      const reply = await this.request(this.port, action, { ...args, owner }, signal);
       if (!reply.snapshot) throw new Error("Android playback did not confirm the command.");
       if (action !== "snapshot" && (reply.snapshot.key || reply.snapshot.owner !== undefined) && reply.snapshot.owner !== owner) {
         throw new Error("Android playback confirmed a different account.");
@@ -464,20 +471,25 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     return true;
   }
 
-  private async control(action: string, args: object = {}) {
+  private async control(action: string, args: object = {}, signal?: AbortSignal) {
     const owner = this.owner;
     const generation = this.operationGeneration;
-    const state = await this.send(action, args, owner);
+    const state = await this.send(action, args, owner, signal);
     if (action === "stop" && (state.state !== "idle" || state.key || (state.owner !== undefined && state.owner !== owner))) {
       throw new Error("Android playback did not confirm that it stopped.");
     }
-    if (generation === this.operationGeneration) this.applySnapshot(state, owner);
+    if (generation === this.operationGeneration && !signal?.aborted) this.applySnapshot(state, owner);
   }
-  async play() { await this.control("play"); }
-  async pause() { await this.control("pause"); }
+  async play(signal?: AbortSignal) { await this.control("play", {}, signal); }
+  async pause(signal?: AbortSignal) { await this.control("pause", {}, signal); }
   async seek(position: number) {
     if (this.snapshot.seekable !== false) await this.control("seek", { position });
   }
+  async seekConfirmed(position: number, signal?: AbortSignal) {
+    if (this.snapshot.seekable !== true) throw new Error("The active stream is not seekable.");
+    await this.control("seek", { position, requireSeekable: true }, signal);
+  }
+  async refresh(signal?: AbortSignal) { await this.control("state", {}, signal); }
   async stop() {
     this.cancelQueuePreparation();
     ++this.operationGeneration;
@@ -511,6 +523,11 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   async setVolume(volume: number) {
     this.volume = volume;
     if (this.snapshot.key) await this.control("volume", { volume });
+  }
+  async setVolumeConfirmed(volume: number, signal?: AbortSignal) {
+    if (this.snapshot.key) await this.control("volume", { volume }, signal);
+    if (signal?.aborted) throw new Error("Android playback command cancelled.");
+    this.volume = volume;
   }
   getSnapshot() { return this.snapshot; }
   subscribe(listener: (snapshot: AndroidPlaybackSnapshot) => void) {

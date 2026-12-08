@@ -7,6 +7,7 @@ import { getVisualActivity, subscribeVisualActivity } from "../services/visualAc
 import { invalidatePlaylistViews } from "../services/playlists/playlistInvalidation";
 import { queueDeviceId, queueSyncClient } from "../services/QueueSyncClient";
 import { DESKTOP_CONFIG_CHANGED_EVENT, isDesktopRuntime, resolveRemoteSocketUrl } from "../services/desktop/desktopRuntime";
+import { AndroidRemoteSocket, hasAndroidRemoteSocket } from "../services/audio/AndroidRemoteSocket";
 
 const PLAYBACK_LEASE_MS = 5_000;
 const LEASE_RENEWAL_MS = 2_000;
@@ -14,9 +15,11 @@ const LEASE_CLOCK_MARGIN_MS = 100;
 const HANDSHAKE_TIMEOUT_MS = 12_000;
 const UNAVAILABLE_WARNING_DELAY_MS = 5_000;
 
-function retireSocket(ws: WebSocket, code: number, reason: string) {
+type SessionSocket = WebSocket | AndroidRemoteSocket;
+
+function retireSocket(ws: SessionSocket, code: number, reason: string) {
   ws.onmessage = ws.onerror = ws.onopen = ws.onclose = null;
-  if (ws.readyState === WebSocket.OPEN) {
+  if (ws instanceof AndroidRemoteSocket || ws.readyState === WebSocket.OPEN) {
     ws.close(code, reason);
   } else if (ws.readyState === WebSocket.CONNECTING) {
     // Closing an unfinished upgrade immediately produces a browser connection
@@ -158,12 +161,13 @@ function remoteCommand(value: unknown): value is RemoteCommand {
 export function useRemoteSession(userId: string | null, adapter: RemotePlayerAdapter): RemoteSessionValue {
   const account = useRef(userId);
   account.current = userId;
-  const [deviceId] = useState(identity);
+  const [deviceId] = useState(() => hasAndroidRemoteSocket() ? `android-${queueDeviceId()}` : identity());
   const [name, setName] = useState(defaultDeviceName);
   const [enabled, setEnabled] = useState(false);
   const [status, setStatus] = useState<RemoteSessionValue["status"]>("unavailable");
   const [devices, setDevices] = useState<RemoteDevice[]>([]);
   const selectedDevice = useRef<string | undefined>(undefined);
+  const playbackOwner = useRef<string | null | undefined>(undefined);
   const [playback, setPlayback] = useState<PlaybackState | null>(null);
   const playbackClock = useRef({ position: 0, sampledAt: 0, duration: 0, playing: false });
   const readPosition = useCallback(() => {
@@ -173,7 +177,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
   }, []);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const socket = useRef<WebSocket | null>(null);
+  const socket = useRef<SessionSocket | null>(null);
   const publish = useRef<(() => void) | null>(null);
   const publishPosition = useCallback(() => publish.current?.(), []);
   const queueDirty = useRef(true);
@@ -184,8 +188,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
   const timeOrigin = useRef(Number.isFinite(performance.timeOrigin) ? performance.timeOrigin : Date.now() - performance.now());
   const continuous = useRef(new Map<string, { command: RemoteCommand; timer: number; send(): void;
     waiters: Array<{ resolve(): void; reject(error: unknown): void }> }>());
-  const prepared = useRef<{ id: string; controller: AbortController; role: "source" | "target"; paused: boolean;
-    readyAt?: number; deadline?: number; resumeAt?: { trackId: string; positionMs: number } } | null>(null);
+  const prepared = useRef<{ id: string; controller: AbortController; role: "source" | "target";
+    pause?: Promise<void>; readyAt?: number; deadline?: number; resumeAt?: { trackId: string; positionMs: number } } | null>(null);
   const leaseGeneration = useRef<string | null>(null);
   const leaseServerId = useRef<string | null>(null);
   const send = useCallback((payload: object) => {
@@ -228,15 +232,22 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     setError("");
     if (!userId || typeof WebSocket === "undefined") { setStatus("unavailable"); setDevices([]); setPlayback(null); return; }
     let closed = false;
+    let sessionRevoked = false;
     let pageSuspended = false;
     let reconnect: number | undefined;
     let handshake: number | undefined;
     let watchdog: number | undefined;
     let heartbeatDeadline: number | undefined;
     let controlTimeout = 0;
+    const nativeTransport = hasAndroidRemoteSocket();
     let leaseDuration: number | undefined;
     let leaseRenewal: number | undefined;
     let leaseSequence = 0;
+    let leaseFenceTimer: number | undefined;
+    let leaseDeadline: number | undefined;
+    let claimSentAt: number | undefined;
+    let androidLeaseObserved = false;
+    const renewals = new Map<number, number>();
     let leasedOutput = false;
     let executing: AbortController | null = null;
     let connectionLifetime = new AbortController();
@@ -293,6 +304,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       localPlaying = false;
       retryState = false;
       synced = null;
+      playbackOwner.current = undefined;
       liveSync = false;
       playlistQueueSources = false;
       window.clearTimeout(handshake);
@@ -310,15 +322,22 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       const message = failure instanceof Error ? failure.message : "Remote playback failed";
       setError(message);
     };
-    const cancelPreparation = (pauseTarget = true) => {
+    let targetRollback: { id: string; completion: Promise<void> } | undefined;
+    const cancelPreparation = async (pauseTarget = true) => {
       const transfer = prepared.current;
       if (!transfer) return;
       prepared.current = null;
       window.clearTimeout(transfer.deadline);
       transfer.controller.abort();
-      // The current player rolls back only the queue staged under this signal.
-      // Older adapters still need an explicit target pause during a protocol rollback.
-      if (pauseTarget && transfer.role === "target" && !adapterRef.current.commitTransfer) adapterRef.current.pause();
+      if (transfer.role === "target") {
+        const completion = (async () => {
+          const adapter = adapterRef.current;
+          if (adapter.rollbackTransfer) await adapter.rollbackTransfer(transfer.controller.signal);
+          else if (pauseTarget && !adapter.commitTransfer) await adapter.pause();
+        })();
+        targetRollback = { id: transfer.id, completion };
+        await completion;
+      }
     };
     const abortSocketOperations = (keepPausedSource = false) => {
       executing?.abort();
@@ -328,37 +347,74 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       // waits for the same lease to rejoin and for the hub to clear the target fence.
       if (keepPausedSource && leaseGeneration.current && prepared.current?.role === "source" &&
           prepared.current.resumeAt) return;
-      try { cancelPreparation(false); } catch (failure) { fail(failure); }
+      void cancelPreparation(false).catch(fail);
     };
     const clearOwnershipLease = () => {
       leasedOutput = false;
       leaseGeneration.current = null;
       window.clearTimeout(leaseRenewal);
       leaseRenewal = undefined;
+      window.clearTimeout(leaseFenceTimer);
+      leaseDeadline = undefined;
+      claimSentAt = undefined;
+      renewals.clear();
     };
-    const pauseOutput = () => {
+    const fenceOutput = () => {
+      adapterRef.current.setPlaybackLeaseDeadline?.(0);
+    };
+    const pauseOutput = async () => {
+      fenceOutput();
       clearOwnershipLease();
-      try { adapterRef.current.pause(); } catch (failure) { fail(failure); }
+      try {
+        await adapterRef.current.pause();
+        return true;
+      } catch (failure) {
+        fail(failure);
+        return false;
+      }
     };
     const releaseSocketOwnership = () => {
       const generation = leaseGeneration.current;
+      if (generation) fenceOutput();
       abortSocketOperations();
       clearOwnershipLease();
-      if (generation && socket.current?.readyState === WebSocket.OPEN) {
+      if (generation && socket.current?.readyState === WebSocket.OPEN && !(socket.current instanceof AndroidRemoteSocket)) {
         try { send({ type: "RELEASE_PLAYBACK_LEASE", device_id: deviceId, leaseGeneration: generation }); }
         catch (failure) { fail(failure); }
       }
     };
+    const armLease = (deadline: number) => {
+      if (nativeTransport) return;
+      if (!getVisualActivity() && adapterRef.current.canFenceBackgroundOutput?.() === false) {
+        void pauseOutput();
+        return;
+      }
+      if (leaseDeadline !== undefined && deadline <= leaseDeadline) return;
+      leaseDeadline = deadline;
+      adapterRef.current.setPlaybackLeaseDeadline?.(deadline);
+      window.clearTimeout(leaseFenceTimer);
+      leaseFenceTimer = window.setTimeout(() => {
+        executing?.abort();
+        void pauseOutput();
+      }, Math.max(0, deadline - performance.now()));
+    };
     const reportPlayingOwnership = () => {
-      if (leaseDuration !== 0 && (!synced?.device_id || synced.device_id === deviceId)) leasedOutput = true;
+      if (leaseDuration !== 0 && (!synced?.device_id || synced.device_id === deviceId)) {
+        leasedOutput = true;
+        claimSentAt ??= performance.now();
+        if (leaseDeadline === undefined) armLease(claimSentAt + (leaseDuration ?? PLAYBACK_LEASE_MS) - LEASE_CLOCK_MARGIN_MS);
+      }
     };
     const renewLease = () => {
       window.clearTimeout(leaseRenewal);
       leaseRenewal = undefined;
       const generation = leaseGeneration.current;
-      if (!generation || !leaseDuration || socket.current?.readyState !== WebSocket.OPEN) return;
-      try { send({ type: "RENEW_PLAYBACK_LEASE", sequence: ++leaseSequence, device_id: deviceId, leaseGeneration: generation }); }
-      catch { /* A missed renewal affects remote presence only. */ }
+      if (!generation || !leaseDuration || socket.current?.readyState !== WebSocket.OPEN || socket.current instanceof AndroidRemoteSocket) return;
+      try {
+        renewals.set(++leaseSequence, performance.now());
+        send({ type: "RENEW_PLAYBACK_LEASE", sequence: leaseSequence, device_id: deviceId, leaseGeneration: generation });
+      }
+      catch { /* The output keeps its existing deadline until a renewal is confirmed. */ }
       leaseRenewal = window.setTimeout(renewLease, LEASE_RENEWAL_MS);
     };
     const armWatchdog = () => {
@@ -384,16 +440,51 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       }
     };
     const handle = async (message: Record<string, unknown>) => {
-      if (message.type === "PLAYBACK_LEASE") return;
+      if (sessionRevoked) return;
+      if (message.type === "SESSION_REVOKED") {
+        sessionRevoked = true;
+        const revokedSocket = socket.current;
+        abortSocketOperations();
+        const stopped = await pauseOutput();
+        if (stopped && socket.current === revokedSocket && revokedSocket?.readyState === WebSocket.OPEN) {
+          send({ type: "PLAYBACK_STOPPED" });
+        }
+        return;
+      }
+      if (message.type === "ANDROID_OUTPUT_LEASE" && nativeTransport &&
+          typeof message.remainingMs === "number" && message.remainingMs >= 0 && message.remainingMs <= PLAYBACK_LEASE_MS) {
+        androidLeaseObserved = true;
+        const remaining = typeof message.expiresAt === "number" && Number.isFinite(message.expiresAt)
+          ? Math.max(0, Math.min(message.remainingMs, message.expiresAt - Date.now())) : message.remainingMs;
+        adapterRef.current.setPlaybackLeaseDeadline?.(performance.now() + remaining);
+        return;
+      }
+      if (message.type === "ANDROID_OUTPUT_LEASE" && nativeTransport && message.remainingMs === null) {
+        androidLeaseObserved = false;
+        adapterRef.current.setPlaybackLeaseDeadline?.(null);
+        return;
+      }
+      if (message.type === "PLAYBACK_LEASE") {
+        if (leaseDeadline !== undefined && leaseDeadline <= performance.now()) {
+          executing?.abort();
+          void pauseOutput();
+          return;
+        }
+        if (typeof message.sequence === "number" && message.device_id === deviceId &&
+            message.leaseGeneration === leaseGeneration.current && message.leaseMs === leaseDuration) {
+          const sentAt = renewals.get(message.sequence);
+          if (sentAt !== undefined) {
+            for (const sequence of renewals.keys()) if (sequence <= message.sequence) renewals.delete(sequence);
+            const deadline = sentAt + PLAYBACK_LEASE_MS - LEASE_CLOCK_MARGIN_MS;
+            if (deadline > performance.now()) armLease(deadline);
+          }
+        }
+        return;
+      }
       if (message.type === "PLAYBACK_LEASE_EXPIRED") {
         if (leaseGeneration.current && message.leaseGeneration === leaseGeneration.current) {
-          clearOwnershipLease();
-          // Republish established audio so the hub can issue a fresh uncontested lease.
-          if (adapterRef.current.state().playing) {
-            lastState = "";
-            reportPlayingOwnership();
-            publishState();
-          }
+          executing?.abort();
+          void pauseOutput();
         }
         return;
       }
@@ -409,7 +500,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
             (incomingQueue != null && !liveQueue(incomingQueue))) {
           throw new Error("Invalid account playback state");
         }
-        if (synced && state.revision <= synced.revision) return;
+        const initialState = message.type === "INITIAL_STATE";
+        if (synced && (state.revision < synced.revision || (!initialState && state.revision === synced.revision))) return;
         const samplingChanged = !liveSync || synced?.device_id !== state.device_id ||
           synced?.is_playing !== state.is_playing;
         liveSync = true;
@@ -417,12 +509,12 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
           ? incomingQueue ?? null
           : synced?.queue ?? null;
         synced = { ...state, queue };
+        playbackOwner.current = state.device_id;
         const { sampledAt, transit } = observeClock(message.server_time);
         const age = Math.max(0, message.server_time - state.updated_at + transit);
         playbackClock.current = { position: state.position_ms / 1000, sampledAt: sampledAt - age,
           duration: state.duration_ms / 1000, playing: state.is_playing };
         setPlayback(synced);
-        const initialState = message.type === "INITIAL_STATE";
         if (initialState) {
           if (message.playlistQueueSources === true && !playlistQueueSources) {
             playlistQueueSources = true;
@@ -431,7 +523,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
           }
           if (prepared.current?.role === "source" && prepared.current.resumeAt &&
               (state.device_id !== deviceId || message.leaseGeneration !== leaseGeneration.current)) {
-            cancelPreparation(false);
+            void cancelPreparation(false).catch(fail);
           }
           controlTimeout = message.controlTimeoutMs === 25_000 ? 25_000 : 0;
           leaseDuration = message.playbackLeaseProtocol === 1 && message.playbackLeaseMs === PLAYBACK_LEASE_MS
@@ -439,22 +531,29 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
           leaseServerId.current = typeof message.leaseServerId === "string" ? message.leaseServerId : null;
           armWatchdog();
           markConnected();
+          // An empty registry after a restart still needs a fresh grant before
+          // the existing local deadline can move.
+          if (!state.device_id && adapterRef.current.state().playing) lastState = "";
         }
         if (state.device_id === deviceId) {
           const generation = typeof message.leaseGeneration === "string" ? message.leaseGeneration : null;
           if (leaseDuration && generation) {
             const changed = generation !== leaseGeneration.current;
-            if (changed && leaseGeneration.current) clearOwnershipLease();
+            if (changed && leaseGeneration.current) {
+              renewals.clear();
+              if (leaseDeadline !== undefined && leaseDeadline <= performance.now()) void pauseOutput();
+            }
             leaseGeneration.current = generation;
-            if (state.is_playing) leasedOutput = true;
+            if (state.is_playing) reportPlayingOwnership();
             if (changed || initialState || leaseRenewal === undefined) renewLease();
           } else if (initialState && !leaseDuration) {
             clearOwnershipLease();
+            adapterRef.current.setPlaybackLeaseDeadline?.(null);
           }
         } else if (state.device_id && (leasedOutput || leaseGeneration.current)) {
           if (leasedOutput || adapterRef.current.state().playing) {
             executing?.abort();
-            pauseOutput();
+            void pauseOutput();
           } else {
             clearOwnershipLease();
           }
@@ -478,6 +577,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         if (message.live_state_protocol !== true) {
           leaseDuration = 0;
           clearOwnershipLease();
+          adapterRef.current.setPlaybackLeaseDeadline?.(null);
           markConnected();
         }
         return;
@@ -490,8 +590,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       if (message.type === "COMMAND_RESULT" || message.type === "TRANSFER_RESULT") { settle(message); return; }
       if (message.type === "DEACTIVATE") {
         executing?.abort();
-        cancelPreparation();
-        pauseOutput();
+        void cancelPreparation().catch(fail);
+        void pauseOutput();
         return;
       }
       if (message.type === "EXECUTE" && typeof message.requestId === "string") {
@@ -543,18 +643,22 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       }
       if (typeof message.transferId !== "string") throw new Error("Invalid remote protocol message");
       const transferId = message.transferId;
+      const transferSocket = socket.current;
+      const onTransferSocket = () => socket.current === transferSocket && transferSocket?.readyState === WebSocket.OPEN;
       if (message.type === "REQUEST_SNAPSHOT") {
-        cancelPreparation();
-        prepared.current = { id: transferId, controller: new AbortController(), role: "source", paused: false };
+        await cancelPreparation();
+        if (!onTransferSocket()) return;
+        prepared.current = { id: transferId, controller: new AbortController(), role: "source" };
         try { send({ type: "SNAPSHOT", transferId, snapshot: captureForServer() }); }
         catch (failure) {
-          cancelPreparation();
+          void cancelPreparation().catch(fail);
           send({ type: "TRANSFER_FAILED", transferId, message: failure instanceof Error ? failure.message : "Could not capture playback" });
         }
       } else if (message.type === "INITIALIZE_PLAYER" && snapshot(message.snapshot)) {
-        cancelPreparation();
+        await cancelPreparation();
+        if (!onTransferSocket()) return;
         const controller = new AbortController();
-        prepared.current = { id: transferId, controller, role: "target", paused: false };
+        prepared.current = { id: transferId, controller, role: "target" };
         try {
           if (!metadata.current.enabled) throw new Error("Enable playback on the target device first");
           await adapterRef.current.prepare(message.snapshot, controller.signal);
@@ -564,55 +668,75 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
           }
         } catch (failure) {
           if (controller.signal.aborted || prepared.current?.controller !== controller) return;
-          cancelPreparation();
+          void cancelPreparation().catch(fail);
           fail(failure);
           send({ type: "TRANSFER_FAILED", transferId, message: failure instanceof Error ? failure.message : "Target preparation failed" });
         }
-      } else if (message.type === "PAUSE_FOR_TRANSFER" && prepared.current?.id === transferId && prepared.current.role === "source" && !prepared.current.paused) {
+      } else if (message.type === "PAUSE_FOR_TRANSFER" && prepared.current?.id === transferId && prepared.current.role === "source" && !prepared.current.pause) {
+        const transfer = prepared.current;
         try {
           const captured = captureForServer();
-          adapterRef.current.pause(); prepared.current.paused = true;
-          if (captured.playing) prepared.current.resumeAt = { trackId: captured.trackId, positionMs: captured.exactPositionMs };
-          send({ type: "SOURCE_PAUSED", transferId, snapshot: captured });
+          let stopped = captured;
+          transfer.pause = (async () => {
+            await adapterRef.current.pause();
+            stopped = captureForServer();
+            if (captured.playing && captured.trackId === stopped.trackId) {
+              transfer.resumeAt = { trackId: stopped.trackId, positionMs: stopped.exactPositionMs };
+            }
+          })();
+          await transfer.pause;
+          if (prepared.current !== transfer || !onTransferSocket()) return;
+          send({ type: "SOURCE_PAUSED", transferId, snapshot: { ...stopped, playing: captured.playing } });
         } catch (failure) {
+          if (prepared.current !== transfer || !onTransferSocket()) return;
           fail(failure);
           send({ type: "TRANSFER_FAILED", transferId, message: failure instanceof Error ? failure.message : "Could not pause the source" });
         }
       } else if (message.type === "START_TRANSFER" && prepared.current?.id === transferId && prepared.current.role === "target" && snapshot(message.snapshot)) {
         const transfer = prepared.current;
         const signal = transfer.controller.signal;
-        if (message.playbackLeaseMs === PLAYBACK_LEASE_MS) {
-          const expire = () => {
-            if (prepared.current !== transfer) return;
-            cancelPreparation();
-            if (socket.current?.readyState === WebSocket.OPEN) {
-              try { send({ type: "TRANSFER_FAILED", transferId, message: "Playback handoff lease expired" }); }
-              catch (failure) { fail(failure); }
-            }
-          };
-          const remaining = (transfer.readyAt ?? -Infinity) + PLAYBACK_LEASE_MS - LEASE_CLOCK_MARGIN_MS - performance.now();
-          if (remaining <= 0) { expire(); return; }
-          transfer.deadline = window.setTimeout(expire, remaining);
+        if (transfer.deadline !== undefined) return;
+        const expire = () => {
+          if (prepared.current !== transfer) return;
+          if (message.playbackLeaseMs === PLAYBACK_LEASE_MS) fenceOutput();
+          void cancelPreparation().catch(fail);
+          if (onTransferSocket()) {
+            try { send({ type: "TRANSFER_FAILED", transferId, message: "Playback handoff timed out" }); }
+            catch (failure) { fail(failure); }
+          }
+        };
+        const maxWait = typeof message.timeoutMs === "number" && Number.isFinite(message.timeoutMs)
+          ? Math.min(message.timeoutMs, 20_000) - LEASE_CLOCK_MARGIN_MS : PLAYBACK_LEASE_MS;
+        const leaseWait = message.playbackLeaseMs === PLAYBACK_LEASE_MS
+          ? (transfer.readyAt ?? -Infinity) + PLAYBACK_LEASE_MS - LEASE_CLOCK_MARGIN_MS - performance.now() : Infinity;
+        const remaining = Math.min(maxWait, leaseWait);
+        if (remaining <= 0) { expire(); return; }
+        if (message.playbackLeaseMs === PLAYBACK_LEASE_MS && !nativeTransport) {
+          adapterRef.current.setPlaybackLeaseDeadline?.(performance.now() + remaining);
+          if (!getVisualActivity() && adapterRef.current.canFenceBackgroundOutput?.() === false) { expire(); return; }
         }
+        transfer.deadline = window.setTimeout(expire, remaining);
         try {
           await adapterRef.current.start(message.snapshot, signal);
-          if (signal.aborted || prepared.current?.id !== transferId) return;
+          if (signal.aborted || prepared.current !== transfer || !onTransferSocket()) return;
           const localQueue = adapterRef.current.queue?.();
           const queue = localQueue && queueForServer(localQueue);
           send({ type: "STARTED", transferId,
             queue: queue && new Blob([JSON.stringify(queue)]).size < 1000 * 1024 ? queue : undefined });
         } catch (failure) {
-          if (signal.aborted || prepared.current?.id !== transferId) return;
-          cancelPreparation();
+          if (signal.aborted || prepared.current !== transfer || !onTransferSocket()) return;
+          void cancelPreparation().catch(fail);
           fail(failure);
           send({ type: "TRANSFER_FAILED", transferId, message: failure instanceof Error ? failure.message : "Target playback failed" });
         }
       } else if (message.type === "ABORT_TRANSFER" && prepared.current?.id === transferId) {
-        const target = prepared.current.role === "target";
-        const resumeAt = prepared.current.role === "source" && message.resume === true ? prepared.current.resumeAt : undefined;
-        cancelPreparation();
-        if (target) send({ type: "TRANSFER_ROLLED_BACK", transferId });
-        if (resumeAt && !connectionLifetime.signal.aborted) {
+        const transfer = prepared.current;
+        await cancelPreparation();
+        if (!onTransferSocket()) return;
+        if (transfer.role === "target") send({ type: "TRANSFER_ROLLED_BACK", transferId });
+        else if (message.resume === true) await transfer.pause;
+        const resumeAt = transfer.role === "source" && message.resume === true ? transfer.resumeAt : undefined;
+        if (resumeAt && onTransferSocket() && !connectionLifetime.signal.aborted) {
           const state = adapterRef.current.state();
           if (!state.playing && state.current_track?.id === resumeAt.trackId &&
               Math.abs(state.position_ms - resumeAt.positionMs) < 750) {
@@ -626,10 +750,10 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         prepared.current.controller.abort(); prepared.current = null;
         if (target && leaseDuration && adapterRef.current.state().playing) leasedOutput = true;
       } else if (message.type === "ABORT_TRANSFER" || message.type === "TRANSFER_COMPLETE") {
-        // A terminal transfer message can arrive after local rollback. A target
-        // that already rolled back still acknowledges so the source can resume.
-        if (message.type === "ABORT_TRANSFER" && message.resume === undefined) {
-          send({ type: "TRANSFER_ROLLED_BACK", transferId });
+        // A local timeout can start rollback before the server asks for it.
+        if (message.type === "ABORT_TRANSFER" && message.resume === undefined && targetRollback?.id === transferId) {
+          await targetRollback.completion;
+          if (onTransferSocket()) send({ type: "TRANSFER_ROLLED_BACK", transferId });
         }
       } else throw new Error("Invalid or stale playback transfer message");
     };
@@ -640,14 +764,16 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       attempt++;
       reconnect = window.setTimeout(connect, delay);
     };
-    const disconnect = (ws: WebSocket, code: number, reason: string, closeSocket = true, reconfigured = false) => {
+    const disconnect = (ws: SessionSocket, code: number, reason: string, closeSocket = true, reconfigured = false) => {
       if (closed || socket.current !== ws) return;
+      if (leaseDeadline !== undefined && leaseDeadline <= performance.now()) void pauseOutput();
       socket.current = null;
-      abortSocketOperations(code !== 4001 && code !== 4009);
+      abortSocketOperations(!sessionRevoked && code !== 4001 && code !== 4009);
       if (closeSocket) retireSocket(ws, pageSuspended || reconfigured ? 1000 : 4003,
         pageSuspended || reconfigured ? reason : "Reconnecting device control");
       window.clearTimeout(leaseRenewal);
       leaseRenewal = undefined;
+      renewals.clear();
       selectedDevice.current = undefined;
       resetPlayback();
       const error = new Error("Device control disconnected. Check playback before retrying.");
@@ -663,7 +789,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       setDevices([]);
       if (pageSuspended) { setStatus("unavailable"); return; }
       if (reconfigured) { attempt = 0; setError(""); connect(); return; }
-      if (code === 4001 || code === 4009) {
+      if (sessionRevoked || code === 4001 || code === 4009) {
         clearUnavailableWarning();
         setStatus("unavailable"); setError(reason || "Remote session ended"); return;
       }
@@ -681,22 +807,22 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         console.warn("MusicDeck device control is unavailable. Reconnecting in the background.", lastFailure);
       }, UNAVAILABLE_WARNING_DELAY_MS);
     };
-    const armHandshake = (ws: WebSocket, reason: string) => {
+    const armHandshake = (ws: SessionSocket, reason: string) => {
       window.clearTimeout(handshake);
       handshake = window.setTimeout(() => disconnect(ws, 4000, reason), HANDSHAKE_TIMEOUT_MS);
     };
     const connect = () => {
       window.clearTimeout(reconnect);
       reconnect = undefined;
-      if (closed || pageSuspended || socket.current) return;
+      if (closed || sessionRevoked || pageSuspended || socket.current) return;
       setStatus(attempt ? "reconnecting" : "connecting");
       const url = resolveRemoteSocketUrl();
       if (!url) {
         scheduleReconnect();
         return;
       }
-      let ws: WebSocket;
-      try { ws = new WebSocket(url); }
+      let ws: SessionSocket;
+      try { ws = hasAndroidRemoteSocket() ? new AndroidRemoteSocket(userId, deviceId) : new WebSocket(url); }
       catch {
         setStatus("reconnecting");
         warnUnavailable("Could not open the device control WebSocket");
@@ -774,8 +900,13 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     window.addEventListener("online", recoverTransport);
     window.addEventListener("musicdeck:android-network-available", recoverTransport);
     const publishState = () => {
-      if (socket.current?.readyState !== WebSocket.OPEN) return;
+      if (sessionRevoked || socket.current?.readyState !== WebSocket.OPEN) return;
       const state = adapterRef.current.state();
+      if (state.playing && !getVisualActivity() && (leaseDeadline !== undefined || androidLeaseObserved) &&
+          adapterRef.current.canFenceBackgroundOutput?.() === false) {
+        void pauseOutput();
+        return;
+      }
       localPlaying = state.playing;
       const claim = state.playing && !lastPlaying && !prepared.current;
       const serialized = JSON.stringify(state);
@@ -822,6 +953,9 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     // Server WebSocket pings and remote commands are independent of position samples.
     const unsubscribeVisibility = subscribeVisualActivity(() => {
       const visible = getVisualActivity();
+      if (leaseDeadline !== undefined && leaseDeadline <= performance.now()) void pauseOutput();
+      if (!visible && (leaseDeadline !== undefined || androidLeaseObserved) &&
+          adapterRef.current.canFenceBackgroundOutput?.() === false) void pauseOutput();
       if (visible) recoverTransport();
       if (visible && ownsPlayingOutput()) publishState();
       else schedulePositionSample();
@@ -839,6 +973,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       window.removeEventListener("musicdeck:android-network-available", recoverTransport);
       releaseSocketOwnership();
       clearOwnershipLease();
+      adapterRef.current.setPlaybackLeaseDeadline?.(null);
       const ws = socket.current;
       socket.current = null;
       if (ws) retireSocket(ws, 1000, "Account or view closed");
@@ -867,7 +1002,13 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
   const command = useCallback(async (command: RemoteCommand, targetId?: string) => {
     try {
       if (!userId || account.current !== userId) throw new Error("The remote account changed");
-      targetId ??= selectedDevice.current;
+      if (targetId === undefined) {
+        const owner = playbackOwner.current;
+        if (owner && owner !== deviceId && owner !== selectedDevice.current) {
+          throw new Error("The active device is reconnecting.");
+        }
+        targetId = owner === undefined ? selectedDevice.current : owner ?? undefined;
+      }
       const key = `${targetId || "active"}:${command.type}`;
       for (const [queuedKey, operation] of continuous.current) {
         if (queuedKey !== key) operation.send();
@@ -897,7 +1038,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       if (account.current === userId) setError(failure instanceof Error ? failure.message : "Remote command failed");
       throw failure;
     }
-  }, [request, userId]);
+  }, [deviceId, request, userId]);
   const transfer = useCallback(async (targetId: string) => {
     if (!userId || account.current !== userId) throw new Error("The remote account changed");
     setBusy(true); setError("");
@@ -923,10 +1064,11 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       throw failure;
     }
   }, [registration, userId]);
-  const activeDevice = devices.find((item) => item.is_active_player) ?? null;
+  const ownerId = playback ? playback.device_id : devices.find(item => item.is_active_player)?.device_id;
+  const activeDevice = devices.find(item => item.device_id === ownerId && item.is_active_player) ?? null;
   return { status, deviceId, devices, activeDevice, playback, readPosition, publishPosition,
     ordersCommands: playback !== null,
-    isRemote: Boolean(activeDevice && activeDevice.device_id !== deviceId), enabled, busy, error, name,
+    isRemote: Boolean(ownerId && ownerId !== deviceId), enabled, busy, error, name,
     enable, command, transfer, rename: (next) => { const value = next.trim(); if (value && value.length <= 80) setName(value); },
     clearError: () => setError("") };
 }

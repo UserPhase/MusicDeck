@@ -3103,6 +3103,7 @@ test("remote preparation restores duplicate queue occurrences paused, waits for 
     expect(audio.currentTime).toBe(123.456789);
     expect(complete).toBe(false);
     Object.defineProperty(audio, "readyState", { configurable: true, value: 3 });
+    setSeekable(audio, true);
     fireEvent.canPlay(audio);
     await act(async () => { await preparation; });
     expect(complete).toBe(true);
@@ -3253,6 +3254,61 @@ test("remote now-playing and transport controls reflect the selected device with
     fireEvent.click(screen.getByRole("button", { name: "toggle-play" }));
     expect(command).toHaveBeenLastCalledWith({ type: "PAUSE" });
   } finally { view.unmount(); hook.mockRestore(); }
+});
+
+test("pressing Play with a cued local queue cannot start audio during an output's reconnect grace", async () => {
+  remoteSessionModule.useRemoteSession.mockRestore();
+  const originalSocket = global.WebSocket;
+  const sockets = [];
+  class PlaybackSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 0;
+    bufferedAmount = 0;
+    sent = [];
+    constructor() { sockets.push(this); }
+    open() { this.readyState = 1; this.onopen?.(); }
+    send(frame) { this.sent.push(JSON.parse(frame)); }
+    message(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+    close() { this.readyState = 3; }
+  }
+  global.WebSocket = PlaybackSocket;
+  function CueLocalQueue() {
+    const { restoreSavedQueue } = usePlayer();
+    return <button onClick={() => restoreSavedQueue({ version: 2, entries: [{ entryId: "local", track: songs[0] }] }, {
+      index: 0, position: 0, repeatOne: false, shuffle: false, shuffleSeed: null, shuffleMode: "standard",
+      albumAware: false, volume: .8, wasPlaying: false, context: null, capturedAt: Date.now(),
+    })}>cue-local</button>;
+  }
+  const view = renderPlayer({ children: <><PlayerHarness /><CueLocalQueue /></> });
+  try {
+    await playerReady();
+    fireEvent.click(screen.getByText("cue-local"));
+    expect(screen.getByTestId("current-song")).toHaveTextContent("song-1");
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    const state = { device_id: "phone", track: songs[1], position_ms: 1000, duration_ms: 5000,
+      is_playing: true, volume: .8, updated_at: Date.now(), revision: 1 };
+    act(() => {
+      socket.open();
+      socket.message({ type: "DEVICES", live_state_protocol: true, devices: [{
+        device_id: "phone", device_name: "Phone", device_type: "phone", is_active_player: true, can_receive: true,
+        current_track: state.track, playing: state.is_playing, position_ms: state.position_ms, duration_ms: state.duration_ms, volume: state.volume,
+      }] });
+      socket.message({ type: "INITIAL_STATE", state, server_time: Date.now() });
+    });
+    expect(screen.getByTestId("current-song")).toHaveTextContent("song-2");
+    act(() => socket.message({ type: "DEVICES", devices: [], live_state_protocol: true }));
+    fireEvent.click(screen.getByRole("button", { name: "toggle-play" }));
+    await waitFor(() => expect(screen.getByTestId("playback-message")).toHaveTextContent("The active device is reconnecting."));
+    expect(screen.getByTestId("current-song")).toHaveTextContent("song-2");
+    expect(getStreamUrl).not.toHaveBeenCalled();
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+    expect(socket.sent.some(frame => frame.type === "COMMAND")).toBe(false);
+  } finally {
+    view.unmount();
+    global.WebSocket = originalSocket;
+  }
 });
 
 test("disconnecting a remote command that is waiting for a local load leaves that load alone", async () => {

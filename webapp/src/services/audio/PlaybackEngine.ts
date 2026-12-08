@@ -177,6 +177,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   private crossfadeSeconds: number;
   private crossfadeCurve: CrossfadeCurve;
   private volume: number;
+  private leaseDeadline: number | null = null;
   private wantsPlayback = false;
   private state: EngineState = "idle";
   private transition: TransitionTicket | null = null;
@@ -205,7 +206,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     this.pendingAudioContext = options.audioContext ?? null;
 
     const createElement = options.createAudioElement ?? (() => new Audio());
-    const masterVolume = () => this.volume * this.fallbackSleepLevel();
+    const masterVolume = () => this.volume * this.fallbackSleepLevel() *
+      Number(this.leaseDeadline === null || this.leaseDeadline > performance.now());
     const makeDeck = () => {
       const element = createElement();
       if (options.crossOrigin) element.crossOrigin = options.crossOrigin;
@@ -336,6 +338,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   private watchAudioClock(ctx: AudioContext): void {
     const onStateChange = () => {
+      this.graph?.setLeaseFence(this.remainingLease());
       if (ctx.state !== "running" && this.wantsPlayback) {
         this.cancelTransition("audio-context-suspended");
         this.requestContextResume(ctx);
@@ -372,6 +375,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     try {
       graph = new AudioGraph(context, this.ownsAudioContext);
       graph.setVolume(this.volume);
+      graph.setLeaseFence(this.remainingLease());
       graph.equalizer?.setSettings(this.equalizerSettings);
     } catch {
       if (graph) graph.dispose();
@@ -559,7 +563,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     }, !restored);
     if (restored) accept(restored);
     this.syncNativeAudioSettings();
-    void output.setVolume(this.volume).catch(() => undefined);
+    if (restored?.volume === undefined) void output.setVolume(this.volume).catch(() => undefined);
   }
 
   adoptNativePlayback(snapshot: AndroidPlaybackSnapshot, owner: string) {
@@ -855,14 +859,104 @@ export class PlaybackEngine implements QueuePlaybackEngine {
 
   isReadyForResume(): boolean {
     if (this.remoteOutput && this.remoteOutput === this.nativeOutput) {
-      return this.remoteOutput.getSnapshot().state === "paused";
+      const snapshot = this.remoteOutput.getSnapshot();
+      return snapshot.key === this.activeSourceTrack?.key && snapshot.state === "paused" &&
+        snapshot.prepared === true && snapshot.seekable === true && snapshot.duration > 0;
     }
     if (this.remoteOutput) return false;
     const output = this.active;
     if (!output || this.pendingStartAt) return false;
     return output instanceof BufferVoice || (output instanceof MediaDeck &&
       output.element.readyState >= 3 && !output.element.seeking &&
-      Number.isFinite(output.element.duration) && output.element.duration > 0);
+      output.element.duration > 0 && output.isSeekable());
+  }
+
+  async pauseAndConfirm(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error("Playback command cancelled.");
+    if (!this.remoteOutput) { this.pause(); return; }
+    this.retryOnReconnect = false;
+    this.wantsPlayback = false;
+    if (this.offlineLookup) this.active?.pause();
+    if (this.remoteOutput === this.nativeOutput && this.nativeOutput) {
+      await this.nativeOutput.pause(signal);
+      const { state } = this.nativeOutput.getSnapshot();
+      if (state !== "paused" && state !== "idle" && state !== "error") {
+        throw new Error("Android did not confirm that playback paused.");
+      }
+      if (this.offlineLookup) this.setState("paused");
+    } else {
+      await this.remoteOutput.pause();
+    }
+  }
+
+  async seekAndConfirm(seconds: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error("Playback command cancelled.");
+    const snapshot = this.getSnapshot();
+    if (!snapshot.key || !Number.isFinite(seconds) || !Number.isFinite(snapshot.duration) ||
+        snapshot.duration <= 0 || !this.isSeekable()) throw new Error("The active stream is not seekable.");
+    const target = clamp(seconds, 0, Math.max(0, snapshot.duration - 0.05));
+    if (this.isNativeOutput) await this.nativeOutput!.seekConfirmed(target, signal);
+    else this.seek(target);
+    await this.waitForOutput(snapshot.key, current => {
+      const landed = Math.abs(current.position - target) < .25;
+      if (this.isNativeOutput) return landed && this.nativeOutput!.getSnapshot().prepared === true;
+      return landed && !(this.active instanceof MediaDeck && this.active.element.seeking);
+    }, "The player could not complete the seek in time.", signal);
+  }
+
+  async playAndConfirm(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error("Playback command cancelled.");
+    const { key } = this.getSnapshot();
+    if (!key) throw new Error("The selected device has no loaded track.");
+    if (this.isNativeOutput) {
+      this.retryOnReconnect = false;
+      this.wantsPlayback = true;
+      await this.nativeOutput!.play(signal);
+    } else {
+      await this.play();
+    }
+    const state = this.getSnapshot().state;
+    if (state === "paused" || state === "idle") throw new Error(PLAYBACK_BLOCKED_MESSAGE);
+    await this.waitForOutput(key, snapshot => snapshot.state === "playing" || snapshot.state === "transitioning",
+      "The selected device did not start playing in time.", signal);
+  }
+
+  private waitForOutput(key: string, matches: (snapshot: PlaybackSnapshot) => boolean, timeoutMessage: string, signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+      const request = new AbortController();
+      let next: ReturnType<typeof setTimeout> | undefined;
+      const finish = (error?: Error) => {
+        if (request.signal.aborted) return;
+        request.abort();
+        clearTimeout(timeout);
+        clearTimeout(next);
+        signal?.removeEventListener("abort", cancel);
+        if (error) reject(error); else resolve();
+      };
+      const cancel = () => finish(new Error("Playback command cancelled."));
+      const timeout = setTimeout(() => finish(new Error(timeoutMessage)), 8000);
+      const check = () => {
+        if (request.signal.aborted) return;
+        const snapshot = this.getSnapshot();
+        if (snapshot.key !== key || snapshot.state === "error") {
+          finish(new Error("Playback changed or the stream failed before the command completed."));
+        } else if (matches(snapshot)) {
+          finish();
+        } else {
+          next = setTimeout(async () => {
+            try {
+              if (this.isNativeOutput) await this.nativeOutput?.refresh(request.signal);
+              check();
+            } catch (error) { finish(error instanceof Error ? error : new Error(timeoutMessage)); }
+          }, 100);
+        }
+      };
+      if (signal?.aborted) cancel();
+      else {
+        signal?.addEventListener("abort", cancel, { once: true });
+        check();
+      }
+    });
   }
 
   pause(): void {
@@ -1049,10 +1143,40 @@ export class PlaybackEngine implements QueuePlaybackEngine {
   }
 
   setVolume(volume: number): void {
-    this.volume = clamp(Number.isFinite(volume) ? volume : 1, 0, 1);
+    this.applyVolume(volume);
     if (this.remoteOutput) {
       void this.remoteOutput.setVolume(this.volume).catch((error) => this.remoteFailure(error));
     }
+  }
+
+  private remainingLease() {
+    return this.leaseDeadline === null ? null : Math.max(0, this.leaseDeadline - performance.now());
+  }
+
+  /** Gate rendered audio even if a background tab delays its JavaScript timer. */
+  setPlaybackLeaseDeadline(deadline: number | null): void {
+    this.leaseDeadline = deadline;
+    this.graph?.setLeaseFence(this.remainingLease());
+    for (const deck of this.decks) {
+      if (deck.gain instanceof ElementVolumeGain) deck.gain.refresh();
+    }
+  }
+
+  canFenceBackgroundOutput(): boolean {
+    return this.isNativeOutput || !this.active?.isPlaying() || this.active instanceof BufferVoice ||
+      (this.active instanceof MediaDeck && this.active.routedThroughWebAudio);
+  }
+
+  async setVolumeAndConfirm(volume: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error("Playback command cancelled.");
+    if (this.isNativeOutput) await this.nativeOutput!.setVolumeConfirmed(volume, signal);
+    else if (this.remoteOutput) await this.remoteOutput.setVolume(volume);
+    if (signal?.aborted) throw new Error("Playback command cancelled.");
+    this.applyVolume(volume);
+  }
+
+  private applyVolume(volume: number) {
+    this.volume = clamp(Number.isFinite(volume) ? volume : 1, 0, 1);
     this.graph?.setVolume(this.volume);
     for (const deck of this.decks) {
       if (deck.gain instanceof ElementVolumeGain) deck.gain.refresh();

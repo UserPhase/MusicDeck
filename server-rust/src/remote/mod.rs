@@ -477,6 +477,12 @@ pub enum RemoteClientMessage {
         lease_generation: Option<Uuid>,
         #[serde(default, rename = "leaseServerId")]
         lease_server_id: Option<Uuid>,
+        /// Native clients bind their bridge owner to the authenticated session.
+        #[serde(default, rename = "expectedAccount")]
+        expected_account: Option<String>,
+        /// Reinitialize a newly attached view using the existing socket.
+        #[serde(default, rename = "requestInitialState")]
+        request_initial_state: bool,
     },
     /// Request a lease acknowledgement for the active output.
     RenewPlaybackLease {
@@ -617,7 +623,7 @@ struct ConnectedClient {
     must_report_stopped: bool,
     queue: Option<Arc<TransferQueueState>>,
     tx: mpsc::Sender<Value>,
-    disconnected: watch::Sender<bool>,
+    disconnected: watch::Sender<RemoteSocketState>,
     deadline_changed: Arc<Notify>,
     tokens: f64,
     last_refill_ms: u64,
@@ -657,6 +663,15 @@ struct DetachedPlayer {
     state: RemotePlaybackState,
     queue: Option<Arc<TransferQueueState>>,
     paused_transfer: Option<String>,
+    confirmed_rollback: bool,
+    revoked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RemoteSocketState {
+    Open,
+    Disconnected,
+    SessionRevoked,
 }
 
 #[derive(Debug)]
@@ -757,7 +772,7 @@ impl RemoteControlHub {
                 must_report_stopped: false,
                 queue: None,
                 tx,
-                disconnected: watch::channel(false).0,
+                disconnected: watch::channel(RemoteSocketState::Open).0,
                 deadline_changed: Arc::new(Notify::new()),
                 tokens: 120.0,
                 last_refill_ms: now_ms,
@@ -780,7 +795,7 @@ impl RemoteControlHub {
             .is_some_and(|c| c.device_id.is_some())
     }
 
-    pub(crate) fn disconnect_signal(&self, conn_id: &str) -> Option<watch::Receiver<bool>> {
+    pub(crate) fn disconnect_signal(&self, conn_id: &str) -> Option<watch::Receiver<RemoteSocketState>> {
         let guard = self
             .state
             .lock()
@@ -834,7 +849,7 @@ impl RemoteControlHub {
         let Some(user_id) = guard
             .clients
             .get(conn_id)
-            .filter(|client| !*client.disconnected.borrow())
+            .filter(|client| *client.disconnected.borrow() == RemoteSocketState::Open)
             .map(|client| client.user_id.clone())
         else {
             return;
@@ -856,7 +871,15 @@ impl RemoteControlHub {
                 playback_lease_protocol,
                 lease_generation,
                 lease_server_id: _,
+                expected_account,
+                request_initial_state,
             } => {
+                if expected_account.as_deref().is_some_and(|expected| expected != user_id.as_str()) {
+                    if let Some(client) = guard.clients.get(conn_id) {
+                        client.disconnected.send_replace(RemoteSocketState::Disconnected);
+                    }
+                    return;
+                }
                 // Sequence-only clients cannot prove ownership across sockets.
                 let playback_lease = playback_lease && playback_lease_protocol == Some(1);
                 let clean_name = device_name.trim().to_owned();
@@ -892,7 +915,8 @@ impl RemoteControlHub {
                 let session_id = client.session_id.clone();
                 if guard.detached_players.get(&user_id).is_some_and(|owner| {
                     owner.device_id == device_id
-                        && (!playback_lease
+                        && (owner.revoked
+                            || !playback_lease
                             || owner.session_id != session_id
                             || lease_generation != Some(owner.lease.generation))
                 }) {
@@ -923,7 +947,7 @@ impl RemoteControlHub {
                 }
                 let duplicate_id = duplicate.map(|peer| peer.conn_id.clone());
                 let can_rejoin_detached = guard.detached_players.get(&user_id).is_some_and(|owner| {
-                    playback_lease
+                    !owner.revoked && playback_lease
                         && owner.device_id == device_id
                         && owner.session_id == session_id
                         && lease_generation == Some(owner.lease.generation)
@@ -935,7 +959,7 @@ impl RemoteControlHub {
                     if let Some(owner) = guard.detached_players.remove(&user_id) {
                         retained_queue = owner.queue;
                         retained_lease = Some(owner.lease);
-                        paused_transfer = owner.paused_transfer;
+                        paused_transfer = owner.paused_transfer.map(|id| (id, owner.confirmed_rollback));
                         guard.active_player_by_user.insert(user_id.clone(), conn_id.to_owned());
                     }
                 } else if let Some(old) = duplicate_id.as_ref()
@@ -980,7 +1004,7 @@ impl RemoteControlHub {
                 let initialize = guard
                     .clients
                     .get(conn_id)
-                    .is_some_and(|c| live_sync && !c.live_sync);
+                    .is_some_and(|c| live_sync && (!c.live_sync || request_initial_state));
                 if let Some(client) = guard.clients.get_mut(conn_id) {
                     client.device_id = Some(device_id);
                     client.queue_device_id = queue_device_id;
@@ -1004,7 +1028,7 @@ impl RemoteControlHub {
                     }
                 }
                 if let Some(id) = duplicate_id {
-                    Self::remove_client_locked(&mut guard, &id, false);
+                    Self::remove_client_locked(&mut guard, &id, false, RemoteSocketState::Disconnected);
                 }
 
                 if !guard.active_player_by_user.contains_key(&user_id)
@@ -1016,16 +1040,16 @@ impl RemoteControlHub {
 
                 Self::broadcast_devices_locked(&guard, &user_id);
                 Self::sync_playback_locked(&mut guard, &user_id, initialize.then_some(conn_id));
-                if let Some(transfer_id) = paused_transfer {
+                if let Some((transfer_id, confirmed_rollback)) = paused_transfer {
                     match guard.transfers_by_user.get_mut(&user_id) {
                         Some(transfer) if transfer.id == transfer_id && transfer.stage == TransferStage::Rollback => {
-                            // Keep the target's provisional fence. Its rollback acknowledgement
-                            // or deadline will resume the verified source on its new socket.
+                            // Keep the target's provisional fence. A confirmed rollback can
+                            // resume the verified source on its new socket.
                             transfer.source_conn_id = conn_id.to_owned();
                         }
                         None => {
                             Self::send_frame_locked(&guard, conn_id, json!({
-                                "type": "ABORT_TRANSFER", "transferId": transfer_id, "resume": true,
+                                "type": "ABORT_TRANSFER", "transferId": transfer_id, "resume": confirmed_rollback,
                             }));
                         }
                         _ => {}
@@ -1397,7 +1421,7 @@ impl RemoteControlHub {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lease = Self::remove_client_locked(&mut guard, conn_id, true);
+        let lease = Self::remove_client_locked(&mut guard, conn_id, true, RemoteSocketState::Disconnected);
         drop(guard);
         if let Some((user_id, expires)) = lease {
             self.schedule_detached_expiry(user_id, expires);
@@ -1459,24 +1483,29 @@ impl RemoteControlHub {
             .collect();
         let deadlines: Vec<_> = connections
             .into_iter()
-            .filter_map(|conn_id| Self::remove_client_locked(&mut guard, &conn_id, false))
-            .collect();
-        let detached: Vec<_> = guard
-            .detached_players
-            .iter()
-            .filter(|(user, owner)| {
-                user_id.is_none_or(|id| user.as_str() == id) && matches(&owner.session_id)
+            .filter_map(|conn_id| {
+                Self::remove_client_locked(&mut guard, &conn_id, true, RemoteSocketState::SessionRevoked)
             })
-            .map(|(user, _)| user.clone())
             .collect();
-        for user in detached {
-            if let Some(conn_id) = guard.active_player_by_user.get(&user).cloned() {
-                Self::release_player_locked(&mut guard, &user, &conn_id, false);
+        for (user, owner) in &mut guard.detached_players {
+            if user_id.is_none_or(|id| user == id) && matches(&owner.session_id) {
+                // Keep the existing deadline, but revoke this socket's right to reclaim it.
+                owner.revoked = true;
             }
         }
         drop(guard);
         for (user, deadline) in deadlines {
             self.schedule_detached_expiry(user, deadline);
+        }
+    }
+
+    pub(crate) fn confirm_revoked_output_stopped(&self, user_id: &str, conn_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only the socket that held this revoked lease can retire it early.
+        if guard.active_player_by_user.get(user_id).map(String::as_str) == Some(conn_id)
+            && guard.detached_players.get(user_id).is_some_and(|owner| owner.revoked)
+        {
+            Self::release_player_locked(&mut guard, user_id, conn_id, false);
         }
     }
 
@@ -1561,7 +1590,7 @@ impl RemoteControlHub {
         if let Some(client) = guard.clients.get_mut(conn_id) {
             let generation = client.lease.take().map(|lease| lease.generation);
             client.state.playing = false;
-            client.must_report_stopped = !expired;
+            client.must_report_stopped = true;
             if expired {
                 Self::send_to_client(
                     client,
@@ -1656,7 +1685,7 @@ impl RemoteControlHub {
             }
             let expired = cmd.expires <= now || cmd.expires_at <= now_ms;
             let connected = guard.clients.get(&cmd.target_conn_id)
-                .is_some_and(|client| !*client.disconnected.borrow());
+                .is_some_and(|client| *client.disconnected.borrow() == RemoteSocketState::Open);
             let still_active = matches!(cmd.command, RemoteCommand::SetVolume { .. })
                 || guard.active_player_by_user.get(user_id) == Some(&cmd.target_conn_id);
             if expired || !connected || !still_active {
@@ -1704,7 +1733,7 @@ impl RemoteControlHub {
 
     fn expire_command_locked(guard: &HubState, command: &PendingCommand) {
         if let Some(target) = guard.clients.get(&command.target_conn_id) {
-            if target.disconnected.send_replace(true) {
+            if target.disconnected.send_replace(RemoteSocketState::Disconnected) != RemoteSocketState::Open {
                 return;
             }
         }
@@ -1739,7 +1768,7 @@ impl RemoteControlHub {
     fn source_can_resume(guard: &HubState, user_id: &str, source: &str) -> bool {
         guard.active_player_by_user.get(user_id).map(String::as_str) == Some(source)
             && guard.clients.get(source).is_some_and(|client| {
-                !*client.disconnected.borrow()
+                *client.disconnected.borrow() == RemoteSocketState::Open
                     && client
                         .lease
                         .as_ref()
@@ -1862,6 +1891,11 @@ impl RemoteControlHub {
                     .failure
                     .as_deref()
                     .unwrap_or("Playback transfer cancelled");
+                if let Some(detached) = guard.detached_players.get_mut(user_id)
+                    && detached.paused_transfer.as_deref() == Some(transfer.id.as_str())
+                {
+                    detached.confirmed_rollback = true;
+                }
                 let resume = Self::source_can_resume(guard, user_id, &transfer.source_conn_id);
                 Self::finish_transfer_abort(guard, &transfer, detail, resume);
             }
@@ -1968,6 +2002,7 @@ impl RemoteControlHub {
                                 t.target_conn_id.clone(),
                                 t.id.clone(),
                                 t.target_playback_until.is_some(),
+                                t.deadline.saturating_duration_since(Instant::now()).as_millis() as u64,
                             )))
                         }
                     } else {
@@ -1976,7 +2011,7 @@ impl RemoteControlHub {
                 };
 
                 match step {
-                    Some(Ok((target_conn, tid, bounded))) => {
+                    Some(Ok((target_conn, tid, bounded, timeout_ms))) => {
                         if let Some(controller) = guard.transfers_by_user.get(user_id)
                             .and_then(|transfer| guard.clients.get(&transfer.controller_conn_id))
                         {
@@ -1995,6 +2030,7 @@ impl RemoteControlHub {
                                 "transferId": tid,
                                 "snapshot": snapshot,
                                 "playbackLeaseMs": bounded.then_some(PLAYBACK_LEASE_MS),
+                                "timeoutMs": timeout_ms,
                             }),
                         );
                     }
@@ -2134,8 +2170,8 @@ impl RemoteControlHub {
         ) && let Some(until) = transfer.target_playback_until
         {
             if until > Instant::now() {
-                // A disconnected target may still be audible. Retain the fence
-                // even if neither participant has a socket to acknowledge rollback.
+                // Allow a target to confirm rollback during the lease. Expiry
+                // alone cannot establish that its audio has stopped.
                 transfer.stage = TransferStage::Rollback;
                 transfer.deadline = until;
                 transfer.failure.get_or_insert_with(|| message.to_owned());
@@ -2145,16 +2181,7 @@ impl RemoteControlHub {
                 guard.transfers_by_user.insert(user_id.to_owned(), transfer);
             } else {
                 let detail = transfer.failure.as_deref().unwrap_or(message);
-                Self::finish_transfer_abort(
-                    guard,
-                    &transfer,
-                    detail,
-                    transfer
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.playing)
-                        && source_still_owns,
-                );
+                Self::finish_transfer_abort(guard, &transfer, detail, false);
             }
             return;
         }
@@ -2215,10 +2242,11 @@ impl RemoteControlHub {
         guard: &mut HubState,
         conn_id: &str,
         keep_lease: bool,
+        socket_state: RemoteSocketState,
     ) -> Option<(String, Instant)> {
         let removed = guard.clients.remove(conn_id)?;
         let user_id = removed.user_id;
-        removed.disconnected.send_replace(true);
+        removed.disconnected.send_replace(socket_state);
 
         let paused_transfer = guard.transfers_by_user.get(&user_id)
             .filter(|transfer| transfer.source_conn_id == conn_id
@@ -2284,6 +2312,8 @@ impl RemoteControlHub {
                         state: removed.state,
                         queue: removed.queue,
                         paused_transfer,
+                        confirmed_rollback: false,
+                        revoked: socket_state == RemoteSocketState::SessionRevoked,
                     },
                 );
             } else {
@@ -2541,7 +2571,7 @@ impl RemoteControlHub {
 
     fn send_to_client(client: &ConnectedClient, payload: Value) {
         if client.tx.try_send(payload).is_err() {
-            client.disconnected.send_replace(true);
+            client.disconnected.send_replace(RemoteSocketState::Disconnected);
         }
     }
 }
@@ -2679,7 +2709,7 @@ mod tests {
             }),
         );
         assert_eq!(receive(&mut phone_rx, "ERROR")["requestId"], "late");
-        assert!(*disconnected.borrow());
+        assert_eq!(*disconnected.borrow(), RemoteSocketState::Disconnected);
     }
 
     #[test]
@@ -2742,7 +2772,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnected_handoff_target_blocks_resume_until_its_provisional_lease_expires() {
+    async fn disconnected_handoff_target_cannot_resume_the_source_without_confirmed_rollback() {
         let hub = RemoteControlHub::new();
         let (source, mut source_rx) = hub.connect_client("alice", "source-session", 0).unwrap();
         let (target, _target_rx) = hub.connect_client("alice", "target-session", 0).unwrap();
@@ -2775,33 +2805,86 @@ mod tests {
             handoff.target_playback_until = Some(handoff.deadline);
         }
         hub.expire_operations(&source, Instant::now());
-        assert_eq!(source_rx.try_recv().unwrap()["resume"], true);
+        assert_eq!(source_rx.try_recv().unwrap()["resume"], false);
         assert_eq!(source_rx.try_recv().unwrap()["ok"], false);
         assert!(hub.state.lock().unwrap().transfers_by_user.is_empty());
     }
 
     #[test]
-    fn explicit_session_revocation_clears_detached_ownership_immediately() {
+    fn revoked_unreachable_output_blocks_takeover_until_its_lease_expires() {
+        verify_revoked_output_barrier(false);
+    }
+
+    #[test]
+    fn revoked_reachable_output_retires_its_lease_after_confirming_stop() {
+        verify_revoked_output_barrier(true);
+    }
+
+    fn verify_revoked_output_barrier(reachable: bool) {
         let hub = RemoteControlHub::new();
-        let (owner, _owner_rx) = hub.connect_client("alice", "revoked", 0).unwrap();
+        let (owner, mut owner_rx) = hub.connect_client("alice", "revoked", 0).unwrap();
+        let owner_signal = hub.disconnect_signal(&owner).unwrap();
+        let playing = json!({
+            "current_track": { "id": "track", "title": "Track" }, "position_ms": 1500,
+            "duration_ms": 10_000, "playing": true, "volume": 1,
+        });
+        let send = |conn: &str, message| hub.handle_message(conn, serde_json::from_value(message).unwrap());
         let register = |conn: &str, device: &str| {
-            hub.handle_message(conn, serde_json::from_value(json!({
+            send(conn, json!({
                 "type": "REGISTER", "device_id": device, "device_name": device,
                 "device_type": "computer", "can_receive": true, "playback_lease": true, "playbackLeaseProtocol": 1, "live_sync": true,
-                "state": { "current_track": { "id": "track", "title": "Track" },
-                    "position_ms": 0, "duration_ms": 10000, "playing": true, "volume": 1 },
-            })).unwrap());
+                "state": playing,
+            }));
         };
         register(&owner, "desk");
-        hub.disconnect_client(&owner);
-        assert!(hub.state.lock().unwrap().detached_players.contains_key("alice"));
+        let (generation, deadline) = {
+            let guard = hub.state.lock().unwrap();
+            let lease = guard.clients[&owner].lease.as_ref().unwrap();
+            (lease.generation, lease.expires)
+        };
+        if !reachable {
+            hub.disconnect_client(&owner);
+        }
         crate::auth::SessionEventBus::default()
             .with_remote_hub(hub.clone())
             .publish(crate::auth::SessionEvent::SessionRevoked {
                 session_id: "revoked".into(),
             });
-        let (second, _second_rx) = hub.connect_client("alice", "valid", 0).unwrap();
+        assert_eq!(*owner_signal.borrow(), if reachable {
+            RemoteSocketState::SessionRevoked
+        } else {
+            RemoteSocketState::Disconnected
+        });
+        assert!(!hub.is_registered(&owner));
+        while owner_rx.try_recv().is_ok() {}
+        send(&owner, json!({ "type": "RELEASE_PLAYBACK_LEASE", "device_id": "desk", "leaseGeneration": generation }));
+        assert!(owner_rx.try_recv().is_err());
+        {
+            let guard = hub.state.lock().unwrap();
+            assert!(guard.detached_players["alice"].revoked);
+            assert_eq!(guard.detached_players["alice"].lease.expires, deadline);
+        }
+
+        let (second, mut second_rx) = hub.connect_client("alice", "valid", 0).unwrap();
         register(&second, "phone");
+        let frames: Vec<_> = std::iter::from_fn(|| second_rx.try_recv().ok()).collect();
+        assert!(frames.iter().any(|frame| frame["type"] == "DEACTIVATE"));
+        assert!(frames.iter().any(|frame| frame["type"] == "INITIAL_STATE"
+            && frame["state"]["device_id"] == "desk" && frame["state"]["is_playing"] == true));
+        send(&second, json!({ "type": "TRANSFER_PLAYBACK", "requestId": "early", "targetId": "phone" }));
+        assert_eq!(second_rx.try_recv().unwrap()["requestId"], "early");
+        hub.confirm_revoked_output_stopped("alice", &second);
+        assert_eq!(hub.state.lock().unwrap().active_player_by_user["alice"], owner);
+
+        if reachable {
+            hub.confirm_revoked_output_stopped("alice", &owner);
+            assert!(!hub.state.lock().unwrap().detached_players.contains_key("alice"));
+        } else {
+            hub.state.lock().unwrap().detached_players.get_mut("alice").unwrap().lease.expires = Instant::now();
+        }
+        send(&second, json!({ "type": "STATE", "state": RemotePlaybackState::default() }));
+        send(&second, json!({ "type": "STATE", "state": playing }));
+        hub.confirm_revoked_output_stopped("alice", &owner);
         assert_eq!(hub.state.lock().unwrap().active_player_by_user["alice"], second);
     }
 
@@ -3094,8 +3177,55 @@ mod tests {
         assert!(initial["leaseGeneration"].is_string());
     }
 
+    #[test]
+    fn expired_socket_must_report_stopped_before_it_can_claim_again() {
+        let hub = RemoteControlHub::new();
+        let (source, mut source_frames) = hub.connect_client("alice", "source-session", 0).unwrap();
+        let (target, mut target_frames) = hub.connect_client("alice", "target-session", 0).unwrap();
+        let send = |connection: &str, frame| {
+            hub.handle_message(connection, serde_json::from_value(frame).unwrap());
+        };
+        let playing = json!({
+            "current_track": { "id": "track", "title": "Track" }, "position_ms": 1500,
+            "duration_ms": 30_000, "volume": 1.0, "playing": true,
+        });
+        for (connection, name, state) in [
+            (&source, "old-output", playing.clone()),
+            (&target, "new-output", json!(RemotePlaybackState::default())),
+        ] {
+            send(connection, json!({
+                "type": "REGISTER", "device_id": name, "device_name": name, "device_type": "computer",
+                "can_receive": true, "live_sync": true, "playback_lease": true, "playbackLeaseProtocol": 1, "state": state,
+            }));
+        }
+        hub.state.lock().unwrap().clients.get_mut(&source).unwrap().lease.as_mut().unwrap().expires =
+            Instant::now();
+        send(&source, json!({ "type": "STATE", "state": playing }));
+        let events: Vec<_> = std::iter::from_fn(|| source_frames.try_recv().ok()).collect();
+        assert!(events.iter().any(|frame| frame["type"] == "PLAYBACK_LEASE_EXPIRED"));
+        assert!(events.iter().any(|frame| frame["type"] == "DEACTIVATE"));
+        assert!(!hub.state.lock().unwrap().active_player_by_user.contains_key("alice"));
+
+        send(&target, json!({ "type": "STATE", "state": playing }));
+        let events: Vec<_> = std::iter::from_fn(|| target_frames.try_recv().ok()).collect();
+        assert!(events.iter().any(|frame| frame["type"] == "STATE_SYNC" &&
+            frame["state"]["device_id"] == "new-output" && frame["state"]["is_playing"] == true));
+        assert_eq!(hub.state.lock().unwrap().active_player_by_user.get("alice"), Some(&target));
+        send(&source, json!({ "type": "STATE", "state": RemotePlaybackState::default() }));
+        assert!(!hub.state.lock().unwrap().clients[&source].must_report_stopped);
+    }
+
     #[tokio::test]
     async fn paused_handoff_source_rejoins_before_confirmed_target_rollback() {
+        verify_paused_handoff_source_rejoin(false).await;
+    }
+
+    #[tokio::test]
+    async fn paused_handoff_source_rejoins_after_confirmed_target_rollback() {
+        verify_paused_handoff_source_rejoin(true).await;
+    }
+
+    async fn verify_paused_handoff_source_rejoin(rollback_first: bool) {
         let hub = RemoteControlHub::new();
         let (source, mut source_frames) = hub.connect_client("alice", "desk-session", 0).unwrap();
         let (target, mut target_frames) = hub.connect_client("alice", "phone-session", 0).unwrap();
@@ -3131,10 +3261,14 @@ mod tests {
 
         hub.disconnect_client(&source);
         assert!(std::iter::from_fn(|| target_frames.try_recv().ok()).any(|frame| frame["type"] == "ABORT_TRANSFER"));
+        let rollback = || send(&target, json!({ "type": "TRANSFER_ROLLED_BACK", "transferId": transfer_id }));
+        if rollback_first { rollback(); }
         let (rejoined, mut frames) = hub.connect_client("alice", "desk-session", 0).unwrap();
         register(&rejoined, "desk", false, lease);
-        assert!(std::iter::from_fn(|| frames.try_recv().ok()).all(|frame| frame["type"] != "ABORT_TRANSFER"));
-        send(&target, json!({ "type": "TRANSFER_ROLLED_BACK", "transferId": transfer_id }));
+        if !rollback_first {
+            assert!(std::iter::from_fn(|| frames.try_recv().ok()).all(|frame| frame["type"] != "ABORT_TRANSFER"));
+            rollback();
+        }
         let resumed = std::iter::from_fn(|| frames.try_recv().ok()).find(|frame| frame["type"] == "ABORT_TRANSFER").unwrap();
         assert_eq!(resumed["transferId"], transfer_id);
         assert_eq!(resumed["resume"], true);
@@ -3399,5 +3533,83 @@ mod tests {
         assert!(source.try_recv().is_err());
         assert!(legacy.try_recv().is_err());
         assert!(outsider.try_recv().is_err());
+    }
+
+    #[test]
+    fn native_registration_rejects_an_account_mismatch_and_reinitializes_the_same_socket() {
+        let hub = RemoteControlHub::new();
+        let (wrong, _) = hub.connect_client("alice", "other-session", 0).unwrap();
+        let disconnected = hub.disconnect_signal(&wrong).unwrap();
+        let registration = |account, initialize| serde_json::from_value(json!({
+            "type": "REGISTER", "device_id": "android", "device_name": "Android", "device_type": "phone",
+            "can_receive": true, "live_sync": true, "playback_lease": true, "playbackLeaseProtocol": 1,
+            "expectedAccount": account, "requestInitialState": initialize,
+            "state": { "current_track": { "id": "track", "title": "Track" }, "position_ms": 1500,
+                "duration_ms": 30000, "volume": 1.0, "playing": true },
+        })).unwrap();
+        hub.handle_message(&wrong, registration("bob", false));
+        assert_eq!(*disconnected.borrow(), RemoteSocketState::Disconnected);
+        assert!(!hub.is_registered(&wrong));
+
+        let (connection, mut receiver) = hub.connect_client("alice", "android-session", 0).unwrap();
+        hub.handle_message(&connection, registration("alice", false));
+        let first = std::iter::from_fn(|| receiver.try_recv().ok())
+            .find(|message| message["type"] == "INITIAL_STATE").unwrap();
+        hub.handle_message(&connection, registration("alice", true));
+        let attached = std::iter::from_fn(|| receiver.try_recv().ok())
+            .find(|message| message["type"] == "INITIAL_STATE").unwrap();
+        assert!(first["leaseGeneration"].is_string());
+        assert_eq!(first["leaseGeneration"], attached["leaseGeneration"]);
+        assert_eq!(attached["state"]["device_id"], "android");
+        assert_eq!(attached["state"]["position_ms"], 1500.0);
+    }
+
+    #[test]
+    fn background_native_output_still_publishes_and_executes_commands_on_the_same_socket() {
+        let hub = RemoteControlHub::new();
+        let (android, mut android_frames) = hub.connect_client("alice", "android-session", 0).unwrap();
+        let (controller, mut controller_frames) = hub.connect_client("alice", "controller-session", 0).unwrap();
+        let send = |connection: &str, frame| {
+            hub.handle_message(connection, serde_json::from_value(frame).unwrap());
+        };
+        let receive = |frames: &mut tokio::sync::mpsc::Receiver<Value>, kind: &str| {
+            std::iter::from_fn(|| frames.try_recv().ok()).find(|frame| frame["type"] == kind).unwrap()
+        };
+        let state = |id, playing| json!({
+            "current_track": { "id": id, "title": id }, "position_ms": 1500,
+            "duration_ms": 30_000, "volume": 1.0, "playing": playing,
+        });
+        let register_android = |receive_transfers, initialize, state| json!({
+            "type": "REGISTER", "device_id": "android", "device_name": "Android", "device_type": "phone",
+            "can_receive": receive_transfers, "live_sync": true, "playback_lease": true,
+            "playbackLeaseProtocol": 1, "expectedAccount": "alice", "requestInitialState": initialize, "state": state,
+        });
+        send(&android, register_android(true, false, state("first", true)));
+        let generation = receive(&mut android_frames, "INITIAL_STATE")["leaseGeneration"].clone();
+        send(&controller, json!({
+            "type": "REGISTER", "device_id": "browser", "device_name": "Browser", "device_type": "computer",
+            "can_receive": false, "live_sync": true, "state": RemotePlaybackState::default(),
+        }));
+        receive(&mut controller_frames, "INITIAL_STATE");
+
+        send(&android, register_android(false, false, state("first", true)));
+        send(&android, json!({ "type": "STATE", "state": state("next", true) }));
+        let next = receive(&mut controller_frames, "STATE_SYNC");
+        assert_eq!(next["state"]["track"]["id"], "next");
+        assert_eq!(next["state"]["is_playing"], true);
+
+        send(&controller, json!({ "type": "COMMAND", "requestId": "pause", "targetId": "android", "command": { "type": "PAUSE" } }));
+        let operation = receive(&mut android_frames, "EXECUTE");
+        assert_eq!(operation["command"]["type"], "PAUSE");
+        send(&android, json!({ "type": "COMMAND_RESULT", "requestId": operation["requestId"],
+            "expiresAt": operation["expiresAt"], "ok": true, "state": state("next", false) }));
+        assert_eq!(receive(&mut controller_frames, "STATE_SYNC")["state"]["is_playing"], false);
+        assert_eq!(receive(&mut controller_frames, "COMMAND_RESULT")["ok"], true);
+
+        send(&android, register_android(true, true, state("next", false)));
+        let reattached = receive(&mut android_frames, "INITIAL_STATE");
+        assert_eq!(reattached["leaseGeneration"], generation);
+        assert_eq!(reattached["state"]["track"]["id"], "next");
+        assert_eq!(reattached["state"]["is_playing"], false);
     }
 }

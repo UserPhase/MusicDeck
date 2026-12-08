@@ -27,6 +27,94 @@ function download(id: string) {
   } satisfies OfflineManifest & { blob: Blob; trackId: string; size: number };
 }
 
+test("native handoff requires a prepared seekable timeline, waits for the seek to land, and waits through startup buffering", async () => {
+  const wire = nativePort();
+  const output = new AndroidAudioOutput(wire.port);
+  const engine = new PlaybackEngine({ nativeOutput: output, audioContext: null });
+  const current = track("one", "q1");
+  output.setQueue([current], "listener", "off", "q1");
+  const reply = (snapshot: AndroidPlaybackSnapshot) => wire.push({ id: wire.lastCommand().id, snapshot });
+  const paused: AndroidPlaybackSnapshot = { key: "q1", owner: "listener", state: "paused", position: 42, duration: 200 };
+  const prepared = { ...paused, prepared: true, seekable: true };
+  let stateRequested: () => void;
+  wire.port.postMessage.mockImplementation(text => {
+    if (JSON.parse(text).action === "state") stateRequested();
+  });
+  const nextStateRequest = () => new Promise<void>(resolve => { stateRequested = resolve; });
+  try {
+    const loading = engine.load(current, { autoplay: false, startAt: 42 });
+    await Promise.resolve();
+    reply({ ...paused, prepared: false, seekable: true });
+    await loading;
+    expect(engine.isReadyForResume()).toBe(false);
+    wire.push({ snapshot: { ...prepared, seekable: false } });
+    expect(engine.isReadyForResume()).toBe(false);
+    await expect(engine.seekAndConfirm(54.125)).rejects.toThrow("not seekable");
+    wire.push({ snapshot: prepared });
+    expect(engine.isReadyForResume()).toBe(true);
+
+    let landed = false;
+    const seeking = engine.seekAndConfirm(54.125).then(() => { landed = true; });
+    await Promise.resolve();
+    expect(wire.lastCommand()).toMatchObject({ action: "seek", position: 54.125, requireSeekable: true });
+    const seekPoll = nextStateRequest();
+    reply({ ...prepared, position: 54.125, prepared: false });
+    await seekPoll;
+    expect(wire.lastCommand()).toMatchObject({ action: "state" });
+    expect(landed).toBe(false);
+    reply({ ...prepared, position: 54.125 });
+    await seeking;
+
+    let started = false;
+    const starting = engine.playAndConfirm().then(() => { started = true; });
+    await Promise.resolve();
+    expect(wire.lastCommand()).toMatchObject({ action: "play" });
+    const playPoll = nextStateRequest();
+    reply({ ...prepared, position: 54.125, state: "buffering", prepared: false });
+    await playPoll;
+    expect(wire.lastCommand()).toMatchObject({ action: "state" });
+    expect(started).toBe(false);
+    reply({ ...prepared, position: 54.125, state: "playing" });
+    await starting;
+  } finally { engine.destroy(); }
+});
+
+test("awaitable Android controls stay pending and surface failed pause, seek and volume replies", async () => {
+  const wire = nativePort();
+  const output = new AndroidAudioOutput(wire.port);
+  const engine = new PlaybackEngine({ nativeOutput: output, audioContext: null });
+  const current = track("one", "q1");
+  output.setQueue([current], "listener", "off", "q1");
+  const playing: AndroidPlaybackSnapshot = { key: "q1", owner: "listener", state: "playing",
+    position: 10, duration: 200, prepared: true, seekable: true };
+  try {
+    const loading = engine.load(current);
+    await Promise.resolve();
+    wire.push({ id: wire.lastCommand().id, snapshot: playing });
+    await loading;
+    const controls = [
+      { action: "pause", run: () => engine.pauseAndConfirm() },
+      { action: "seek", run: () => engine.seekAndConfirm(25) },
+      { action: "volume", run: () => engine.setVolumeAndConfirm(.3) },
+    ];
+    for (const { action, run } of controls) {
+      let completed = false;
+      const task = run().finally(() => { completed = true; });
+      await Promise.resolve();
+      expect(wire.lastCommand()).toMatchObject({ action });
+      expect(completed).toBe(false);
+      wire.push({ id: wire.lastCommand().id, error: `Native ${action} failed` });
+      await expect(task).rejects.toThrow(`Native ${action} failed`);
+    }
+    const pausing = engine.pauseAndConfirm();
+    await Promise.resolve();
+    expect(engine.getSnapshot().state).toBe("playing");
+    wire.push({ id: wire.lastCommand().id, snapshot: { ...playing, state: "paused" } });
+    await pausing;
+    expect(engine.getSnapshot().state).toBe("paused");
+  } finally { engine.destroy(); }
+});
+
 afterEach(() => {
   jest.useRealTimers();
   jest.restoreAllMocks();

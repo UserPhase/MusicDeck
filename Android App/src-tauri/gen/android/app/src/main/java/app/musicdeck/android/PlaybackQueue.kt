@@ -85,6 +85,26 @@ internal class PlaybackQueue(context: Context, request: JSONObject, origin: Stri
     val signatures = MessageDigest.getInstance("SHA-256").let { digest ->
         items.map { Base64.encodeToString(digest.digest(it.toString().toByteArray()), Base64.NO_WRAP) }
     }
+    val remoteEntries: JSONArray? = createRemoteEntries()
+
+    private fun createRemoteEntries(): JSONArray? {
+        if (items.isEmpty() || items.size > 5000) return null
+        val entries = JSONArray()
+        for (item in items) {
+            val metadata = item.getJSONObject("metadata")
+            val track = metadata.getJSONObject("track")
+            val id = track.optString("id")
+            if (id.isBlank()) return null
+            val length = item.optDouble("duration", 0.0).takeIf { it.isFinite() } ?: 0.0
+            entries.put(JSONObject().put("occurrenceId", item.getString("key"))
+                .put("trackId", id).put("title", metadata.optString("title").take(500))
+                .put("artist", metadata.optString("artist").take(500)).put("album", metadata.optString("album").take(500))
+                .put("duration", length.coerceIn(0.0, 604800.0))
+                .put("albumPlaybackId", item.opt("albumPlaybackId")).put("albumTrackIndex", item.opt("albumTrackIndex"))
+                .put("unshuffledIndex", item.opt("unshuffledIndex")).put("resume", track.opt("mediaResume")))
+        }
+        return entries
+    }
 
     fun indexOf(key: String) = indices[key] ?: -1
 }
