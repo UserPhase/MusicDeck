@@ -34,6 +34,7 @@ use thiserror::Error;
 
 use crate::auth::SessionUser;
 use crate::avatars::avatar_url_for;
+use crate::catalog::track_dedup::TrackDedup;
 use crate::catalog::{CatalogService, LibraryService, SourceRef, SourceResolver};
 use crate::db::{DbError, DbPool, create_id};
 use crate::playlists::artwork::{
@@ -646,7 +647,81 @@ impl PlaylistService {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Appends `track_id` to `playlist_id` if not already present, returning `{ "added": bool }`.
+    async fn resolve_track_for_dedup(&self, track_id: &str) -> Option<crate::providers::Track> {
+        let trimmed = track_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidates = self.resolver.candidate_sources(trimmed, None).await;
+        for candidate in candidates {
+            if let Ok(Some(track)) = candidate
+                .provider
+                .provider
+                .get_track(&candidate.source.provider_item_id)
+                .await
+                && let Ok(stamped) = self
+                    .catalog
+                    .stamp_track(track, &candidate.source.connection_id)
+                    .await
+            {
+                return Some(stamped.item);
+            }
+        }
+        None
+    }
+
+    async fn build_playlist_dedup(&self, playlist_id: &str) -> Result<TrackDedup, PlaylistError> {
+        let rows = sqlx::query(
+            r"
+            SELECT provider_track_id, library_track_id, external_track_json
+            FROM playlist_items
+            WHERE playlist_id = ?
+            ORDER BY position ASC;
+            ",
+        )
+        .bind(playlist_id)
+        .fetch_all(self.db.inner())
+        .await?;
+
+        let mut dedup = TrackDedup::default();
+        let mut lookup_ids: Vec<String> = Vec::new();
+        for row in rows {
+            let ext_json: Option<String> = row.try_get("external_track_json").ok().flatten();
+            if let Some(raw) = ext_json
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                dedup.insert_history(&val);
+                continue;
+            }
+            let lookup_id: Option<String> = row
+                .try_get::<Option<String>, _>("library_track_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    row.try_get::<String, _>("provider_track_id")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(id) = lookup_id {
+                lookup_ids.push(id);
+            }
+        }
+
+        let resolved: Vec<Option<crate::providers::Track>> = stream::iter(lookup_ids)
+            .map(|id| async move { self.resolve_track_for_dedup(&id).await })
+            .buffer_unordered(PLAYLIST_LOOKUPS_PER_REQUEST)
+            .collect()
+            .await;
+
+        for track in resolved.into_iter().flatten() {
+            dedup.insert_track(&track);
+        }
+        Ok(dedup)
+    }
+
+    /// Appends `track_id` to `playlist_id` if not already present (by exact ID or
+    /// canonical recording equivalence), returning `{ "added": bool }`.
     pub async fn add_track(
         &self,
         playlist_id: &str,
@@ -692,6 +767,14 @@ impl PlaylistService {
 
         if existing.is_some() {
             return Ok(false);
+        }
+
+        // Canonical recording duplicate check (e.g., Single vs Album release).
+        if let Some(incoming_track) = self.resolve_track_for_dedup(trimmed_track).await {
+            let mut dedup = self.build_playlist_dedup(playlist_id).await?;
+            if !dedup.insert_track(&incoming_track) {
+                return Ok(false);
+            }
         }
 
         let next_pos_row = sqlx::query(
@@ -957,10 +1040,37 @@ impl PlaylistService {
 
         let primary_conn = self.primary_connection_id().await?.unwrap_or_default();
         let mut pre_resolved_sources = HashMap::new();
+        let mut pre_resolved_tracks: HashMap<String, crate::providers::Track> = HashMap::new();
+        let mut canonical_dedup: Option<TrackDedup> = None;
         if let PlaylistBatchEdit::Add { ref track_ids } = edit {
             for track_id in track_ids {
                 let source = self.library.get_primary_source(track_id).await?;
                 pre_resolved_sources.insert(track_id.clone(), source);
+            }
+            let unique_incoming: Vec<String> = {
+                let mut seen = HashSet::new();
+                track_ids
+                    .iter()
+                    .filter(|id| seen.insert((*id).clone()))
+                    .cloned()
+                    .collect()
+            };
+            let resolved: Vec<(String, Option<crate::providers::Track>)> =
+                stream::iter(unique_incoming)
+                    .map(|id| async move {
+                        let resolved = self.resolve_track_for_dedup(&id).await;
+                        (id, resolved)
+                    })
+                    .buffer_unordered(PLAYLIST_LOOKUPS_PER_REQUEST)
+                    .collect()
+                    .await;
+            for (id, maybe_track) in resolved {
+                if let Some(track) = maybe_track {
+                    pre_resolved_tracks.insert(id, track);
+                }
+            }
+            if !pre_resolved_tracks.is_empty() {
+                canonical_dedup = Some(self.build_playlist_dedup(playlist_id).await?);
             }
         }
 
@@ -1062,6 +1172,13 @@ impl PlaylistService {
                         .map_or_else(|| track_id.clone(), |s| s.provider_item_id.clone());
 
                     if !existing_pairs.insert((conn_id.clone(), prov_id.clone())) {
+                        continue;
+                    }
+                    if let (Some(dedup), Some(incoming_track)) = (
+                        canonical_dedup.as_mut(),
+                        pre_resolved_tracks.get(&track_id),
+                    ) && !dedup.insert_track(incoming_track)
+                    {
                         continue;
                     }
 

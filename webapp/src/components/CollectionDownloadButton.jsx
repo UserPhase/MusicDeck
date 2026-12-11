@@ -17,7 +17,7 @@ function CollectionDownloadButton({
   const trackIds = useMemo(() => membership.map((track) => String(track.id)), [membership]);
   const eligible = useMemo(() => [...new Map(membership.filter(isAvailableOnServer)
     .map((track) => [String(track.id), track])).values()], [membership]);
-  const summary = useCollectionDownloadStatus(kind, collectionId, trackCount, trackIds);
+  const summary = useCollectionDownloadStatus(kind, collectionId, trackCount, trackIds, membership);
   const [legacyCopies, setLegacyCopies] = useState([]);
   const [working, setWorking] = useState(false);
   const [confirmation, setConfirmation] = useState(null);
@@ -54,9 +54,11 @@ function CollectionDownloadButton({
       if (owner && collectionId != null) {
         const savedIds = new Set(offlineDownloadEngine.getSnapshot().tracks
           .filter((track) => track.status === "verified").map((track) => track.track_id));
+        const hasVerifiedCopy = (track) => savedIds.has(String(track.id))
+          || Boolean(typeof offlineDownloadEngine.resolveVerifiedManifest === "function" && offlineDownloadEngine.resolveVerifiedManifest(track));
         await offlineDownloadEngine.enqueueCollection({
           kind, id: String(collectionId), name: collectionName || label, trackIds, trackCount,
-        }, eligible.filter((track) => !savedIds.has(String(track.id))), quality);
+        }, eligible.filter((track) => !hasVerifiedCopy(track)), quality);
       } else {
         for (const track of eligible) {
           if (offlineDownloadEngine.getOwner() !== owner) return;

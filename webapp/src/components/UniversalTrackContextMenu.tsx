@@ -325,7 +325,7 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
       <TrackPlaylistPicker key={`${owner}:${String(song.id)}`} view={picker} onView={view => {
         keepPickerOpen.current = true;
         setPicker(view);
-      }} trackId={String(song.id)} batch={batch || unresolved} busy={disabled} owner={owner}
+      }} trackId={String(song.id)} track={song} batch={batch || unresolved} busy={disabled} owner={owner}
         onSelect={(playlist, removal) => run(removal ? "removeFromPlaylist" : "addToPlaylist", undefined, removal ?? String(playlist.id),
           `${removal ? "Removed from" : "Added to"} ${playlist.name || "playlist"}.`)}
         onCreate={(name) => { void run("createPlaylistAndAdd", undefined, { name }, `Added to ${name}.`); }} />

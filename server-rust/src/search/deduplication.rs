@@ -10,8 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::catalog::{
     Availability, AvailabilityState, derive_canonical_identity, normalize_music_text,
-    version_signature,
+    normalize_track_title, version_signature,
 };
+use crate::catalog::track_dedup::TRACK_DURATION_TOLERANCE_SECONDS;
 use crate::search::models::{
     SearchProviderKind, SearchResultMetadata, SearchResultSource, UnifiedSearchGroups,
     UnifiedSearchResult,
@@ -169,6 +170,23 @@ pub fn merge_metadata(
     }
 }
 
+fn is_likely_single_album(title: &str, album: Option<&str>) -> bool {
+    let Some(raw_album) = album.map(str::trim).filter(|a| !a.is_empty()) else {
+        return true;
+    };
+    let lower = raw_album.to_ascii_lowercase();
+    if lower == "unknown album"
+        || lower.ends_with("- single")
+        || lower.ends_with("(single)")
+        || lower.ends_with("[single]")
+    {
+        return true;
+    }
+    let norm_title = normalize_track_title(Some(title));
+    let norm_album = normalize_music_text(Some(raw_album));
+    !norm_title.is_empty() && norm_title == norm_album
+}
+
 /// Merges two [`UnifiedSearchResult`] records sharing the same canonical identity.
 #[must_use]
 pub fn merge_result(
@@ -176,7 +194,12 @@ pub fn merge_result(
     incoming: &UnifiedSearchResult,
 ) -> UnifiedSearchResult {
     let winner = preferred_provider(current.provider, incoming.provider);
-    let use_incoming = winner == incoming.provider && current.provider != incoming.provider;
+    let prefer_album_over_single = current.provider == incoming.provider
+        && current.item_type == crate::search::models::SearchResultType::Track
+        && is_likely_single_album(&current.title, current.album.as_deref())
+        && !is_likely_single_album(&incoming.title, incoming.album.as_deref());
+    let use_incoming = (winner == incoming.provider && current.provider != incoming.provider)
+        || prefer_album_over_single;
     let (primary, secondary) = if use_incoming {
         (incoming, current)
     } else {
@@ -282,8 +305,120 @@ pub fn deduplicate_unified_search_groups(groups: UnifiedSearchGroups) -> Unified
             .collect()
     }
 
+    fn normalize_hint_code(value: Option<&str>) -> String {
+        value
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect()
+    }
+
+    fn search_track_equivalent(left: &UnifiedSearchResult, right: &UnifiedSearchResult) -> bool {
+        if left.id == right.id {
+            return true;
+        }
+        let l_mbid = normalize_hint_code(
+            left.identity_hints
+                .as_ref()
+                .and_then(|h| h.music_brainz_id.as_deref()),
+        );
+        let r_mbid = normalize_hint_code(
+            right
+                .identity_hints
+                .as_ref()
+                .and_then(|h| h.music_brainz_id.as_deref()),
+        );
+        if !l_mbid.is_empty() && !r_mbid.is_empty() {
+            return l_mbid == r_mbid;
+        }
+        let l_isrc = normalize_hint_code(
+            left.identity_hints
+                .as_ref()
+                .and_then(|h| h.isrc.as_deref())
+                .or(left.metadata.isrc.as_deref()),
+        );
+        let r_isrc = normalize_hint_code(
+            right
+                .identity_hints
+                .as_ref()
+                .and_then(|h| h.isrc.as_deref())
+                .or(right.metadata.isrc.as_deref()),
+        );
+        if !l_isrc.is_empty() && !r_isrc.is_empty() {
+            return l_isrc == r_isrc;
+        }
+        let l_title = normalize_track_title(Some(&left.title));
+        let r_title = normalize_track_title(Some(&right.title));
+        let l_artist = normalize_music_text(
+            left.artist_credits
+                .as_deref()
+                .and_then(|c| c.first())
+                .map(|c| c.name.as_str())
+                .or(left.artist.as_deref()),
+        );
+        let r_artist = normalize_music_text(
+            right
+                .artist_credits
+                .as_deref()
+                .and_then(|c| c.first())
+                .map(|c| c.name.as_str())
+                .or(right.artist.as_deref()),
+        );
+        if matches!(l_title.as_str(), "" | "unknown title" | "unavailable track")
+            || matches!(r_title.as_str(), "" | "unknown title" | "unavailable track")
+            || matches!(l_artist.as_str(), "" | "unknown artist")
+            || matches!(r_artist.as_str(), "" | "unknown artist")
+        {
+            return false;
+        }
+        if l_title != r_title || l_artist != r_artist {
+            return false;
+        }
+        if version_signature(Some(&left.title)) != version_signature(Some(&right.title)) {
+            return false;
+        }
+        let l_dur = left.metadata.duration_seconds.filter(|&d| d > 0).map(f64::from);
+        let r_dur = right.metadata.duration_seconds.filter(|&d| d > 0).map(f64::from);
+        l_dur
+            .zip(r_dur)
+            .is_none_or(|(a, b)| (a - b).abs() <= TRACK_DURATION_TOLERANCE_SECONDS)
+    }
+
+    fn dedupe_tracks(items: Vec<UnifiedSearchResult>) -> Vec<UnifiedSearchResult> {
+        let mut kept: Vec<UnifiedSearchResult> = Vec::with_capacity(items.len());
+        let mut kept_hints: Vec<Option<crate::providers::IdentityHints>> =
+            Vec::with_capacity(items.len());
+
+        for mut item in items {
+            let identity = derive_canonical_identity(&item.to_catalog_item());
+            item.identity = Some(identity);
+            if item.providers.is_none() {
+                item.providers = Some(vec![item.provider]);
+            }
+
+            let match_idx = kept.iter().enumerate().position(|(idx, existing)| {
+                let mut probe = existing.clone();
+                probe.identity_hints = kept_hints[idx].clone();
+                existing.identity.as_ref().map(|i| &i.id) == item.identity.as_ref().map(|i| &i.id)
+                    || search_track_equivalent(&probe, &item)
+            });
+
+            if let Some(idx) = match_idx {
+                let merged_hints = kept_hints[idx].clone().or_else(|| item.identity_hints.clone());
+                let merged = merge_result(&kept[idx], &item);
+                kept[idx] = merged;
+                kept_hints[idx] = merged_hints;
+            } else {
+                kept_hints.push(item.identity_hints.take());
+                kept.push(item);
+            }
+        }
+        kept
+    }
+
     UnifiedSearchGroups {
-        track: dedupe_vec(groups.track),
+        track: dedupe_tracks(groups.track),
         album: dedupe_vec(groups.album),
         artist: dedupe_vec(groups.artist),
         playlist: dedupe_vec(groups.playlist),
@@ -477,4 +612,59 @@ pub fn fuzzy_track_match_score(
     }
 
     score
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::models::{SearchProviderKind, SearchResultSource, SearchResultType};
+
+    fn track_result(id: &str, title: &str, artist: &str, album: &str, duration: u32) -> UnifiedSearchResult {
+        UnifiedSearchResult {
+            item_type: SearchResultType::Track,
+            id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: None,
+            artist: Some(artist.to_owned()),
+            artist_credits: None,
+            album: Some(album.to_owned()),
+            artwork: None,
+            preview_url: None,
+            provider: SearchProviderKind::Library,
+            source: SearchResultSource {
+                kind: String::from("library"),
+                count: 1,
+                options: None,
+                external_available: None,
+            },
+            availability: None,
+            identity: None,
+            providers: None,
+            in_library: Some(true),
+            local_track_id: Some(id.to_owned()),
+            local_album_id: None,
+            metadata: SearchResultMetadata {
+                duration_seconds: Some(duration),
+                ..Default::default()
+            },
+            identity_hints: None,
+        }
+    }
+
+    #[test]
+    fn deduplicates_single_and_album_releases_preferring_album_while_preserving_remix() {
+        let single = track_result("s1", "Midnight City", "M83", "Midnight City - Single", 243);
+        let album = track_result("a1", "Midnight City", "M83", "Hurry Up, We're Dreaming", 245);
+        let remix = track_result("r1", "Midnight City (Remix)", "M83", "Remixes", 244);
+
+        let groups = deduplicate_unified_search_groups(UnifiedSearchGroups {
+            track: vec![single, album, remix],
+            album: vec![],
+            artist: vec![],
+            playlist: vec![],
+        });
+
+        let ids: Vec<&str> = groups.track.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a1", "r1"]);
+    }
 }

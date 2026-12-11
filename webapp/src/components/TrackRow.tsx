@@ -163,7 +163,7 @@ function TrackRow({
     downloadQuality = "320kbps",
     isPlaying,
     togglePlay,
-  } = useTrackPlayer(song.id, song.playlistItemId);
+  } = useTrackPlayer(song.id, song.playlistItemId, song);
   const rowRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const [contextPoint, setContextPoint] = useState<{ x: number; y: number } | null>(null);
@@ -213,7 +213,7 @@ function TrackRow({
   }
 
   const [offlineError, setOfflineError] = useState<string | null>(null);
-  const offlineStatus = useTrackOfflineStatus(song.id);
+  const offlineStatus = useTrackOfflineStatus(song.id, song);
   const offlineMode = useIsOfflineMode();
   const isAvailableOffline = offlineStatus === "downloaded" || Boolean(song.offlineOnly);
   const isOfflineUnavailable = offlineMode && !isAvailableOffline;

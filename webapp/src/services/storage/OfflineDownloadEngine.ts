@@ -12,6 +12,7 @@ import {
   isInNetworkResumeGrace,
   isTransientNetworkError,
 } from "../networkResume";
+import { TrackEquivalenceIndex, type TrackLike } from "../../utils/trackIdentity";
 
 export interface DownloadTrack {
   id: string | number;
@@ -158,6 +159,8 @@ export class OfflineDownloadEngine {
   private running: Promise<void> | null = null;
   private wakeRequested = false;
   private snapshot = EMPTY;
+  private verifiedIndexSnapshot: DownloadSnapshot | null = null;
+  private verifiedIndex = new TrackEquivalenceIndex<OfflineManifest>();
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
   private abortReasons = new Map<string, "cancelled" | "timeout" | "resume-stall">();
@@ -647,19 +650,61 @@ export class OfflineDownloadEngine {
     }
     await this.changed(); return { verified, damaged };
   }
-  async localPlaybackUrl(trackId: string): Promise<string | null> {
+  private getVerifiedIndex(): TrackEquivalenceIndex<OfflineManifest> {
+    if (this.verifiedIndexSnapshot !== this.snapshot) {
+      const index = new TrackEquivalenceIndex<OfflineManifest>();
+      for (const manifest of this.snapshot.tracks) {
+        if (manifest.status !== "verified") continue;
+        index.add({ ...manifest.track, id: manifest.track_id }, manifest);
+      }
+      this.verifiedIndex = index;
+      this.verifiedIndexSnapshot = this.snapshot;
+    }
+    return this.verifiedIndex;
+  }
+
+  /**
+   * Resolves a verified offline manifest by exact `track_id` first, then by
+   * canonical recording equivalence (MBID -> ISRC -> normalized title/artist +
+   * version signature + duration within 3s).
+   */
+  resolveVerifiedManifest(
+    trackOrId: DownloadTrack | TrackLike | string | number | null | undefined,
+  ): OfflineManifest | null {
+    if (trackOrId === null || trackOrId === undefined) return null;
+    return this.getVerifiedIndex().find(trackOrId) ?? null;
+  }
+
+  /** Returns the stored verified `track_id` for a direct or equivalent track. */
+  resolveOfflineTrackId(
+    trackOrId: DownloadTrack | TrackLike | string | number | null | undefined,
+  ): string | null {
+    return this.resolveVerifiedManifest(trackOrId)?.track_id ?? null;
+  }
+
+  async localPlaybackUrl(trackOrId: string | TrackLike): Promise<string | null> {
     if (!this.owner) return null;
-    const key = downloadKey(this.owner, trackId);
-    const record = await this.readVerifiedTrack(trackId);
+    const directId = typeof trackOrId === "string"
+      ? trackOrId
+      : (trackOrId?.id != null ? String(trackOrId.id) : "");
+    const resolvedId = this.resolveOfflineTrackId(trackOrId) ?? directId;
+    if (!resolvedId) return null;
+    const key = downloadKey(this.owner, resolvedId);
+    const record = await this.readVerifiedTrack(resolvedId);
     if (!record) return null;
     let cached = this.urls.get(key);
     if (cached && cached.checksum !== record.checksum) { URL.revokeObjectURL(cached.url); this.urls.delete(key); cached = undefined; }
     if (!cached) { cached = { url: URL.createObjectURL(record.blob), checksum: record.checksum }; this.urls.set(key, cached); }
     return cached.url;
   }
-  cachedPlaybackUrl(trackId: string): string | null {
+  cachedPlaybackUrl(trackOrId: string | TrackLike): string | null {
     if (!this.owner) return null;
-    const key = downloadKey(this.owner, trackId), cached = this.urls.get(key);
+    const directId = typeof trackOrId === "string"
+      ? trackOrId
+      : (trackOrId?.id != null ? String(trackOrId.id) : "");
+    const resolvedId = this.resolveOfflineTrackId(trackOrId) ?? directId;
+    if (!resolvedId) return null;
+    const key = downloadKey(this.owner, resolvedId), cached = this.urls.get(key);
     return cached && this.snapshot.tracks.some((track) => track.key === key && track.status === "verified" && track.checksum === cached.checksum) ? cached.url : null;
   }
 

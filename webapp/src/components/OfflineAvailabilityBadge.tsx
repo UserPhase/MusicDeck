@@ -1,5 +1,6 @@
 import { useCollectionDownloadStatus, useTrackOfflineStatus, type DownloadBadgeStatus } from "../hooks/useOfflineDownloadStatus";
 import type { OfflineCollection } from "../services/storage/OfflineDownloadEngine";
+import type { TrackLike } from "../utils/trackIdentity";
 import "../styles/offline-download-status.css";
 
 export const DOWNLOAD_BADGE_LABELS = {
@@ -36,8 +37,8 @@ export function OfflineDownloadGlyph({ status, button = false, progress }: Props
   </svg>;
 }
 
-export function TrackOfflineBadge({ trackId }: { trackId: string | number }) {
-  return <OfflineDownloadGlyph status={useTrackOfflineStatus(trackId)} />;
+export function TrackOfflineBadge({ trackId, track }: { trackId: string | number; track?: TrackLike | null }) {
+  return <OfflineDownloadGlyph status={useTrackOfflineStatus(trackId, track)} />;
 }
 
 export function CollectionOfflineBadge({ kind, id, trackCount }: {

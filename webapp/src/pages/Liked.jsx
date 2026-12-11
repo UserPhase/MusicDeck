@@ -9,6 +9,7 @@ import { Link } from "react-router-dom";
 import {
   getStarred,
 } from "../api/musicdeck";
+import { deduplicateEquivalentTracks } from "../utils/trackIdentity";
 
 import TrackListHeader from "../components/TrackListHeader";
 import { LikedSongsCover } from "../components/PlaylistCover";
@@ -91,7 +92,7 @@ function Liked() {
 
         if (!cancelled) {
           setSongs(
-            data || []
+            deduplicateEquivalentTracks(data || [])
           );
         }
 

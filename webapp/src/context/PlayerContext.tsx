@@ -11,6 +11,12 @@ import { getVisualActivity, startVisualPolling } from "../services/visualActivit
 import { flushSync } from "react-dom";
 import type { ReactNode } from "react";
 import { PlayerItemStateProvider } from "./PlayerItemState";
+import {
+  areTracksEquivalent,
+  deduplicateEquivalentTracks,
+  TrackEquivalenceIndex,
+  type TrackLike,
+} from "../utils/trackIdentity";
 import { notifyTrackAction } from "../components/TrackActionFeedback";
 import { RemoteSessionContext } from "./RemoteSessionContext";
 import { CastContext } from "./CastContext";
@@ -162,6 +168,8 @@ export interface PlayerContextValue {
   recentlyPlayed: Song[];
   playHistory: Song[];
   likedSongIds: Set<string>;
+  likedTrackIndex?: TrackEquivalenceIndex<string>;
+  isTrackLiked: (song: TrackLike | string | number | null | undefined) => boolean;
   isCurrentSongLiked: boolean;
   playbackContext: PlaybackContextInfo | null;
   activePlaylistId: string | null;
@@ -661,6 +669,25 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   });
   const [recentlyPlayed, setRecentlyPlayed] = useState<Song[]>([]);
   const [likedSongIds, setLikedSongIds] = useState<Set<string>>(() => new Set());
+  const [likedTracks, setLikedTracks] = useState<Song[]>([]);
+  const likedTrackIndex = useMemo(() => {
+    const index = new TrackEquivalenceIndex<string>();
+    for (const track of likedTracks) {
+      if (track?.id != null) index.add(track, String(track.id));
+    }
+    return index;
+  }, [likedTracks]);
+  const isTrackLiked = useCallback(
+    (song: TrackLike | string | number | null | undefined): boolean => {
+      if (song == null) return false;
+      if (typeof song === "string" || typeof song === "number") {
+        return likedSongIds.has(String(song));
+      }
+      if (song.id != null && likedSongIds.has(String(song.id))) return true;
+      return Boolean(likedTrackIndex.find(song));
+    },
+    [likedSongIds, likedTrackIndex],
+  );
   const shuffleDataOwnerRef = useRef<{ recent: string | null; favorites: string | null }>({ recent: null, favorites: null });
   const [playbackContext, setPlaybackContext] = useState<PlaybackContextInfo | null>(null);
   const playbackContextRef = useRef(playbackContext);
@@ -911,7 +938,10 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         artworkCandidates: androidTrackArtworkUrls(entry.track, privacy.canArtwork),
         track: sanitizeQueueTrack(entry.track),
       } } : {}),
-      ...(!preview && isLibraryPlayable(entry.track) ? { offlineTrackId: String(entry.track.id), offlineOnly: Boolean(entry.track.offlineOnly) } : {}),
+      ...(!preview && isLibraryPlayable(entry.track) ? {
+        offlineTrackId: offlineDownloadEngine.resolveOfflineTrackId(entry.track) ?? String(entry.track.id),
+        offlineOnly: Boolean(entry.track.offlineOnly),
+      } : {}),
       ...(isLibraryPlayable(entry.track) && !preview ? { cast: {
         trackId: String(entry.track.id), title: String(entry.track.title || ""),
         artist: String(entry.track.artist || ""), album: String(entry.track.album || ""),
@@ -2362,6 +2392,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     shuffleEnabledRef.current = false;
     shufflePreferenceVersionRef.current++;
     setLikedSongIds(new Set());
+    setLikedTracks([]);
     setRecentlyPlayed([]);
     setPlaybackContext(null);
     setPlaybackUnavailable(false);
@@ -2386,7 +2417,9 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         const starred = await getStarred();
         if (!cancelled) {
           shuffleDataOwnerRef.current.favorites = sessionId;
-          setLikedSongIds(new Set(((starred || []) as Song[]).map((song) => String(song.id))));
+          const deduped = deduplicateEquivalentTracks((starred || []) as Song[]);
+          setLikedTracks(deduped);
+          setLikedSongIds(new Set(deduped.map((song) => String(song.id))));
         }
       } catch (error) {
         console.error("Could not load liked songs:", error);
@@ -2420,15 +2453,39 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
 
   async function setTrackFavorite(song: Song, liked: boolean) {
     const songId = String(song.id);
-    if (liked) await starSong(song.id); else await unstarSong(song.id);
-    setLikedSongIds((current) => { const next = new Set(current); if (liked) next.add(songId); else next.delete(songId); return next; });
+    if (liked) {
+      await starSong(song.id);
+      setLikedSongIds((current) => {
+        const next = new Set(current);
+        next.add(songId);
+        return next;
+      });
+      setLikedTracks((current) => {
+        if (current.some((item) => String(item.id) === songId || areTracksEquivalent(item, song))) {
+          return current;
+        }
+        return [song, ...current];
+      });
+    } else {
+      const equivalentIds = new Set<string>([songId, ...likedTrackIndex.findAll(song)]);
+      for (const id of equivalentIds) {
+        await unstarSong(id);
+      }
+      setLikedSongIds((current) => {
+        const next = new Set(current);
+        for (const id of equivalentIds) next.delete(id);
+        return next;
+      });
+      setLikedTracks((current) =>
+        current.filter((item) => !equivalentIds.has(String(item.id)) && !areTracksEquivalent(item, song)),
+      );
+    }
     window.dispatchEvent(new Event("favoritesChanged"));
   }
   async function toggleLikeSong(song: Song | null | undefined) {
     if (!song?.id) return;
-    const songId = String(song.id);
     try {
-      await setTrackFavorite(song, !likedSongIds.has(songId));
+      await setTrackFavorite(song, !isTrackLiked(song));
     } catch (error) {
       console.error("Could not change liked status:", error);
       const isOfflineNow = typeof navigator !== "undefined" && navigator.onLine === false;
@@ -3304,7 +3361,20 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     // QueueSidebar calls this play history; it is the same recently-played list.
     playHistory: recentlyPlayed,
     likedSongIds,
-    isCurrentSongLiked: remoteTrack ? likedSongIds.has(remoteTrack.id) : accountSong ? likedSongIds.has(String(accountSong.id)) : Boolean(currentSong && likedSongIds.has(String(currentSong.id))),
+    likedTrackIndex,
+    isTrackLiked,
+    isCurrentSongLiked: remoteTrack
+      ? isTrackLiked({
+          ...accountSong,
+          id: remoteTrack.id,
+          title: remoteTrack.title || accountSong?.title,
+          artist: remoteTrack.artist || accountSong?.artist,
+          album: remoteTrack.album || accountSong?.album,
+          duration: remotePlayer?.duration_ms ? remotePlayer.duration_ms / 1000 : accountSong?.duration,
+        })
+      : accountSong
+        ? isTrackLiked(accountSong)
+        : Boolean(currentSong && isTrackLiked(currentSong)),
     playbackContext: liveQueueState ? liveQueueState.context : accountQueue ? accountQueue.checkpoint.context : remotePlayer ? null : playbackContext,
     activePlaylistId,
     isAlbumAware: liveQueueState?.albumAware ?? accountQueue?.checkpoint.albumAware ?? isAlbumAware,
@@ -3373,7 +3443,16 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     },
     togglePlay: remotePlayer ? toggleSelectedPlayback
       : pausedAccountQueue ? () => takeAccountQueue(accountIndex, true) : togglePlay,
-    toggleLike: remoteTrack ? () => toggleLikeSong({ id: remoteTrack.id, title: remoteTrack.title }) : accountSong ? () => toggleLikeSong(accountSong) : toggleLike,
+    toggleLike: remoteTrack
+      ? () => toggleLikeSong({
+          ...accountSong,
+          id: remoteTrack.id,
+          title: remoteTrack.title || accountSong?.title,
+          artist: remoteTrack.artist || accountSong?.artist,
+          album: remoteTrack.album || accountSong?.album,
+          duration: remotePlayer?.duration_ms ? remotePlayer.duration_ms / 1000 : accountSong?.duration,
+        })
+      : accountSong ? () => toggleLikeSong(accountSong) : toggleLike,
     toggleLikeSong,
     setTrackFavorite,
     seek: remotePlayer ? (percent) => seekSelectedPlayer(percent / 100 * (remotePlayer.duration_ms / 1000))
@@ -3411,7 +3490,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     <PlayerContext.Provider value={value}>
       <PlayerItemStateProvider
         value={{
-          currentSong: value.currentSong, isPlaying: value.isPlaying, activePlaylistId, likedSongIds, downloadQuality,
+          currentSong: value.currentSong, isPlaying: value.isPlaying, activePlaylistId, likedSongIds, likedTrackIndex, downloadQuality,
           togglePlay: value.togglePlay, toggleLikeSong, playContext, playLibraryTracks, playSongFromSource,
         }}
       >

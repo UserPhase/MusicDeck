@@ -16,7 +16,7 @@ pub(crate) mod track_dedup;
 pub use identity::{
     CanonicalIdentity, CatalogEntityType, ContainerFileMetadata, IdentityStrength,
     UnifiedCatalogItem, derive_canonical_identity, extract_track_title_from_path,
-    match_container_file, normalize_music_text, version_signature,
+    match_container_file, normalize_music_text, normalize_track_title, version_signature,
 };
 pub use library::{LibraryItemType, LibraryService, SourceRef, TrackContentHint};
 pub use merge::{
@@ -28,6 +28,7 @@ pub use service::{
     Availability, AvailabilityState, Available, CatalogListResult, CatalogSearchResult,
     CatalogService, SourceOption,
 };
+pub use track_dedup::{canonical_track_key, tracks_equivalent};
 
 #[cfg(test)]
 mod tests {

@@ -5,6 +5,7 @@ import {
 import { offlineDisplayStatus, useOfflineAudit } from "../services/storage/OfflineAuditor";
 import { isDeviceDownloadPending, subscribeDeviceDownload } from "../utils/downloadManager";
 import { toAlbumRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
+import { TrackEquivalenceIndex, type TrackLike } from "../utils/trackIdentity";
 
 type CollectionKind = OfflineCollection["kind"];
 export type DownloadBadgeStatus = "queued" | "downloading" | "partial" | "downloaded";
@@ -20,6 +21,7 @@ function collectionKey(kind: CollectionKind, id: string | number) {
 function indexSnapshot(snapshot: DownloadSnapshot) {
   const tracks = new Map<string, TrackDownload>();
   const albums = new Map<string, Set<string>>();
+  const equivalentVerified = new TrackEquivalenceIndex<{ trackId: string; download: TrackDownload }>();
   function rememberAlbum(track: DownloadTrack) {
     const albumId = toTrackAlbumRouteId(track);
     if (!albumId) return;
@@ -29,10 +31,14 @@ function indexSnapshot(snapshot: DownloadSnapshot) {
   }
   for (const track of snapshot.tracks) {
     const verified = track.status === "verified";
-    tracks.set(track.track_id, verified
+    const entry: TrackDownload = verified
       ? { status: "downloaded", progress: 1, savedAt: Date.parse(track.downloaded_at) }
-      : { status: "needs-redownload", progress: 0 });
-    if (verified) rememberAlbum(track.track);
+      : { status: "needs-redownload", progress: 0 };
+    tracks.set(track.track_id, entry);
+    if (verified) {
+      rememberAlbum(track.track);
+      equivalentVerified.add({ ...track.track, id: track.track_id }, { trackId: track.track_id, download: entry });
+    }
   }
   for (const job of snapshot.jobs) {
     if (job.state === "failed") continue;
@@ -43,7 +49,7 @@ function indexSnapshot(snapshot: DownloadSnapshot) {
     rememberAlbum(job.track);
   }
   const collections = new Map(snapshot.collections.map((item) => [collectionKey(item.kind, item.id), item]));
-  return { tracks, albums, collections };
+  return { tracks, albums, collections, equivalentVerified };
 }
 
 let indexedSnapshot: DownloadSnapshot | undefined;
@@ -60,18 +66,37 @@ function getIndex() {
 const noSubscription = () => () => undefined;
 const notPending = () => false;
 
-export function useTrackOfflineStatus(trackId: string | number) {
+function resolveTrackDownload(id: string, track?: TrackLike | null) {
+  const current = getIndex();
+  const direct = current.tracks.get(id);
+  if (direct && (direct.status === "downloaded" || direct.status === "downloading" || direct.status === "queued")) {
+    return { trackId: id, download: direct };
+  }
+  if (track) {
+    const matched = current.equivalentVerified.find(track);
+    if (matched) return matched;
+  }
+  return direct ? { trackId: id, download: direct } : null;
+}
+
+export function useTrackOfflineStatus(trackId: string | number, track?: TrackLike | null) {
   const id = String(trackId);
-  const getStatus = useCallback(() => getIndex().tracks.get(id)?.status, [id]);
-  const status = useSyncExternalStore(offlineDownloadEngine.subscribe, getStatus, () => undefined);
+  const getResolutionKey = useCallback(() => {
+    const resolved = resolveTrackDownload(id, track);
+    return resolved ? `${resolved.trackId}|${resolved.download.status}|${resolved.download.savedAt ?? ""}` : "";
+  }, [id, track]);
+  const resolutionKey = useSyncExternalStore(offlineDownloadEngine.subscribe, getResolutionKey, () => "");
   const owned = useSyncExternalStore(offlineDownloadEngine.subscribe, offlineDownloadEngine.getOwner, () => null);
   const legacySubscribe = useCallback((listener: () => void) => subscribeDeviceDownload(id, listener), [id]);
   const legacyPending = useCallback(() => isDeviceDownloadPending(id), [id]);
   const pending = useSyncExternalStore(owned ? noSubscription : legacySubscribe, owned ? notPending : legacyPending, notPending);
+  const [resolvedId, rawStatus, rawSavedAt] = resolutionKey ? resolutionKey.split("|") : [id, undefined, ""];
+  const status = rawStatus as TrackDownload["status"] | undefined;
+  const savedAt = rawSavedAt ? Number(rawSavedAt) : undefined;
+  const effectiveAuditId = resolvedId || id;
   const hasVerifiedManifest = Boolean(owned && status === "downloaded");
-  const audit = useOfflineAudit(!owned || hasVerifiedManifest ? id : null, undefined, hasVerifiedManifest);
+  const audit = useOfflineAudit(!owned || hasVerifiedManifest ? effectiveAuditId : null, undefined, hasVerifiedManifest);
   if (!owned) return offlineDisplayStatus(audit, pending);
-  const savedAt = getIndex().tracks.get(id)?.savedAt;
   if (status === "downloaded" && audit.checkedAt >= (savedAt ?? 0)) {
     if (audit.status === "corrupt" || audit.status === "missing" || audit.status === "absent") return "needs-redownload";
     if (audit.status === "unknown") return "not-downloaded";
@@ -79,13 +104,24 @@ export function useTrackOfflineStatus(trackId: string | number) {
   return status ?? "not-downloaded";
 }
 
-function summarize(tracks: Map<string, TrackDownload>, ids: Set<string>, total: number): CollectionDownload {
+function summarize(
+  tracks: Map<string, TrackDownload>,
+  ids: Set<string>,
+  total: number,
+  equivalentVerified?: TrackEquivalenceIndex<{ trackId: string; download: TrackDownload }>,
+  trackLookup?: Map<string, TrackLike>,
+): CollectionDownload {
   let downloaded = 0;
   let progress = 0;
   let queued = false;
   let downloading = false;
   for (const id of ids) {
-    const track = tracks.get(id);
+    let track = tracks.get(id);
+    if ((!track || track.status !== "downloaded") && equivalentVerified && trackLookup) {
+      const candidate = trackLookup.get(id);
+      const matched = candidate ? equivalentVerified.find(candidate) : undefined;
+      if (matched) track = matched.download;
+    }
     if (!track) continue;
     if (track.status === "downloaded") downloaded++;
     if (track.status === "queued") queued = true;
@@ -98,14 +134,26 @@ function summarize(tracks: Map<string, TrackDownload>, ids: Set<string>, total: 
 }
 
 export function useCollectionDownloadStatus(
-  kind: CollectionKind, id?: string | number, trackCount?: number, trackIds?: readonly string[],
+  kind: CollectionKind,
+  id?: string | number,
+  trackCount?: number,
+  trackIds?: readonly string[],
+  collectionTracks?: readonly TrackLike[],
 ) {
   const explicitIds = useMemo(() => trackIds && new Set(trackIds), [trackIds]);
+  const trackLookup = useMemo(() => {
+    if (!collectionTracks?.length) return undefined;
+    const map = new Map<string, TrackLike>();
+    for (const item of collectionTracks) {
+      if (item?.id != null) map.set(String(item.id), item);
+    }
+    return map;
+  }, [collectionTracks]);
   const key = id == null ? null : collectionKey(kind, id);
   const albumId = kind === "album" && id != null ? toAlbumRouteIdFromApiId(id) : null;
   const last = useRef(EMPTY);
   const getStatus = useCallback(() => {
-    const { collections, albums, tracks } = getIndex();
+    const { collections, albums, tracks, equivalentVerified } = getIndex();
     const saved = key ? collections.get(key) : undefined;
     const observed = albumId ? albums.get(albumId) : undefined;
     const membership = trackIds ?? saved?.trackIds;
@@ -116,12 +164,12 @@ export function useCollectionDownloadStatus(
     const total = ids.size + (membership
       ? Math.max(0, (count ?? 0) - membership.length)
       : Math.max(0, (count || ids.size + 1) - ids.size));
-    const next = summarize(tracks, ids, total);
+    const next = summarize(tracks, ids, total, equivalentVerified, trackLookup);
     const previous = last.current;
     if (next.status === previous.status && next.downloaded === previous.downloaded
       && next.total === previous.total && next.progress === previous.progress) return previous;
     last.current = next;
     return next;
-  }, [albumId, explicitIds, key, trackCount, trackIds]);
+  }, [albumId, explicitIds, key, trackCount, trackIds, trackLookup]);
   return useSyncExternalStore(offlineDownloadEngine.subscribe, getStatus, () => EMPTY);
 }

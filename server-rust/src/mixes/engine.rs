@@ -1187,6 +1187,7 @@ impl SimilarMixEngine {
             scored.iter().map(|c| (c.id.clone(), c.clone())).collect();
         let mut selected: Vec<MixCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_recordings = crate::catalog::track_dedup::TrackDedup::default();
         let mut artist_counts: HashMap<String, usize> = HashMap::new();
 
         for lock_id in &input.locked_track_ids {
@@ -1201,6 +1202,7 @@ impl SimilarMixEngine {
                 ));
             };
             seen.insert(lock_id.clone());
+            seen_recordings.insert_history(&cand.track);
             let norm_a = normalize_music_text(Some(&cand.artist));
             *artist_counts.entry(norm_a).or_insert(0) += 1;
             selected.push(cand.clone());
@@ -1234,6 +1236,9 @@ impl SimilarMixEngine {
                     let norm_a = normalize_music_text(Some(&row.artist));
                     let count = artist_counts.get(&norm_a).copied().unwrap_or(0);
                     if count >= cap {
+                        continue;
+                    }
+                    if !seen_recordings.insert_history(&row.track) {
                         continue;
                     }
                     seen.insert(row.id.clone());

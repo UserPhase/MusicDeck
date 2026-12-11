@@ -26,6 +26,7 @@
  */
 
 import { validLoudness } from "./loudness";
+import { canonicalTrackKey } from "./trackIdentity";
 
 function object(value) {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -177,9 +178,20 @@ export function normalizeTrackData(rawTrack, origin = "unknown") {
     object(metadata.replayGain) ||
     null;
   const artistCredits = normalizeArtistCredits(track.artistCredits ?? wrapper.artistCredits);
-  const identityHints = object(track.identityHints) || object(wrapper.identityHints);
+  const rawIdentityHints = object(track.identityHints) || object(wrapper.identityHints);
+  const musicBrainzId = first(rawIdentityHints?.musicBrainzId, track.musicBrainzId, metadata.musicBrainzId);
+  const isrc = first(rawIdentityHints?.isrc, track.isrc, metadata.isrc);
+  const upc = first(rawIdentityHints?.upc, track.upc, metadata.upc);
+  const identityHints = rawIdentityHints || musicBrainzId || isrc || upc
+    ? {
+        ...(rawIdentityHints || {}),
+        ...(musicBrainzId ? { musicBrainzId: String(musicBrainzId) } : {}),
+        ...(isrc ? { isrc: String(isrc) } : {}),
+        ...(upc ? { upc: String(upc) } : {}),
+      }
+    : null;
 
-  return {
+  const normalized = {
     id: id === null ? null : String(id),
     type: "track",
     title: String(first(track.title, track.trackName, track.name, track.Name, wrapper.title, wrapper.trackName, wrapper.name, wrapper.Name) || "Unknown title"),
@@ -262,6 +274,9 @@ export function normalizeTrackData(rawTrack, origin = "unknown") {
     isDownloaded,
     origin,
   };
+
+  const trackKey = canonicalTrackKey(normalized);
+  return trackKey ? { ...normalized, canonicalTrackKey: trackKey } : normalized;
 }
 
 export default normalizeTrackData;

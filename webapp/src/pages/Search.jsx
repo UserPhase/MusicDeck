@@ -29,6 +29,8 @@ import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idRe
 import TrackArtistLinks from "../components/TrackArtistLinks";
 import { AlbumOfflineBadge } from "../components/OfflineAvailabilityBadge";
 import { useIsOfflineMode } from "../components/OfflineStatusBanner";
+import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import { deduplicateEquivalentTracks } from "../utils/trackIdentity";
 import {
   EmptyState,
   ErrorState,
@@ -154,7 +156,10 @@ function Search() {
   const {
     playContext,
     playSongFromSource,
+    isTrackLiked,
   } = usePlayer();
+  const isTrackLikedRef = useRef(isTrackLiked);
+  isTrackLikedRef.current = isTrackLiked;
 
   const playableResults = deletion?.deletedTracks?.size
     ? results.track.filter((song) => !deletion.deletedTracks.has(String(song.id))) : results.track;
@@ -232,7 +237,13 @@ function Search() {
           const incoming = data?.results?.[type] || [];
           const incomingIds = new Set(incoming.map(item => item.id));
           const existing = current[type].filter(item => !incomingIds.has(item.id));
-          next[type] = phase === "local" ? [...incoming, ...existing] : [...existing, ...incoming];
+          const merged = phase === "local" ? [...incoming, ...existing] : [...existing, ...incoming];
+          next[type] = type === "track"
+            ? deduplicateEquivalentTracks(merged, {
+                isDownloaded: (track) => Boolean(offlineDownloadEngine.resolveVerifiedManifest(track)),
+                isLiked: (track) => Boolean(isTrackLikedRef.current?.(track)),
+              })
+            : merged;
         }
         return next;
       });

@@ -234,9 +234,9 @@ export class PlaybackEngine implements QueuePlaybackEngine {
             this.updateTrack(key, { gain: fallback.gain });
             return fallback.src;
           }
-          if (!track.offlineTrackId ||
-            !offlineDownloadEngine.getSnapshot().tracks.some(item => item.track_id === track.offlineTrackId && item.status === "verified")) return null;
-          return offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId);
+          const resolvedOfflineId = this.resolveVerifiedOfflineTrackId(track);
+          if (!resolvedOfflineId) return null;
+          return offlineDownloadEngine.localPlaybackUrl(resolvedOfflineId);
         },
         onStall: (info) => {
           this.cancelTransition("stall");
@@ -673,6 +673,25 @@ export class PlaybackEngine implements QueuePlaybackEngine {
       message: error instanceof Error ? error.message : "The remote audio operation failed." });
   }
 
+  private resolveVerifiedOfflineTrackId(track: PlayableTrack | null | undefined): string | null {
+    if (!track) return null;
+    const metadataTrack = track.nativeMetadata?.track;
+    const candidate = metadataTrack
+      ? { ...metadataTrack, id: metadataTrack.id ?? track.offlineTrackId }
+      : track.offlineTrackId;
+    if (!candidate) return null;
+    if (typeof offlineDownloadEngine.resolveOfflineTrackId === "function") {
+      const resolved = offlineDownloadEngine.resolveOfflineTrackId(candidate);
+      if (resolved) return resolved;
+    }
+    if (!track.offlineTrackId) return null;
+    return offlineDownloadEngine.getSnapshot().tracks.some(
+      (item) => item.track_id === track.offlineTrackId && item.status === "verified",
+    )
+      ? track.offlineTrackId
+      : null;
+  }
+
   async load(track: PlayableTrack, options: LoadOptions = {}): Promise<void> {
     if (this.destroyed) return;
     const sequence = ++this.loadSequence;
@@ -688,8 +707,8 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     native?.cancelQueuePreparation();
     this.activeSourceTrack = track;
     let local: string | null = null;
-    if (!this.isRemoteOutput && track.offlineTrackId && offlineDownloadEngine.getSnapshot().tracks.some((item) =>
-      item.track_id === track.offlineTrackId && item.status === "verified")) {
+    const resolvedOfflineId = !this.isRemoteOutput ? this.resolveVerifiedOfflineTrackId(track) : null;
+    if (resolvedOfflineId) {
       // Gain and trim updates can replace the track object during verification.
       // Only a newer load or an output change can supersede this selection.
       const request = Symbol();
@@ -714,7 +733,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
         if (native?.hasLocalPlayback()) {
           nativeLocal = await native.prepareDownload(track, () => !this.destroyed && this.offlineLookup === request);
         }
-        if (!nativeLocal && this.offlineLookup === request) local = await offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId);
+        if (!nativeLocal && this.offlineLookup === request) local = await offlineDownloadEngine.localPlaybackUrl(resolvedOfflineId);
       } catch (error) {
         readError = error;
       }
@@ -1011,13 +1030,14 @@ export class PlaybackEngine implements QueuePlaybackEngine {
     this.upcomingOfflineLookup = null;
     this.upcomingSourceTrack = track;
     if (this.remoteOutput) { this.upcoming = null; return; }
-    if (track?.offlineTrackId && offlineDownloadEngine.getSnapshot().tracks.some((item) => item.track_id === track?.offlineTrackId && item.status === "verified")) {
-      const cached = offlineDownloadEngine.cachedPlaybackUrl(track.offlineTrackId);
-      if (cached) { this.installUpcoming({ ...track, src: cached }); return; }
+    const upcomingOfflineId = this.resolveVerifiedOfflineTrackId(track);
+    if (upcomingOfflineId) {
+      const cached = offlineDownloadEngine.cachedPlaybackUrl(upcomingOfflineId);
+      if (cached) { this.installUpcoming({ ...track!, src: cached }); return; }
       const request = Symbol();
       this.upcomingOfflineLookup = request;
       this.installUpcoming(null);
-      void offlineDownloadEngine.localPlaybackUrl(track.offlineTrackId).catch(() => null).then((local) => {
+      void offlineDownloadEngine.localPlaybackUrl(upcomingOfflineId).catch(() => null).then((local) => {
         if (this.destroyed || this.upcomingOfflineLookup !== request) return;
         this.upcomingOfflineLookup = null;
         const upcoming = this.upcomingSourceTrack;

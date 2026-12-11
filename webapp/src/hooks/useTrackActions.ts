@@ -72,7 +72,10 @@ export function useTrackActions(target: Track | readonly Track[]) {
   useEffect(() => { operationToken.current = null; locked.current = false; favoriteRetry.current = null; createdPlaylist.current = null; setBusy(null); setError(""); }, [owner]);
   const tracks = (Array.isArray(target) ? target : [target]).map(normalizeActionTrack);
   const allLibrary = tracks.length > 0 && tracks.every(isLibraryActionTrack);
-  const allFavorite = tracks.length > 0 && tracks.every((track) => player?.likedSongIds?.has(track.id));
+  const isLiked = (track: Track) => Boolean(
+    player?.isTrackLiked ? player.isTrackLiked(track) : player?.likedSongIds?.has(String(track.id)),
+  );
+  const allFavorite = tracks.length > 0 && tracks.every(isLiked);
 
   async function perform(name: TrackActionName, destination?: PlaylistDestination, targets?: readonly Track[]): Promise<TrackActionResult> {
     if (locked.current) throw new TrackActionError("Another track action is still running.");
@@ -174,7 +177,11 @@ export function useTrackActions(target: Track | readonly Track[]) {
       } else if (name === "toggleFavorite") {
         const key = JSON.stringify(unique.map((track) => String(track.id)));
         const retry = favoriteRetry.current?.key === key ? favoriteRetry.current : null;
-        const favorite = retry?.favorite ?? !unique.every((track) => current.player?.likedSongIds?.has(String(track.id)));
+        const favorite = retry?.favorite ?? !unique.every((track) => Boolean(
+          current.player?.isTrackLiked
+            ? current.player.isTrackLiked(track)
+            : current.player?.likedSongIds?.has(String(track.id)),
+        ));
         if (!current.player?.setTrackFavorite) throw new TrackActionError("Favorites are unavailable. Reload MusicDeck and try again.");
         await each(retry ? unique.filter((track) => retry.ids.has(String(track.id))) : unique, (track) => current.player!.setTrackFavorite(track, favorite));
         favoriteRetry.current = failed.length ? { key, favorite, ids: new Set(failed) } : null;

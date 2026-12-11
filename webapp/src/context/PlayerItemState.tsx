@@ -4,6 +4,7 @@ import {
 } from "react";
 import { usePlayer } from "./PlayerContext";
 import type { LibraryPlaybackSelection } from "../types/libraryTracks";
+import { areTracksEquivalent, type TrackEquivalenceIndex, type TrackLike } from "../utils/trackIdentity";
 
 type Song = { id: string | number; [key: string]: unknown };
 interface Actions {
@@ -20,19 +21,23 @@ interface PlayerValue extends Partial<Actions> {
   isPlaying?: boolean;
   activePlaylistId?: string | null;
   likedSongIds?: Set<string>;
+  likedTrackIndex?: TrackEquivalenceIndex<string>;
   downloadQuality?: string;
 }
 export interface ItemState {
   currentId: string | null;
+  currentSong: Song | null;
   currentPlaylistItemId: string | null;
   activePlaylistId: string | null;
   isPlaying: boolean;
   likedSongIds: ReadonlySet<string>;
+  likedTrackIndex: TrackEquivalenceIndex<string> | null;
   downloadQuality: string;
 }
 const emptyLikes = new Set<string>();
 const initialState: ItemState = {
-  currentId: null, currentPlaylistItemId: null, activePlaylistId: null, isPlaying: false, likedSongIds: emptyLikes, downloadQuality: "320kbps",
+  currentId: null, currentSong: null, currentPlaylistItemId: null, activePlaylistId: null, isPlaying: false,
+  likedSongIds: emptyLikes, likedTrackIndex: null, downloadQuality: "320kbps",
 };
 
 export function createPlayerItemStore(initial: PlayerValue = {}) {
@@ -50,10 +55,12 @@ export function createPlayerItemStore(initial: PlayerValue = {}) {
     player = value;
     const next: ItemState = {
       currentId: value.currentSong ? String(value.currentSong.id) : null,
+      currentSong: value.currentSong ?? null,
       currentPlaylistItemId: typeof value.currentSong?.playlistItemId === "string" ? value.currentSong.playlistItemId : null,
       activePlaylistId: value.activePlaylistId ?? null,
       isPlaying: Boolean(value.isPlaying),
       likedSongIds: value.likedSongIds ?? emptyLikes,
+      likedTrackIndex: value.likedTrackIndex ?? null,
       downloadQuality: value.downloadQuality ?? "320kbps",
     };
     if (Object.keys(next).every((key) =>
@@ -104,10 +111,12 @@ export function usePlayerItemSelector<T extends object>(selector: (state: ItemSt
   return {
     selected: context ? selected : selector({
       currentId: legacy?.currentSong ? String(legacy.currentSong.id) : null,
+      currentSong: legacy?.currentSong ?? null,
       currentPlaylistItemId: typeof legacy?.currentSong?.playlistItemId === "string" ? legacy.currentSong.playlistItemId : null,
       activePlaylistId: legacy.activePlaylistId ?? null,
       isPlaying: Boolean(legacy?.isPlaying),
       likedSongIds: legacy?.likedSongIds ?? emptyLikes,
+      likedTrackIndex: legacy?.likedTrackIndex ?? null,
       downloadQuality: legacy?.downloadQuality ?? "320kbps",
     }),
     actions: context ? store.actions : legacy,
@@ -119,20 +128,22 @@ export function usePlayerActions() {
   return usePlayerItemSelector(noSelection).actions;
 }
 
-export function useTrackPlayer(id: string | number, playlistItemId?: string) {
+export function useTrackPlayer(id: string | number, playlistItemId?: string, track?: TrackLike | null) {
   const select = useCallback((state: ItemState) => {
-    const isCurrentTrack = state.currentId === String(id) &&
+    const exactMatch = state.currentId === String(id);
+    const equivalentMatch = !exactMatch && !playlistItemId && Boolean(track && state.currentSong && areTracksEquivalent(state.currentSong, track));
+    const isCurrentTrack = (exactMatch || equivalentMatch) &&
       (!playlistItemId || playlistItemId === state.currentPlaylistItemId);
     return { isCurrentTrack, isPlaying: isCurrentTrack && state.isPlaying, downloadQuality: state.downloadQuality };
-  }, [id, playlistItemId]);
+  }, [id, playlistItemId, track]);
   const { selected, actions } = usePlayerItemSelector(select);
   return { ...selected, togglePlay: actions.togglePlay };
 }
 
-export function useTrackFavorite(id: string | number | undefined) {
+export function useTrackFavorite(id: string | number | undefined, track?: TrackLike | null) {
   const select = useCallback((state: ItemState) => ({
-    isLiked: state.likedSongIds.has(String(id)),
-  }), [id]);
+    isLiked: state.likedSongIds.has(String(id)) || Boolean(track && state.likedTrackIndex?.find(track)),
+  }), [id, track]);
   const { selected, actions } = usePlayerItemSelector(select);
   return { ...selected, toggleLikeSong: actions.toggleLikeSong };
 }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getPinnedPlaylists, getPlaylist, getPlaylists, getRecentlyPlayedPlaylists } from "../api/playlists";
 import type { PlaylistRemoval } from "../hooks/useTrackActions";
 import { normalizePlaylistSearch } from "../utils/playlistSearch";
+import { areTracksEquivalent, type TrackLike } from "../utils/trackIdentity";
 import TrackMenuItem from "./ui/TrackMenuItem";
 
 type Playlist = { id: string; name: string; pinned?: boolean; songCount?: number; permissions?: { canEditTracks?: boolean } };
@@ -11,6 +12,7 @@ type Props = {
   view: PlaylistPickerView;
   onView(view: PlaylistPickerView): void;
   trackId: string;
+  track?: TrackLike | null;
   batch: boolean;
   busy: boolean;
   owner: string | null;
@@ -30,7 +32,7 @@ function recentIds(owner: string | null): string[] {
   }
 }
 
-export default function TrackPlaylistPicker({ view, onView, trackId, batch, busy, owner, onSelect, onCreate }: Props) {
+export default function TrackPlaylistPicker({ view, onView, trackId, track, batch, busy, owner, onSelect, onCreate }: Props) {
   const [items, setItems] = useState<Playlist[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -86,8 +88,11 @@ export default function TrackPlaylistPicker({ view, onView, trackId, batch, busy
         : getPlaylist(id, controller.signal, { cache: "no-store" });
       void request.then(detail => {
         if (!detail || !Array.isArray(detail.entry)) throw new Error("Could not check playlist membership.");
-        const itemIds = detail.entry.filter((track: { id: string | number }) => String(track.id) === trackId)
-          .map((track: { playlistItemId?: string }) => track.playlistItemId);
+        const itemIds = detail.entry
+          .filter((entry: TrackLike & { id: string | number }) =>
+            String(entry.id) === trackId || Boolean(track && areTracksEquivalent(entry, track)),
+          )
+          .map((entry: { playlistItemId?: string }) => entry.playlistItemId);
         if (itemIds.some((itemId: unknown) => typeof itemId !== "string" || !itemId)
           || (itemIds.length && !Array.isArray(detail.itemIds))) {
           throw new Error("Playlist entries could not be verified.");
@@ -100,7 +105,7 @@ export default function TrackPlaylistPicker({ view, onView, trackId, batch, busy
       });
     }
     return () => controller.abort();
-  }, [batch, rows, trackId, membershipAttempt]);
+  }, [batch, rows, trackId, track, membershipAttempt]);
 
   useEffect(() => {
     if (view === "all" || view === "new") field.current?.focus({ preventScroll: true });

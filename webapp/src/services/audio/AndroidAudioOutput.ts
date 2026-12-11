@@ -42,14 +42,14 @@ function gatewayUrl(raw: string | null | undefined, path: RegExp): string | unde
   } catch { /* The browser output remains available for other sources. */ }
 }
 
-function nativeItem(track: PlayableTrack, local?: LocalAudio): NativeItem | null {
+function nativeItem(track: PlayableTrack, local?: LocalAudio, resolvedOfflineTrackId?: string): NativeItem | null {
   const src = track.offlineOnly ? null : gatewayUrl(track.src, STREAM_PATH) ?? null;
   const metadata = track.nativeMetadata;
   if ((!src && !local) || !metadata) return null;
   const fallback = src && gatewayUrl(track.nativeFallback?.src, STREAM_PATH);
   const { artworkCandidates, artwork, ...info } = metadata;
   const covers = androidArtworkUrls([artwork, ...(artworkCandidates ?? [])]);
-  return { key: track.key, src, local, offlineTrackId: track.offlineTrackId,
+  return { key: track.key, src, local, offlineTrackId: resolvedOfflineTrackId ?? track.offlineTrackId,
     fallback: fallback && track.nativeFallback ? { src: fallback, gain: track.nativeFallback.gain } : undefined,
     metadata: { ...info, artwork: covers[0], artworkCandidates: covers },
     duration: track.durationHint, end: track.trimEnd, start: track.trimStart, gain: track.gain, silence: track.silenceTrim,
@@ -240,10 +240,23 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     for (const listener of this.listeners) listener(value);
   }
 
+  private resolveOfflineTrackId(track: PlayableTrack): string | null {
+    const metadataTrack = track.nativeMetadata?.track;
+    const candidate = metadataTrack
+      ? { ...metadataTrack, id: metadataTrack.id ?? track.offlineTrackId }
+      : track.offlineTrackId;
+    if (candidate && typeof offlineDownloadEngine.resolveOfflineTrackId === "function") {
+      const resolved = offlineDownloadEngine.resolveOfflineTrackId(candidate);
+      if (resolved) return resolved;
+    }
+    return track.offlineTrackId ?? null;
+  }
+
   private localFor(track: PlayableTrack) {
-    const local = track.offlineTrackId && this.staged.get(track.offlineTrackId);
+    const resolvedId = this.resolveOfflineTrackId(track);
+    const local = resolvedId && this.staged.get(resolvedId);
     return local && offlineDownloadEngine.getSnapshot().tracks.some(item =>
-      item.track_id === track.offlineTrackId && item.owner === this.owner &&
+      item.track_id === resolvedId && item.owner === this.owner &&
       item.status === "verified" && item.checksum === local.checksum && item.file_size === local.size) ? local : undefined;
   }
 
@@ -251,13 +264,13 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
 
   canPlay(track: PlayableTrack) {
     const local = this.localFor(track);
-    return Boolean(this.owner && nativeItem(track, local) && (local || navigator.onLine !== false));
+    return Boolean(this.owner && nativeItem(track, local, this.resolveOfflineTrackId(track) ?? undefined) && (local || navigator.onLine !== false));
   }
 
   prepareDownload(track: PlayableTrack, isCurrent: () => boolean): Promise<boolean> {
     const port = this.offlinePort;
     const owner = this.owner;
-    const trackId = track.offlineTrackId;
+    const trackId = this.resolveOfflineTrackId(track);
     if (!port || !owner || !trackId || !track.nativeMetadata) return Promise.resolve(false);
     const current = () => !this.closed && owner === this.owner && isCurrent();
     const stage = async () => {
@@ -308,7 +321,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
 
   private queueItems(activeKey: string) {
     const items = Array.from(this.tracks.values()).flatMap(track => {
-      const item = nativeItem(track, this.localFor(track));
+      const item = nativeItem(track, this.localFor(track), this.resolveOfflineTrackId(track) ?? undefined);
       return item || track.offlineOnly ? [item] : [];
     });
     const index = items.findIndex(item => item?.key === activeKey);
@@ -377,8 +390,9 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     void (async () => {
       for (const track of ordered) {
         if (!current()) return;
-        if (!track.offlineTrackId || this.localFor(track) || !offlineDownloadEngine.getSnapshot().tracks.some(item =>
-          item.track_id === track.offlineTrackId && item.owner === owner && item.status === "verified")) continue;
+        const resolvedId = this.resolveOfflineTrackId(track);
+        if (!resolvedId || this.localFor(track) || !offlineDownloadEngine.getSnapshot().tracks.some(item =>
+          item.track_id === resolvedId && item.owner === owner && item.status === "verified")) continue;
         if (await this.prepareDownload(track, current) && current() && this.snapshot.key) {
           ++this.queueVersion;
           this.flushQueueLater();
@@ -415,7 +429,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   }
 
   async load(track: PlayableTrack, options: LoadOptions) {
-    const item = nativeItem(track, this.localFor(track));
+    const item = nativeItem(track, this.localFor(track), this.resolveOfflineTrackId(track) ?? undefined);
     const owner = this.owner;
     if (!item || !owner) throw new Error("This track is unavailable in Android playback.");
     this.tracks.set(track.key, track);

@@ -52,7 +52,7 @@ function CompactTrackRow({
   const duration = song.duration ?? song.metadata?.durationSeconds;
   const coverUrl = song.coverUrl || getCoverUrl(song.coverArt, 64);
   const offlineMode = useIsOfflineMode();
-  const offlineStatus = useTrackOfflineStatus(song.id);
+  const offlineStatus = useTrackOfflineStatus(song.id, song);
   const offlineUnavailable = offlineMode && offlineStatus !== "downloaded" && !song.offlineOnly;
   const hasActions = Boolean(onRemove || (reorder && showHandle));
   const rowTitle = song.title || "Unknown title";

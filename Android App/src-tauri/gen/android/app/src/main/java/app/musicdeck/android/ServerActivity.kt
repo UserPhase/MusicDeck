@@ -382,7 +382,7 @@ class ServerActivity : AppCompatActivity() {
                         ui.removeCallbacks(readinessCheck)
                         val decision = splashState.onRenderProcessGone("Restoring MusicDeck…")
                         renderStartupPanel()
-                        if (foreground) ui.postDelayed(retry, decision.retryDelayMs)
+                        if (this@ServerActivity.foreground) ui.postDelayed(retry, decision.retryDelayMs)
                     }
                     return true
                 }

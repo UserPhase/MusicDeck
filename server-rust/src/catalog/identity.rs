@@ -26,14 +26,19 @@ use crate::providers::models::{IdentityHints, TrackArtistCredit};
 
 static DISTINCT_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(live|remix|radio edit|deluxe|reissue|remaster(?:ed)?|extended|acoustic|instrumental|demo)\b",
+        r"(?i)\b(live|remix|radio\s+edit|deluxe|reissue|remaster(?:ed)?|extended|acoustic|instrumental|demo|sped[\s-]+up|slowed|reverb|unplugged|karaoke|a\s*cappella|club\s+mix|dub|vip|orchestral|symphonic|stripped|clean|mono|stereo)\b",
     )
     .expect("valid version regex")
 });
 
+static RELEASE_EDITION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*(?:[([](?:single|album)\s+version[)\]]|-\s*(?:single|album)\s+version\b)")
+        .expect("valid release edition regex")
+});
+
 static FEATURING_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\s*\((?:feat\.?|featuring|ft\.?)\s+[^)]*\)|\s*(?:[-,]\s*)?(?:feat\.?|featuring|ft\.?)\s+.+)$",
+        r"(?i)(?:\s*[([](?:feat\.?|featuring|ft\.?)\s+[^)\]]*[)\]]|\s*(?:[-,]\s*)?(?:feat\.?|featuring|ft\.?)\s+.+)$",
     )
     .expect("valid featuring suffix regex")
 });
@@ -206,19 +211,44 @@ pub fn normalize_music_text(value: Option<&str>) -> String {
     normalized.trim().to_owned()
 }
 
+/// Normalizes a track title for cross-release recording comparison by stripping
+/// explicit release-edition suffixes (`(Single Version)`, `(Album Version)`) while
+/// preserving all musical version/mix qualifiers.
+#[must_use]
+pub fn normalize_track_title(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return String::new();
+    };
+    let stripped = RELEASE_EDITION_RE.replace_all(raw, "");
+    normalize_music_text(Some(stripped.as_ref()))
+}
+
 /// Extracts and sorts distinct release/recording version markers (`live`, `remix`,
-/// `remastered`, `acoustic`, etc.) so distinct versions never collide on normalized title keys.
+/// `remastered`, `acoustic`, `sped up`, `slowed`, etc.) so distinct versions never
+/// collide on normalized title keys.
 #[must_use]
 pub fn version_signature(value: Option<&str>) -> String {
     let Some(raw) = value else {
         return String::new();
     };
+    let decomposed: String = raw
+        .nfkd()
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .collect();
     let mut tokens: Vec<String> = DISTINCT_VERSION_RE
-        .find_iter(raw)
-        .map(|m| normalize_music_text(Some(m.as_str())))
+        .find_iter(&decomposed)
+        .map(|m| {
+            let norm = normalize_music_text(Some(m.as_str()));
+            match norm.as_str() {
+                "remastered" => String::from("remaster"),
+                "a cappella" => String::from("acapella"),
+                _ => norm,
+            }
+        })
         .filter(|s| !s.is_empty())
         .collect();
     tokens.sort();
+    tokens.dedup();
     tokens.join("+")
 }
 

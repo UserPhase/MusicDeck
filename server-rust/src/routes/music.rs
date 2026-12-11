@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 
 use crate::auth::AuthenticatedUser;
 use crate::catalog::{CatalogService, LibraryService, SourceResolver};
-use crate::catalog::track_dedup::TrackDedup;
+use crate::catalog::track_dedup::{TrackDedup, tracks_equivalent};
 use crate::db::DbPool;
 use crate::error::ServerError;
 use crate::services::favorites::{
@@ -1558,6 +1558,7 @@ async fn get_favorite_tracks_handler(
         );
     };
 
+    let mut seen = TrackDedup::default();
     let mut tracks = Vec::with_capacity(track_ids.len());
     for track_id in track_ids {
         let candidates = resolver.candidate_sources(&track_id, None).await;
@@ -1571,7 +1572,9 @@ async fn get_favorite_tracks_handler(
                     .stamp_track(track, &candidate.source.connection_id)
                     .await
             {
-                tracks.push(stamped);
+                if seen.insert_track(&stamped.item) {
+                    tracks.push(stamped);
+                }
                 break;
             }
         }
@@ -1620,10 +1623,58 @@ async fn delete_favorite_track_handler(
         return ServerError::Internal(String::from("Database unavailable")).into_response();
     };
 
-    match set_track_favorite(db, &auth.user.id, &track_id, false).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => ServerError::Database(err).into_response(),
+    if let Err(err) = set_track_favorite(db, &auth.user.id, &track_id, false).await {
+        return ServerError::Database(err).into_response();
     }
+
+    // Also unstar any canonically equivalent favorited releases (e.g. Single vs Album)
+    // so unliking one release unmarks all equivalent recordings for this user.
+    if let Ok((catalog, resolver, _)) = build_catalog_and_resolver(&state)
+        && let Ok(remaining_ids) = list_favorite_track_ids(db, &auth.user.id).await
+        && !remaining_ids.is_empty()
+    {
+        let mut target_track = None;
+        for candidate in resolver.candidate_sources(&track_id, None).await {
+            if let Ok(Some(track)) = candidate
+                .provider
+                .provider
+                .get_track(&candidate.source.provider_item_id)
+                .await
+                && let Ok(stamped) = catalog
+                    .stamp_track(track, &candidate.source.connection_id)
+                    .await
+            {
+                target_track = Some(stamped);
+                break;
+            }
+        }
+
+        if let Some(target) = target_track {
+            for other_id in remaining_ids {
+                if other_id == track_id {
+                    continue;
+                }
+                for candidate in resolver.candidate_sources(&other_id, None).await {
+                    if let Ok(Some(track)) = candidate
+                        .provider
+                        .provider
+                        .get_track(&candidate.source.provider_item_id)
+                        .await
+                        && let Ok(stamped) = catalog
+                            .stamp_track(track, &candidate.source.connection_id)
+                            .await
+                    {
+                        if tracks_equivalent(&target.item, &stamped.item) {
+                            let _ = set_track_favorite(db, &auth.user.id, &other_id, false).await;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Json(json!({ "ok": true })).into_response()
 }
 
 async fn get_favorite_albums_handler(
