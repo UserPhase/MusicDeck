@@ -32,13 +32,13 @@ static DISTINCT_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RELEASE_EDITION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s*(?:[([](?:single|album)\s+version[)\]]|-\s*(?:single|album)\s+version\b)")
+    Regex::new(r"(?i)\s*(?:[(\[](?:single|album)\s+version[)\]]|-\s*(?:single|album)\s+version\b)")
         .expect("valid release edition regex")
 });
 
 static FEATURING_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\s*[([](?:feat\.?|featuring|ft\.?)\s+[^)\]]*[)\]]|\s*(?:[-,]\s*)?(?:feat\.?|featuring|ft\.?)\s+.+)$",
+        r"(?i)(?:\s*[(\[](?:feat\.?|featuring|ft\.?)\s+[^)\]]*[)\]]|\s*(?:[-,]\s*)?(?:feat\.?|featuring|ft\.?)\s+.+)$",
     )
     .expect("valid featuring suffix regex")
 });
@@ -237,14 +237,7 @@ pub fn version_signature(value: Option<&str>) -> String {
         .collect();
     let mut tokens: Vec<String> = DISTINCT_VERSION_RE
         .find_iter(&decomposed)
-        .map(|m| {
-            let norm = normalize_music_text(Some(m.as_str()));
-            match norm.as_str() {
-                "remastered" => String::from("remaster"),
-                "a cappella" => String::from("acapella"),
-                _ => norm,
-            }
-        })
+        .map(|m| normalize_music_text(Some(m.as_str())))
         .filter(|s| !s.is_empty())
         .collect();
     tokens.sort();
