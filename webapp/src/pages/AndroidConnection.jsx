@@ -6,6 +6,7 @@ import "../styles/android-connection.css";
 const SETTINGS_KEY = "musicdeck:android:connection";
 const SETUP_PENDING_KEY = "musicdeck:android:setup-pending";
 const LAUNCHER_RESUME_EVENT = "musicdeck:android-launcher-resume";
+const RESUME_SAFETY_TIMEOUT_MS = 10_000;
 
 function needsSetup() {
   if (new URLSearchParams(window.location.search).has("setup")) return true;
@@ -78,13 +79,24 @@ export default function AndroidConnection() {
     if (!resume) return;
     const request = connect({ serverUrl, localNetwork, open: true, resumeSaved: true });
     if (!request) return;
+    const safetyTimer = window.setTimeout(() => {
+      if (pendingRequest.current !== request) return;
+      cancel(request);
+      setError("Could not reach your MusicDeck server in time. Check your connection or change servers.");
+    }, RESUME_SAFETY_TIMEOUT_MS);
     void request.result
       .catch((failure) => {
         if (pendingRequest.current === request) {
           setError(typeof failure === "string" ? failure : "Could not open your saved server.");
         }
-      }).finally(() => finish(request));
-    return () => cancel(request);
+      }).finally(() => {
+        window.clearTimeout(safetyTimer);
+        finish(request);
+      });
+    return () => {
+      window.clearTimeout(safetyTimer);
+      cancel(request);
+    };
   }, [resume, serverUrl, localNetwork, attempt, connect, cancel, finish]);
 
   useEffect(() => {
@@ -150,19 +162,23 @@ export default function AndroidConnection() {
     }
   }
 
+  if (resume && !error) return <main className="android-connection android-connection--splash">
+    <div className="android-connection-splash" role="status" aria-label="Loading MusicDeck">
+      <BrandMark size={72} alt="MusicDeck" />
+    </div>
+  </main>;
+
   if (resume) return <main className="android-connection">
     <div className="android-connection-resume">
-      <BrandMark size={56} />
-      <h1>Connecting to MusicDeck</h1>
-      {error && <>
-        <p role="alert">{error}</p>
-        <button type="button" onClick={() => { setError(""); setAttempt((value) => value + 1); }}>Retry connection</button>
-        <button type="button" className="android-connection-secondary" onClick={() => {
-          setSetupPending(true);
-          setError("");
-          setResume(false);
-        }}>Change server</button>
-      </>}
+      <BrandMark size={56} alt="MusicDeck" />
+      <h1>Could not connect to MusicDeck</h1>
+      <p role="alert">{error}</p>
+      <button type="button" onClick={() => { setError(""); setAttempt((value) => value + 1); }}>Retry connection</button>
+      <button type="button" className="android-connection-secondary" onClick={() => {
+        setSetupPending(true);
+        setError("");
+        setResume(false);
+      }}>Change server</button>
     </div>
   </main>;
 

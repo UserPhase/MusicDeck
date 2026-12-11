@@ -6,6 +6,7 @@ import { usePrivacy } from "../../context/PrivacyContext";
 import { usePlayer } from "../../context/PlayerContext";
 import { toUnifiedTrack } from "../../types/track";
 import { mixRequest, type MixCandidate, type MixPreview, type MixScope, type MixSeed } from "../../api/similarMixes";
+import { useBackOverlay } from "../../services/backOverlayStack";
 import "../../styles/similar-mixes.css";
 
 export interface MixBuilderModalProps { open: boolean; onClose(): void; initialSeeds?: MixSeed[] }
@@ -29,6 +30,11 @@ function Builder({ onClose, initialSeeds = [], owner }: Omit<MixBuilderModalProp
   const [name, setName] = useState("My similar-song mix"), [savedId, setSavedId] = useState<string | null>(null);
   const [audition, setAudition] = useState<{ id: string; title: string; url: string } | null>(null), [previewing, setPreviewing] = useState<string | null>(null);
   const dialog = useRef<HTMLDivElement>(null), audio = useRef<HTMLAudioElement>(null), mounted = useRef(false), locked = useRef(false);
+  useBackOverlay(true, () => {
+    if (locked.current) return false;
+    onClose();
+    return true;
+  });
   const controllers = useRef(new Set<AbortController>()), auditionEpoch = useRef(0);
   const current = useRef({ owner, player, canMetadata }); current.current = { owner, player, canMetadata };
   useEffect(() => {

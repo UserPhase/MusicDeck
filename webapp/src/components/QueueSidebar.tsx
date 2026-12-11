@@ -3,10 +3,13 @@ import {
   useRef,
   useState,
 } from "react";
-import type { HTMLAttributes, Ref } from "react";
+import type { HTMLAttributes, KeyboardEvent, MouseEvent, Ref } from "react";
 import type { Song } from "../context/PlayerContext";
 import QueueManager from "./queues/QueueManager";
 import { TrackOfflineBadge } from "./OfflineAvailabilityBadge";
+import { useIsOfflineMode } from "./OfflineStatusBanner";
+import { notifyTrackAction } from "./TrackActionFeedback";
+import { useTrackOfflineStatus } from "../hooks/useOfflineDownloadStatus";
 import { useVirtualWindow } from "../hooks/useVirtualWindow";
 import { Link } from "react-router-dom";
 
@@ -29,25 +32,75 @@ export const QUEUE_DISPLAY_LIMIT = QUEUE_PREVIEW_SIZE;
 export const HISTORY_DISPLAY_LIMIT = 10;
 
 
-function CompactTrackRow({ song, index, variant = "queue", reorder, showHandle }: { song: Song; index: number; variant?: string; reorder?: { rowProps: HTMLAttributes<HTMLDivElement> } | null; showHandle?: boolean }) {
+function CompactTrackRow({
+  song,
+  index,
+  variant = "queue",
+  reorder,
+  showHandle,
+  onPlay,
+  onRemove,
+}: {
+  song: Song;
+  index: number;
+  variant?: string;
+  reorder?: { rowProps: HTMLAttributes<HTMLDivElement> } | null;
+  showHandle?: boolean;
+  onPlay?: () => void;
+  onRemove?: () => void;
+}) {
   const duration = song.duration ?? song.metadata?.durationSeconds;
   const coverUrl = song.coverUrl || getCoverUrl(song.coverArt, 64);
+  const offlineMode = useIsOfflineMode();
+  const offlineStatus = useTrackOfflineStatus(song.id);
+  const offlineUnavailable = offlineMode && offlineStatus !== "downloaded" && !song.offlineOnly;
+  const hasActions = Boolean(onRemove || (reorder && showHandle));
+  const rowTitle = song.title || "Unknown title";
+
+  function activate() {
+    if (!onPlay) return;
+    if (offlineUnavailable) {
+      notifyTrackAction("This track isn't downloaded for offline playback.");
+      return;
+    }
+    onPlay();
+  }
+
+  function handleClick(event: MouseEvent<HTMLDivElement>) {
+    reorder?.rowProps?.onClick?.(event);
+    if (event.defaultPrevented) return;
+    if (event.target instanceof Element && event.target.closest("button, a, input")) return;
+    activate();
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    reorder?.rowProps?.onKeyDown?.(event);
+    if (event.defaultPrevented || event.target !== event.currentTarget) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      activate();
+    }
+  }
 
   return (
     <div
-      className={`queue-sidebar-track queue-sidebar-track-${variant}${reorder ? " queue-sidebar-track-sortable" : ""}`}
-      role="listitem"
-      tabIndex={reorder ? 0 : undefined}
-      aria-label={reorder ? `${song.title || "Unknown title"}, upcoming position ${index + 1}` : undefined}
-      aria-describedby={reorder ? "queue-sidebar-reorder-instructions" : undefined}
       {...reorder?.rowProps}
+      className={`queue-sidebar-track queue-sidebar-track-${variant}${reorder ? " queue-sidebar-track-sortable" : ""}${onPlay ? " queue-sidebar-track-playable" : ""}${hasActions ? " queue-sidebar-track-has-actions" : ""}${offlineUnavailable ? " queue-sidebar-track-offline-unavailable" : ""}`}
+      role="listitem"
+      tabIndex={reorder || onPlay ? 0 : undefined}
+      data-offline-unavailable={offlineUnavailable ? "true" : undefined}
+      title={offlineUnavailable ? "Not downloaded for offline playback" : undefined}
+      aria-label={reorder ? `${rowTitle}, upcoming position ${index + 1}` : undefined}
+      aria-describedby={reorder ? "queue-sidebar-reorder-instructions" : undefined}
+      onClick={handleClick}
+      onKeyDown={handleKeyDown}
     >
       <span className="queue-sidebar-track-index">{index + 1}</span>
       <span className="queue-sidebar-track-cover" aria-hidden="true">
         {coverUrl ? <img src={coverUrl} alt="" width="32" height="32" loading="lazy" draggable={false} /> : <span>♫</span>}
       </span>
       <span className="queue-sidebar-track-info">
-        <span className="queue-sidebar-track-title">{song.title || "Unknown title"}</span>
+        <span className="queue-sidebar-track-title">{rowTitle}</span>
         <span className="queue-sidebar-track-artist offline-metadata">
           <TrackOfflineBadge trackId={song.id} />
           <span className="offline-metadata-text">{song.artist || "Unknown artist"}</span>
@@ -59,20 +112,39 @@ function CompactTrackRow({ song, index, variant = "queue", reorder, showHandle }
         )}
       </span>
       <span className="queue-sidebar-track-duration">{formatDuration(duration)}</span>
-      {reorder && showHandle && (
-        <button
-          type="button"
-          className="queue-sidebar-drag-handle"
-          aria-label={`Reorder ${song.title || "Unknown title"}, position ${index + 1}`}
-          aria-describedby="queue-sidebar-reorder-instructions"
-          title="Drag to reorder, or use Arrow Up and Arrow Down"
-        >
-          <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true">
-            <circle cx="4" cy="4" r="1.5" /><circle cx="10" cy="4" r="1.5" />
-            <circle cx="4" cy="9" r="1.5" /><circle cx="10" cy="9" r="1.5" />
-            <circle cx="4" cy="14" r="1.5" /><circle cx="10" cy="14" r="1.5" />
-          </svg>
-        </button>
+      {hasActions && (
+        <span className="queue-sidebar-track-actions">
+          {onRemove && (
+            <button
+              type="button"
+              className="queue-sidebar-remove"
+              aria-label={`Remove ${rowTitle} from queue`}
+              title="Remove from queue"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onRemove();
+              }}
+            >
+              ×
+            </button>
+          )}
+          {reorder && showHandle && (
+            <button
+              type="button"
+              className="queue-sidebar-drag-handle"
+              aria-label={`Reorder ${rowTitle}, position ${index + 1}`}
+              aria-describedby="queue-sidebar-reorder-instructions"
+              title="Drag to reorder, or use Arrow Up and Arrow Down"
+            >
+              <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true">
+                <circle cx="4" cy="4" r="1.5" /><circle cx="10" cy="4" r="1.5" />
+                <circle cx="4" cy="9" r="1.5" /><circle cx="10" cy="9" r="1.5" />
+                <circle cx="4" cy="14" r="1.5" /><circle cx="10" cy="14" r="1.5" />
+              </svg>
+            </button>
+          )}
+        </span>
       )}
     </div>
   );
@@ -100,12 +172,18 @@ function QueueSidebar({ id, isOpen, onClose, closeButtonRef }: {
     queueIndex = -1,
     playHistory = [],
     layoutDensity = "comfortable",
+    playSong,
+    playQueueSong,
     moveQueueItem,
+    removeFromQueue,
+    clearQueue,
     isRemotePlayback,
   } = usePlayer()!;
 
   const isQueueTab = activeTab === "queue";
   const reorderEnabled = typeof moveQueueItem === "function";
+  const canRemove = isQueueTab && !isRemotePlayback && typeof removeFromQueue === "function";
+  const canClear = isQueueTab && !isRemotePlayback && typeof clearQueue === "function";
   const { entries, drag, announcement, rowProps } = useQueueReorder({
     queue, queueIndex, moveQueueItem,
     enabled: Boolean(isOpen && isQueueTab && reorderEnabled), listRef,
@@ -181,7 +259,19 @@ function QueueSidebar({ id, isOpen, onClose, closeButtonRef }: {
       )}
 
       <section className="queue-sidebar-section queue-sidebar-up-next" aria-labelledby="queue-sidebar-list-title">
-        <h3 id="queue-sidebar-list-title">{sectionTitle}</h3>
+        <div className="queue-sidebar-section-header">
+          <h3 id="queue-sidebar-list-title">{sectionTitle}</h3>
+          {canClear && upcomingCount > 0 && (
+            <button
+              type="button"
+              className="queue-sidebar-clear"
+              aria-label="Clear queue"
+              onClick={() => clearQueue()}
+            >
+              Clear
+            </button>
+          )}
+        </div>
         <span className="queue-sidebar-announcement" role="status">{announcement}</span>
         <span id="queue-sidebar-reorder-instructions" className="queue-sidebar-announcement">
           Use Arrow Up or Arrow Down to move this upcoming song. Drag with a mouse,
@@ -199,18 +289,30 @@ function QueueSidebar({ id, isOpen, onClose, closeButtonRef }: {
             <p className="queue-sidebar-empty">{emptyMessage}</p>
           ) : (
             <div ref={itemsRef} style={virtual ? { paddingTop: windowed.offsets[first], paddingBottom: windowed.totalSize - windowed.offsets[end] } : undefined}>
-            {visibleTracks.map((entry, offset) => (
-              <CompactTrackRow
-                key={entry.key}
-                song={entry.song}
-                index={first + offset}
-                variant={isQueueTab ? "queue" : "history"}
-                showHandle={showTouchHandle}
-                reorder={isQueueTab && reorderEnabled ? {
-                  rowProps: { ...rowProps(entry, queueStart + first + offset), ...(virtual ? { style: { height: 48, boxSizing: "border-box" } } : {}) },
-                } : null}
-              />
-            ))}</div>
+            {visibleTracks.map((entry, offset) => {
+              const absoluteIndex = queueStart + first + offset;
+              const reorderRowProps = isQueueTab && reorderEnabled ? rowProps(entry, absoluteIndex) : null;
+              const mergedReorder = reorderRowProps ? {
+                rowProps: {
+                  ...reorderRowProps,
+                  ...(virtual ? { style: { ...reorderRowProps.style, height: 48, boxSizing: "border-box" as const } } : {}),
+                },
+              } : null;
+              return (
+                <CompactTrackRow
+                  key={entry.key}
+                  song={entry.song}
+                  index={first + offset}
+                  variant={isQueueTab ? "queue" : "history"}
+                  showHandle={showTouchHandle}
+                  onPlay={isQueueTab
+                    ? (typeof playQueueSong === "function" ? () => { void playQueueSong(absoluteIndex); } : undefined)
+                    : (typeof playSong === "function" ? () => { void playSong(entry.song); } : undefined)}
+                  onRemove={canRemove ? () => removeFromQueue(absoluteIndex) : undefined}
+                  reorder={mergedReorder}
+                />
+              );
+            })}</div>
           )}
         </div>
         {!isQueueTab && (

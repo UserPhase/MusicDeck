@@ -115,7 +115,7 @@
 
 @media (max-width: 440px) {
   :root[data-layout-shell="mobile"] .topbar--youtube-music {
-    padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+    padding-inline: max(8px, var(--safe-area-left)) max(8px, var(--safe-area-right));
   }
   .topbar--youtube-music .topbar-end { gap: 2px; }
   .topbar--youtube-music .desktop-window-controls { margin-inline-start: 0; }

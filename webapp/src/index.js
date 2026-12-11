@@ -19,6 +19,7 @@ import './styles/mobile.css';
 import './styles/soundcloud.css';
 import './styles/youtube-music.css';
 import App from './App';
+import { RootErrorBoundary } from './components/RouteBoundary';
 import { initDesktopRuntime, isAndroidConnectionScreen, isDesktopRuntime } from './services/desktop/desktopRuntime';
 import { registerServiceWorker } from './services/serviceWorkerRegistration';
 import { readStoredTheme } from './utils/theme';
@@ -29,7 +30,9 @@ function mountApp() {
   const root = ReactDOM.createRoot(document.getElementById('root'));
   root.render(
     <React.StrictMode>
-      <App />
+      <RootErrorBoundary>
+        <App />
+      </RootErrorBoundary>
     </React.StrictMode>
   );
   void registerServiceWorker();
@@ -37,7 +40,11 @@ function mountApp() {
 
 if (isAndroidConnectionScreen()) {
   void import('./pages/AndroidConnection').then(({ default: AndroidConnection }) => {
-    ReactDOM.createRoot(document.getElementById('root')).render(<AndroidConnection />);
+    ReactDOM.createRoot(document.getElementById('root')).render(
+      <RootErrorBoundary>
+        <AndroidConnection />
+      </RootErrorBoundary>
+    );
   });
 } else if (isDesktopRuntime()) {
   void initDesktopRuntime().finally(mountApp);

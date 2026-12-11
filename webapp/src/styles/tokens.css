@@ -28,6 +28,11 @@
   --status-failed: #e06565; --entity-artist: #8ed8bd; --entity-playlist: #e8b76a;
   --badge-preview: #fbbf24; --badge-lossless: #34d399; --badge-high: #22d3ee;
   --sidebar-width: 280px; --right-sidebar-width: 300px; --frame: 8px; --panel-radius: 12px; --player-height: 90px;
+  /* Take the larger of Android native WindowInsets and WebView env() to avoid clipping or double-padding. */
+  --safe-area-top: max(var(--android-inset-top, 0px), env(safe-area-inset-top, 0px));
+  --safe-area-right: max(var(--android-inset-right, 0px), env(safe-area-inset-right, 0px));
+  --safe-area-bottom: max(var(--android-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  --safe-area-left: max(var(--android-inset-left, 0px), env(safe-area-inset-left, 0px));
 
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px; --space-6: 24px;
   --font-family-ui: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;

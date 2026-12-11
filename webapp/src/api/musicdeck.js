@@ -1,5 +1,10 @@
 import { isBrowserIntegrationAllowed } from "../services/privacyPolicy";
 import { resolveDesktopApiUrl } from "../services/desktop/desktopRuntime";
+import {
+  isFetchTransportError,
+  isInNetworkResumeGrace,
+  waitForResumeRetry,
+} from "../services/networkResume";
 import { playlistCommands, setPlaylistCommandNotifier } from "../services/playlists/PlaylistCommandStore";
 import {
   normalizeTrackData,
@@ -56,17 +61,45 @@ function parseErrorBody(text, contentType) {
   }
 }
 
+const RESUME_RETRY_DELAYS_MS = [350, 900];
+export const OFFLINE_ERROR_MESSAGE = "You're offline. Connect to your server to use this feature.";
+
 export async function request(path, options = {}) {
   const { headers: headerOverrides, ...init } = options;
   const headers = new Headers(headerOverrides);
   if (typeof init.body === "string" && !headers.has("content-type")) {
     headers.set("content-type", "application/json");
   }
-  const response = await fetch(resolveDesktopApiUrl(path), {
-    credentials: "include",
-    ...init,
-    headers,
-  });
+  const method = String(init.method || "GET").toUpperCase();
+  const retryableMethod = method === "GET" || method === "HEAD";
+  const url = resolveDesktopApiUrl(path);
+  let response;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      response = await fetch(url, {
+        credentials: "include",
+        ...init,
+        headers,
+      });
+      break;
+    } catch (error) {
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const canRetry =
+        retryableMethod &&
+        attempt < RESUME_RETRY_DELAYS_MS.length &&
+        !init.signal?.aborted &&
+        !offline &&
+        isInNetworkResumeGrace() &&
+        isFetchTransportError(error);
+      if (!canRetry) {
+        if (offline && !init.signal?.aborted && isFetchTransportError(error)) {
+          throw Object.assign(new Error(OFFLINE_ERROR_MESSAGE), { code: "OFFLINE", offline: true, cause: error });
+        }
+        throw error;
+      }
+      await waitForResumeRetry(RESUME_RETRY_DELAYS_MS[attempt], init.signal);
+    }
+  }
 
   if (!response.ok) {
     let message = `MusicDeck returned ${response.status}`;

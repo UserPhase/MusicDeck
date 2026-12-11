@@ -3,12 +3,14 @@
   height: 100dvh;
   overflow-y: auto;
   place-items: safe center;
-  padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
-    max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  padding: max(24px, var(--safe-area-top)) max(20px, var(--safe-area-right))
+    max(24px, var(--safe-area-bottom)) max(20px, var(--safe-area-left));
   background: var(--main-surface);
   color: var(--text);
 }
 .android-connection :is(form, .android-connection-resume) { display: grid; gap: 12px; width: min(100%, 25rem); }
+.android-connection--splash { place-items: center; }
+.android-connection-splash { display: grid; place-items: center; }
 .android-connection .brand-mark { justify-self: center; }
 .android-connection h1 { margin-block: 4px 12px; font-size: 1.65rem; }
 .android-connection input[type="url"] {

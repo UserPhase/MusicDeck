@@ -101,6 +101,9 @@ export function useTrackActions(target: Track | readonly Track[]) {
       reject("Import external tracks to your library before liking them or adding them to a playlist.");
     }
     if (!["playNext", "addToQueue", "startRadio"].includes(name) && !ownerAtStart) reject("Sign in to change your saved music.");
+    if (!["playNext", "addToQueue"].includes(name) && typeof navigator !== "undefined" && navigator.onLine === false) {
+      reject("You're offline. Connect to your server to use this feature.");
+    }
     if (name === "downloadSelected" && unique.some((track) => !isLibraryActionTrack(track)) && !current.canImport) reject("External imports are disabled by privacy settings.");
     const token = Symbol(name); operationToken.current = token; locked.current = true; setBusy(name); setError("");
     window.addEventListener("musicdeck:navigation", navigation);

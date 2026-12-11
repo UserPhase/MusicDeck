@@ -28,6 +28,7 @@ import { usePrivacy } from "../context/PrivacyContext";
 import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idResolver";
 import TrackArtistLinks from "../components/TrackArtistLinks";
 import { AlbumOfflineBadge } from "../components/OfflineAvailabilityBadge";
+import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 import {
   EmptyState,
   ErrorState,
@@ -85,6 +86,7 @@ function SearchHero({ title, query, onSearch, isMobile, category, chooseCategory
 
 function Search() {
   const deletion = useServerDeletion();
+  const offlineMode = useIsOfflineMode();
   const isMobile = useMobileLayout();
 
   const [
@@ -321,6 +323,18 @@ function Search() {
 
   }
 
+
+  if (offlineMode) {
+    return (
+      <div className="search-page">
+        <SearchHero title="Search" {...searchHeroProps} />
+        <div className="offline-feature-state" role="status">
+          <p>You&apos;re offline. Connect to your server to search your library and discoveries.</p>
+          <Link className="offline-feature-link" to="/downloads">Open Downloads</Link>
+        </div>
+      </div>
+    );
+  }
 
   /*
    * ERROR

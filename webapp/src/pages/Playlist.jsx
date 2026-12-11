@@ -38,6 +38,7 @@ import {
 } from "../api/playlists";
 
 import { usePlayer } from "../context/PlayerContext";
+import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
 import "../styles/playlist-organization.css";
 
 const playlistLocale = new Intl.Collator().resolvedOptions().locale;
@@ -306,6 +307,40 @@ function Playlist() {
     setEditStatus("");
     setMenuSongId(null);
 
+    function buildOfflinePlaylistFallback() {
+      const snapshot = offlineDownloadEngine.getSnapshot();
+      const collection = (snapshot.collections || []).find(
+        (item) => item.kind === "playlist" && String(item.id) === String(id),
+      );
+      if (!collection) return null;
+      const byId = new Map(
+        (snapshot.tracks || [])
+          .filter((manifest) => manifest.status === "verified")
+          .map((manifest) => [String(manifest.track_id), manifest]),
+      );
+      const entry = (collection.trackIds || [])
+        .map((trackId) => byId.get(String(trackId)))
+        .filter(Boolean)
+        .map((manifest) => ({
+          ...manifest.track,
+          id: manifest.track_id,
+          offlineOnly: true,
+          isDownloaded: true,
+          availability: { libraryAvailable: true },
+          source: { kind: "library" },
+        }));
+      if (!entry.length) return null;
+      return {
+        id: String(id),
+        name: collection.name || "Downloaded playlist",
+        songCount: collection.trackCount ?? entry.length,
+        entry,
+        itemIds: collection.trackIds,
+        permissions: { canRead: true, canEditTracks: false, canManage: false },
+        offlineOnly: true,
+      };
+    }
+
     async function loadPlaylist() {
 
       try {
@@ -313,6 +348,13 @@ function Playlist() {
         setLoading(true);
         setError(null);
 
+        if (navigator.onLine === false) {
+          const offlinePlaylist = buildOfflinePlaylistFallback();
+          if (offlinePlaylist) {
+            if (!controller.signal.aborted) setPlaylist(offlinePlaylist);
+            return;
+          }
+        }
 
         const data =
           await getPlaylist(id, controller.signal);
@@ -324,6 +366,12 @@ function Playlist() {
 
       } catch (err) {
         if (controller.signal.aborted) return;
+
+        const offlinePlaylist = buildOfflinePlaylistFallback();
+        if (offlinePlaylist) {
+          if (!controller.signal.aborted) setPlaylist(offlinePlaylist);
+          return;
+        }
 
         console.error(
           "Could not load playlist:",
@@ -701,7 +749,7 @@ async function handleRemoveSong(
   const songCount = mobile ? playlist.entry?.length ?? 0 : songs.length;
   const trackMatches = trackQuery && <p className="playlist-edit-message" role="status">{songs.length} of {playlist.entry?.length || 0} tracks</p>;
   const trackTools = <div className="playlist-track-tools">
-    <PlaylistSearchBox key={id} label="Search this playlist" value={trackQuery} onChange={setTrackQuery} />
+    <PlaylistSearchBox key={id} label="Search this playlist" value={trackQuery} onChange={setTrackQuery} dismissOnOutsideClick={false} />
     <button type="button" className="folder-sort-trigger" ref={trackSortTrigger} aria-label={`Sort tracks: ${trackSortLabels[trackSort]}`}
       aria-haspopup="menu" aria-expanded={trackSortOpen} onClick={() => setTrackSortOpen(!trackSortOpen)}>
       {trackSortLabels[trackSort]} <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M8 6h12M8 12h8M8 18h4M4 5v2m0 4v2m0 4v2" /></svg>
@@ -1088,6 +1136,40 @@ async function handleRemoveSong(
               onToggleEntryMenu={toggleTrackMenu}
               renderMenu={(song, index) => canEditTracks && menuSongId === occurrenceIds[index] ? (
                 <div className="playlist-menu">
+                  {canEditEntries && trackSort === "custom" && !searching && (
+                    <>
+                      <TrackMenuItem
+                        role="menuitem"
+                        label="Move up"
+                        icon="up"
+                        disabled={editingBusy || batchBusy || index === 0}
+                        onClick={() => {
+                          void runTrackAction(async () => {
+                            const targets = menuSongs(song, index).map((track) => track.playlistItemId).filter(Boolean);
+                            if (!targets.length) return;
+                            const positions = targets.map((itemId) => songs.findIndex((track) => track.playlistItemId === itemId)).filter((pos) => pos >= 0);
+                            const target = Math.max(0, Math.min(...positions) - 1);
+                            await reorderEntries(targets, target);
+                          });
+                        }}
+                      />
+                      <TrackMenuItem
+                        role="menuitem"
+                        label="Move down"
+                        icon="down"
+                        disabled={editingBusy || batchBusy || index >= songs.length - 1}
+                        onClick={() => {
+                          void runTrackAction(async () => {
+                            const targets = menuSongs(song, index).map((track) => track.playlistItemId).filter(Boolean);
+                            if (!targets.length) return;
+                            const positions = targets.map((itemId) => songs.findIndex((track) => track.playlistItemId === itemId)).filter((pos) => pos >= 0);
+                            const target = Math.min(songs.length, Math.max(...positions) + 2);
+                            await reorderEntries(targets, target);
+                          });
+                        }}
+                      />
+                    </>
+                  )}
                   <TrackMenuItem role="menuitem" label="Remove from Playlist" icon="remove" className="playlist-track-remove" disabled={editingBusy || batchBusy} onClick={() => { void runTrackAction(async () => {
                       const tracks = menuSongs(song, index);
                       if (tracks.length > 1 && !window.confirm(`Remove ${tracks.length} tracks from this playlist?`)) return;

@@ -90,6 +90,54 @@ test("the progress thumb follows fractional playback positions and can still see
   }
 });
 
+test("progress scrubber skips rAF writes during active pointer drag and commits seek on release", () => {
+  const seek = jest.fn();
+  const readPlaybackPosition = jest.fn(() => 20);
+  let draw;
+  const schedule = jest.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { draw = callback; return 1; });
+  const cancel = jest.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  try {
+    usePlayer.mockReturnValue({
+      ...usePlayer(),
+      currentSong: { id: "one", title: "Song" },
+      currentTime: 20,
+      duration: 200,
+      isPlaying: true,
+      readPlaybackPosition,
+      seek,
+    });
+    render(<MemoryRouter><Player /></MemoryRouter>);
+    const progress = screen.getByRole("slider", { name: "Song progress" });
+    expect(progress.valueAsNumber).toBe(10);
+
+    fireEvent.pointerDown(progress);
+    fireEvent.change(progress, { target: { value: "65" } });
+    expect(seek).not.toHaveBeenCalled();
+
+    // Playback advances in the background; rAF must not overwrite the user's dragged position.
+    readPlaybackPosition.mockReturnValue(25);
+    draw();
+    expect(progress.valueAsNumber).toBe(65);
+    expect(seek).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(progress);
+    expect(seek).toHaveBeenCalledTimes(1);
+    expect(seek).toHaveBeenCalledWith(65);
+
+    // Cancelled drag restores live position without committing a seek.
+    seek.mockClear();
+    fireEvent.pointerDown(progress);
+    fireEvent.change(progress, { target: { value: "90" } });
+    readPlaybackPosition.mockReturnValue(40);
+    fireEvent.pointerCancel(progress);
+    expect(seek).not.toHaveBeenCalled();
+    expect(progress.valueAsNumber).toBe(20);
+  } finally {
+    schedule.mockRestore();
+    cancel.mockRestore();
+  }
+});
+
 test("the main player can toggle shuffle and repeat for a remote output", () => {
   const changeShuffleMode = jest.fn();
   const toggleShuffle = jest.fn();

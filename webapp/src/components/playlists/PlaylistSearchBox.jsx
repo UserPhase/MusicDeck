@@ -5,18 +5,21 @@ export default function PlaylistSearchBox({ label, placeholder = label, closeLab
   const field = useRef(null);
   const trigger = useRef(null);
   const input = useRef(null);
+  const valueRef = useRef(value);
+  valueRef.current = value;
   const close = () => { setOpen(false); onChange(""); trigger.current?.focus(); };
 
   useEffect(() => {
     if (!open || !dismissOnOutsideClick) return undefined;
+    // Only collapse an empty search box on outside clicks (in bubble phase) so
+    // tapping a filtered playlist or track never clears the query before activation.
     const dismiss = (event) => {
-      if (field.current?.contains(event.target)) return;
+      if (valueRef.current || field.current?.contains(event.target)) return;
       setOpen(false);
-      onChange("");
     };
-    document.addEventListener("click", dismiss, true);
-    return () => document.removeEventListener("click", dismiss, true);
-  }, [open, onChange, dismissOnOutsideClick]);
+    document.addEventListener("click", dismiss);
+    return () => document.removeEventListener("click", dismiss);
+  }, [open, dismissOnOutsideClick]);
 
   return <div className={open ? "playlist-track-search" : undefined} ref={field}>
     <button type="button" className="folder-sort-trigger playlist-search-trigger" ref={trigger}

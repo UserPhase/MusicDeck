@@ -5,6 +5,7 @@ import { getStarred, request } from "../api/musicdeck";
 import { deletePlaylist, getPlaylist, getPlaylists, getRecentlyPlayedPlaylists } from "../api/playlists";
 import { usePlayer } from "../context/PlayerContext";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
 import Playlists from "./Playlists";
 
 jest.mock("../api/playlists", () => ({
@@ -108,14 +109,111 @@ test("follows the playlist playback source and offers protected mobile row actio
 
   fireEvent.click(screen.getByRole("button", { name: "More options for Alpha" }));
   expect(screen.getByRole("menuitem", { name: "Edit details" })).toHaveAttribute("href", "/playlist/a");
-  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const confirm = jest.spyOn(window, "confirm");
   getPlaylists.mockResolvedValue([]);
   try {
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete playlist" }));
+    const dialog = screen.getByRole("dialog", { name: /Move “Alpha” to Trash\?/i });
+    expect(dialog).toBeInTheDocument();
+    expect(confirm).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Move to Trash" }));
     await waitFor(() => expect(alpha).not.toBeInTheDocument());
     expect(deletePlaylist).toHaveBeenCalledWith("a");
     expect(liked).toBeInTheDocument();
   } finally {
     confirm.mockRestore();
+  }
+});
+
+test("renders both the top button and bottom list row to create a playlist on mobile without affecting desktop", async () => {
+  const opened = jest.fn();
+  window.addEventListener("musicdeck:open-playlist-creator", opened);
+  try {
+    getPlaylists.mockResolvedValue([
+      { id: "a", name: "Alpha", songCount: 3 },
+      { id: "m", name: "Melatonin", songCount: 12 },
+    ]);
+
+    // Desktop layout does not render the mobile playlist list or bottom row.
+    useMediaQuery.mockReturnValue(false);
+    const { unmount } = render(<MemoryRouter><Playlists /></MemoryRouter>);
+    await screen.findByText("Melatonin");
+    expect(screen.queryByRole("list", { name: "Library playlists" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New playlist" })).not.toBeInTheDocument();
+    unmount();
+
+    // Mobile layout renders both the top "+ New playlist" button and the bottom "New playlist" row after the last playlist.
+    useMediaQuery.mockReturnValue(true);
+    render(<MemoryRouter><Playlists /></MemoryRouter>);
+    const list = screen.getByRole("list", { name: "Library playlists" });
+    await within(list).findByRole("link", { name: "Melatonin" });
+
+    const triggers = screen.getAllByRole("button", { name: "New playlist" });
+    expect(triggers).toHaveLength(2);
+    const [topButton, bottomRowButton] = triggers;
+    expect(list).not.toContainElement(topButton);
+    expect(list).toContainElement(bottomRowButton);
+
+    const items = within(list).getAllByRole("listitem");
+    expect(items[items.length - 1]).toContainElement(bottomRowButton);
+
+    // Bottom row remains last after sorting and filtering.
+    fireEvent.click(screen.getByRole("button", { name: "Sort playlists" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Z\u2013A" }));
+    const sortedItems = within(list).getAllByRole("listitem");
+    expect(sortedItems[sortedItems.length - 1]).toContainElement(bottomRowButton);
+
+    fireEvent.click(screen.getByRole("button", { name: "Search playlists" }));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Melatonin" } });
+    const filteredItems = within(list).getAllByRole("listitem");
+    expect(filteredItems[filteredItems.length - 1]).toContainElement(bottomRowButton);
+
+    // Both controls dispatch the shared playlist creator event with their trigger element.
+    fireEvent.click(topButton);
+    fireEvent.click(bottomRowButton);
+    expect(opened).toHaveBeenCalledTimes(2);
+    expect(opened.mock.calls[0][0].detail).toBe(topButton);
+    expect(opened.mock.calls[1][0].detail).toBe(bottomRowButton);
+  } finally {
+    window.removeEventListener("musicdeck:open-playlist-creator", opened);
+  }
+});
+
+test("keeps filtered mobile playlist search intact when clicking a result and opens Trash to restore deleted playlists", async () => {
+  useMediaQuery.mockReturnValue(true);
+  getPlaylists.mockResolvedValue([
+    { id: "a", name: "Alpha", songCount: 3 },
+    { id: "m", name: "Melatonin", songCount: 12 },
+  ]);
+  request.mockImplementation((url) => {
+    if (url === "/api/v1/playlists/trash") {
+      return Promise.resolve({
+        playlists: [{ id: "deleted-1", name: "Old Mix", deletedAt: new Date().toISOString(), trackCount: 5 }],
+      });
+    }
+    return Promise.resolve({ playlists: [] });
+  });
+  const executeSpy = jest.spyOn(playlistCommands, "execute").mockResolvedValue({});
+
+  try {
+    render(<MemoryRouter><Playlists /></MemoryRouter>);
+    await screen.findByRole("link", { name: "Melatonin" });
+
+    // Filter playlists and click the matching result — query must NOT clear on click.
+    fireEvent.click(screen.getByRole("button", { name: "Search playlists" }));
+    const searchbox = screen.getByRole("searchbox");
+    fireEvent.change(searchbox, { target: { value: "Melatonin" } });
+    const matchLink = screen.getByRole("link", { name: "Melatonin" });
+    fireEvent.click(matchLink);
+    expect(searchbox).toHaveValue("Melatonin");
+
+    // Open mobile Playlist Trash dialog and restore a deleted playlist.
+    fireEvent.click(screen.getByRole("button", { name: "Playlist Trash" }));
+    const trashDialog = await screen.findByRole("dialog", { name: "Playlist Trash" });
+    const restoreBtn = await within(trashDialog).findByRole("button", { name: "Restore Old Mix" });
+    fireEvent.click(restoreBtn);
+    await waitFor(() => expect(executeSpy).toHaveBeenCalledWith("deleted-1", { kind: "restore" }));
+  } finally {
+    executeSpy.mockRestore();
   }
 });

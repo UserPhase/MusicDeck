@@ -25,10 +25,15 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
 @androidx.annotation.OptIn(UnstableApi::class)
-internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gateway: Uri) {
+internal class AndroidPlaybackBridge(
+    private val host: AppCompatActivity,
+    private val gateway: Uri,
+    private val onDownloadsActiveChanged: (Boolean) -> Unit = {},
+) {
     companion object {
         private const val MAX_PLAYBACK_MESSAGE = 16_000_000
         private const val MAX_FILE_MESSAGE = 1_401_000
+        private const val MAX_DOWNLOAD_STATUS_MESSAGE = 4096
         private val messageId = Regex("""^\s*\{\s*"id"\s*:\s*(\d+)""")
     }
 
@@ -128,6 +133,46 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
             }
             prepare(data, small, reply)
         }
+        WebViewCompat.addWebMessageListener(view, "musicdeckAndroidDownloads", setOf(origin)) { _, message, _, mainFrame, _ ->
+            if (!mainFrame || closed || message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+            val data = message.data ?: return@addWebMessageListener
+            if (data.length > MAX_DOWNLOAD_STATUS_MESSAGE) return@addWebMessageListener
+            val payload = runCatching { JSONObject(data) }.getOrNull() ?: return@addWebMessageListener
+            handleDownloadStatus(payload)
+        }
+    }
+
+    private fun handleDownloadStatus(payload: JSONObject) {
+        val active = payload.optBoolean("active", false)
+        if (!active) {
+            stopBackgroundDownloads()
+            return
+        }
+        val remaining = payload.optInt("remainingCount", 0).coerceAtLeast(0)
+        val downloading = payload.optInt("downloadingCount", 0).coerceAtLeast(0)
+        val title = payload.optString("currentTitle").takeIf { it.isNotBlank() }
+        val received = payload.optLong("receivedBytes", 0L).coerceAtLeast(0L)
+        val total = if (payload.isNull("totalBytes")) null else payload.optLong("totalBytes", -1L).takeIf { it > 0L }
+        val progress = AndroidDownloadProgress(
+            active = true,
+            remainingCount = remaining,
+            downloadingCount = downloading,
+            currentTitle = title,
+            receivedBytes = received,
+            totalBytes = total,
+        )
+        requestMediaNotifications()
+        val started = MusicDeckDownloadService.update(appContext, gateway, progress) {
+            main.post {
+                if (!closed) onDownloadsActiveChanged(false)
+            }
+        }
+        onDownloadsActiveChanged(started)
+    }
+
+    private fun stopBackgroundDownloads() {
+        MusicDeckDownloadService.stop(appContext)
+        onDownloadsActiveChanged(false)
     }
 
     private fun oversized(data: String, reply: JavaScriptReplyProxy, message: String) {
@@ -391,6 +436,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
     private fun detachDocument() {
         ++documentGeneration
         detachRemote()
+        stopBackgroundDownloads()
         main.removeCallbacks(tick)
         target = null
         targetOwner = null
@@ -422,6 +468,7 @@ internal class AndroidPlaybackBridge(private val host: AppCompatActivity, gatewa
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidSession")
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidOffline")
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidRemote")
+            WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidDownloads")
         }
         view = null
     }

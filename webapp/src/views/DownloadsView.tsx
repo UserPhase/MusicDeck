@@ -14,6 +14,12 @@ import { downloadQualityLabel } from "../utils/deviceAudio";
 import ServerDownloads from "./ServerDownloads";
 import "../styles/downloads.css";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
+import {
+  ANDROID_APP_RESUMED_EVENT,
+  ANDROID_NETWORK_AVAILABLE_EVENT,
+  isInNetworkResumeGrace,
+  isTransientNetworkError,
+} from "../services/networkResume";
 
 type PlaylistChoice = { id: string; name: string };
 
@@ -59,9 +65,12 @@ export default function DownloadsView() {
     setChecking(true);
     void (async () => {
       const ids = new Set<string>();
+      const checkReadable = typeof engine.hasReadableTrack === "function"
+        ? (trackId: string) => engine.hasReadableTrack(trackId)
+        : async (trackId: string) => Boolean(await engine.readVerifiedTrack(trackId));
       for (const track of engine.getSnapshot().tracks) {
         if (cancelled) return;
-        if (await engine.readVerifiedTrack(track.track_id)) ids.add(track.track_id);
+        if (track.status === "verified" && await checkReadable(track.track_id)) ids.add(track.track_id);
       }
       if (!cancelled) { setVerified(ids); setChecking(false); }
     })().catch((reason) => { if (!cancelled) { setError(messageOf(reason)); setChecking(false); } });
@@ -70,14 +79,32 @@ export default function DownloadsView() {
   useEffect(() => {
     let disposed = false;
     const load = () => { void loadSettings().catch((reason) => { if (!disposed) setError(messageOf(reason)); }); };
+    const loadPlaylists = () => {
+      if (!isAuthenticated || !online) return;
+      void getPlaylists().then((items) => {
+        if (!disposed) {
+          setPlaylists(items.map((item: PlaylistChoice) => ({ id: String(item.id), name: item.name })));
+          setError((current) => (current.startsWith("Could not load playlist choices:") ? "" : current));
+        }
+      }).catch((reason) => {
+        if (disposed) return;
+        if (isTransientNetworkError(reason) && (isInNetworkResumeGrace() || navigator.onLine === false)) return;
+        setError(`Could not load playlist choices: ${messageOf(reason)}`);
+      });
+    };
     load();
+    loadPlaylists();
     window.addEventListener(AUTO_POLICIES_CHANGED, load);
     window.addEventListener("musicdeck:downloads-changed", load);
-    if (isAuthenticated && online) {
-      void getPlaylists().then((items) => { if (!disposed) setPlaylists(items.map((item: PlaylistChoice) => ({ id: String(item.id), name: item.name }))); })
-        .catch((reason) => { if (!disposed) setError(`Could not load playlist choices: ${messageOf(reason)}`); });
-    }
-    return () => { disposed = true; window.removeEventListener(AUTO_POLICIES_CHANGED, load); window.removeEventListener("musicdeck:downloads-changed", load); };
+    window.addEventListener(ANDROID_NETWORK_AVAILABLE_EVENT, loadPlaylists);
+    window.addEventListener(ANDROID_APP_RESUMED_EVENT, loadPlaylists);
+    return () => {
+      disposed = true;
+      window.removeEventListener(AUTO_POLICIES_CHANGED, load);
+      window.removeEventListener("musicdeck:downloads-changed", load);
+      window.removeEventListener(ANDROID_NETWORK_AVAILABLE_EVENT, loadPlaylists);
+      window.removeEventListener(ANDROID_APP_RESUMED_EVENT, loadPlaylists);
+    };
   }, [loadSettings, isAuthenticated, online]);
 
   const tracks = useMemo(() => snapshot.tracks.filter((track) => verified.has(track.track_id) && track.status === "verified"), [snapshot.tracks, verified]);
@@ -164,8 +191,8 @@ export default function DownloadsView() {
 
     {snapshot.jobs.length > 0 && <section className="downloads-queue" aria-label="Download queue"><h2>Download queue <span>{snapshot.jobs.length}</span></h2>
       {snapshot.jobs.map((job) => <article key={job.key}><div><strong>{job.track.title || `Track ${job.track.id}`}</strong>
-        <p>{job.state === "failed" ? "Needs attention" : !online ? "Waiting for connection" : job.automatic && !permitsAutomaticDownload(unknownAllowed) ? "Waiting for Wi-Fi or an unmetered connection" : job.state === "downloading" ? "Downloading" : "Queued"} · {formatStorageSize(job.received)}{job.total ? ` / ${formatStorageSize(job.total)}` : ""}</p>
-        {job.error && <p className="downloads-error">{job.error}</p>}
+        <p>{job.state === "failed" ? "Needs attention" : !online ? "Waiting for connection" : job.automatic && !permitsAutomaticDownload(unknownAllowed) ? "Waiting for Wi-Fi or an unmetered connection" : job.state === "downloading" ? "Downloading" : job.attempts > 0 ? "Reconnecting…" : "Queued"} · {formatStorageSize(job.received)}{job.total ? ` / ${formatStorageSize(job.total)}` : ""}</p>
+        {job.state === "failed" && job.error && <p className="downloads-error">{job.error}</p>}
         {job.total != null && <progress value={job.received} max={job.total} aria-label={`Download progress for ${job.track.title || job.track.id}`} />}</div>
         {job.state === "failed" && <button type="button" disabled={busy || !isAuthenticated} onClick={() => { void action(() => engine.enqueueDownload(job.track, job.quality)); }}>Retry</button>}
         <button type="button" disabled={busy} onClick={() => { void action(() => engine.cancelDownload(String(job.track.id))); }}>Cancel</button></article>)}
@@ -191,7 +218,15 @@ export default function DownloadsView() {
       const available = collection.trackIds.map((id) => byId.get(id)).filter((item): item is OfflineManifest => Boolean(item));
       return <article key={collection.key}><span className="downloads-eyebrow">{collection.kind.toUpperCase()}</span><h2>{collection.name}</h2>
         <p>{available.length} / {collection.trackIds.length} tracks verified · {available.length === collection.trackIds.length && available.length ? "Available offline" : "Partially downloaded"}</p>
-        <button type="button" disabled={busy || checking || !available.length} onClick={() => play(available)}>▶ Play saved tracks</button></article>;
+        <div className="downloads-collection-actions">
+          <button type="button" disabled={busy || checking || !available.length} onClick={() => play(available)}>▶ Play saved tracks</button>
+          <button type="button" disabled={busy} onClick={() => {
+            const remove = typeof engine.removeCollection === "function"
+              ? () => engine.removeCollection(collection.kind, collection.id)
+              : () => engine.purgeDownloadedTracks(collection.trackIds);
+            void action(remove, `Removed ${collection.name} from downloads.`);
+          }}>Remove</button>
+        </div></article>;
     })}{!collections.length && <p>No saved {tab} yet. Download a collection from its page.</p>}</div>}
     {snapshot.tracks.some((track) => track.status !== "verified") && <section aria-label="Damaged downloads"><h2>Files needing attention</h2>
       {snapshot.tracks.filter((track) => track.status !== "verified").map((track) => <article className="downloads-damaged" key={track.key}><span>{track.track.title || track.track_id} · {track.status}</span>

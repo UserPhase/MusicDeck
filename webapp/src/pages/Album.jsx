@@ -26,7 +26,8 @@ import AlbumEditionPicker from "../components/AlbumEditionPicker";
 import { useServerDeletion } from "../context/ServerDeletionContext";
 import { usePrivacy } from "../context/PrivacyContext";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
-import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId } from "../utils/idResolver";
+import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import { toAlbumRouteIdFromApiId, toArtistRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
 
 
 import {
@@ -93,6 +94,34 @@ function Album({ albumId, backTo = "/library" } = {}) {
 
     if (external && !canMetadata) return () => { cancelled = true; };
 
+    function buildOfflineAlbumFallback() {
+      const snapshot = offlineDownloadEngine.getSnapshot();
+      const matched = (snapshot.tracks || [])
+        .filter((manifest) => manifest.status === "verified" && toTrackAlbumRouteId(manifest.track) === id)
+        .map((manifest) => ({
+          ...manifest.track,
+          id: manifest.track_id,
+          offlineOnly: true,
+          isDownloaded: true,
+          availability: { libraryAvailable: true },
+          source: { kind: "library" },
+        }));
+      if (!matched.length) return null;
+      const collection = (snapshot.collections || []).find(
+        (item) => item.kind === "album" && toAlbumRouteIdFromApiId(item.id) === id,
+      );
+      const first = matched[0];
+      return {
+        id,
+        name: collection?.name || first.album || "Downloaded album",
+        artist: first.artist || "Unknown artist",
+        artistId: first.artistId || null,
+        coverArt: first.coverArt || null,
+        song: matched,
+        offlineOnly: true,
+      };
+    }
+
     async function loadAlbum() {
 
       try {
@@ -101,6 +130,13 @@ function Album({ albumId, backTo = "/library" } = {}) {
         setError(null);
         setAlbum(null);
 
+        if (navigator.onLine === false) {
+          const offlineAlbum = buildOfflineAlbumFallback();
+          if (offlineAlbum) {
+            if (!cancelled) setAlbum(offlineAlbum);
+            return;
+          }
+        }
 
         const data =
           await getAlbum(id);
@@ -111,6 +147,11 @@ function Album({ albumId, backTo = "/library" } = {}) {
         }
 
       } catch (err) {
+        const offlineAlbum = buildOfflineAlbumFallback();
+        if (offlineAlbum) {
+          if (!cancelled) setAlbum(offlineAlbum);
+          return;
+        }
 
         console.error(
           "Could not load album:",

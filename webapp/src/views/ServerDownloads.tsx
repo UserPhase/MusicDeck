@@ -3,6 +3,12 @@ import { useVisualActivity } from "../hooks/useVisualActivity";
 import { cancelAcquisition, getAcquisitions, retryAcquisition } from "../api/musicdeck";
 import { downloadPhaseLabels } from "../services/downloadStatus";
 import { formatStorageSize } from "../utils/browserCache";
+import {
+  ANDROID_APP_RESUMED_EVENT,
+  ANDROID_NETWORK_AVAILABLE_EVENT,
+  isInNetworkResumeGrace,
+  isTransientNetworkError,
+} from "../services/networkResume";
 
 const statusLabels = {
   queued: "Queued", discovering: "Finding a source", downloading: "Downloading",
@@ -116,23 +122,55 @@ export default function ServerDownloads({ online }: { online: boolean }) {
   useEffect(() => {
     if (!online || !visualActive) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let consecutiveFailures = 0;
+    let inFlight = false;
     async function refresh() {
+      if (inFlight || controller.signal.aborted) return;
+      inFlight = true;
+      clearTimeout(timer);
+      timer = undefined;
       let delay = 8000;
       try {
         const next: ServerJob[] = await getAcquisitions({ ownOnly: true, signal: controller.signal });
         if (controller.signal.aborted) return;
         if (!Array.isArray(next)) throw new Error("Invalid server download list");
+        consecutiveFailures = 0;
         setJobs(next);
         setError(false);
         if (next.some(isActive)) delay = 2000;
-      } catch {
-        if (!controller.signal.aborted) setError(true);
+      } catch (failure) {
+        if (!controller.signal.aborted) {
+          consecutiveFailures += 1;
+          const graceRetry = consecutiveFailures === 1 && isTransientNetworkError(failure) && isInNetworkResumeGrace();
+          if (graceRetry) {
+            delay = 1000;
+          } else {
+            setError(true);
+            delay = Math.min(8000, 1500 * consecutiveFailures);
+          }
+        }
+      } finally {
+        inFlight = false;
       }
       if (!controller.signal.aborted) timer = setTimeout(refresh, delay);
     }
+    const triggerRefresh = () => {
+      if (!inFlight && !controller.signal.aborted) {
+        clearTimeout(timer);
+        timer = undefined;
+        void refresh();
+      }
+    };
+    window.addEventListener(ANDROID_NETWORK_AVAILABLE_EVENT, triggerRefresh);
+    window.addEventListener(ANDROID_APP_RESUMED_EVENT, triggerRefresh);
     void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      window.removeEventListener(ANDROID_NETWORK_AVAILABLE_EVENT, triggerRefresh);
+      window.removeEventListener(ANDROID_APP_RESUMED_EVENT, triggerRefresh);
+    };
   }, [online, revision, visualActive]);
 
   function updateJob(job: ServerJob) {

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
@@ -14,6 +15,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.RequiresApi
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
   companion object {
@@ -23,12 +26,32 @@ class MainActivity : TauriActivity() {
 
   private var launcher: WebView? = null
   private var launcherRendererGone = false
+  private var systemInsets = AndroidSystemInsets()
   internal var cancelGatewayCheck: (() -> Unit)? = null
   private val ui = Handler(Looper.getMainLooper())
   override val handleBackNavigation = true
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    val root = findViewById<View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(root) { _, windowInsets ->
+      val bars = windowInsets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+      )
+      val next = AndroidSystemInsets.fromPixels(
+        topPx = bars.top,
+        rightPx = bars.right,
+        bottomPx = bars.bottom,
+        leftPx = bars.left,
+        density = resources.displayMetrics.density,
+      )
+      if (next != systemInsets) {
+        systemInsets = next
+        pushSystemInsets()
+      }
+      windowInsets
+    }
+    ViewCompat.requestApplyInsets(root)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -52,6 +75,8 @@ class MainActivity : TauriActivity() {
     ui.post {
       if (isDestroyed || isFinishing || launcher !== webView) return@post
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) isolateLauncherRenderer(webView)
+      pushSystemInsets(webView)
+      ViewCompat.requestApplyInsets(findViewById<View>(android.R.id.content))
       showServerSetup(webView, intent)
     }
   }
@@ -68,7 +93,10 @@ class MainActivity : TauriActivity() {
         cancelGatewayCheck?.invoke()
         wry.onPageStarted(view, url, favicon)
       }
-      override fun onPageFinished(view: WebView, url: String) = wry.onPageFinished(view, url)
+      override fun onPageFinished(view: WebView, url: String) {
+        wry.onPageFinished(view, url)
+        pushSystemInsets(view)
+      }
       override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) = wry.onReceivedError(view, request, error)
 
       override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -88,6 +116,11 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     restoreLauncherIfNeeded()
+    pushSystemInsets()
+  }
+
+  private fun pushSystemInsets(target: WebView? = launcher) {
+    target?.evaluateJavascript(systemInsets.cssUpdateScript(), null)
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {

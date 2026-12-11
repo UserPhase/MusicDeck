@@ -24,6 +24,8 @@ const paths = {
   new: "M10 4v12M4 10h12",
   browse: "M8.5 14a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11ZM13 13l4 4",
   pin: "m12 3 5 5-3 1-2 2v4l-3-3-4 4m4-4-3-3h4l2-2z",
+  up: "M10 15V5m-4 4 4-4 4 4",
+  down: "M10 5v10m-4-4 4 4 4-4",
 };
 
 export type TrackMenuIconName = keyof typeof paths;

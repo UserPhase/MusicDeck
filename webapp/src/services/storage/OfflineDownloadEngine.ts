@@ -6,6 +6,12 @@ import {
   desktopOfflineLocation, readDesktopOfflineFile, removeDesktopOfflineFile, writeDesktopOfflineFile,
   type DesktopOfflineFile,
 } from "./desktopOfflineFiles";
+import {
+  ANDROID_APP_RESUMED_EVENT,
+  ANDROID_NETWORK_AVAILABLE_EVENT,
+  isInNetworkResumeGrace,
+  isTransientNetworkError,
+} from "../networkResume";
 
 export interface DownloadTrack {
   id: string | number;
@@ -60,26 +66,54 @@ export interface StorageBoundary { mode: "web" | "desktop"; usage: number | null
 const EMPTY: DownloadSnapshot = { tracks: [], jobs: [], collections: [], error: null };
 const MAX_TRACK_BYTES = 512 * 1024 * 1024;
 const LEASE_MS = 90_000;
-const CHECKPOINT_BYTES = 4 * 1024 * 1024;
+const CHECKPOINT_BYTES = 1 * 1024 * 1024;
+const CHECKPOINT_INTERVAL_MS = 2_500;
+const RESUME_STALL_WATCHDOG_MS = 3_000;
+const ANDROID_BRIDGE_THROTTLE_MS = 500;
 export const DOWNLOADS_CHANGED = "musicdeck:downloads-changed";
 export const AUTO_SYNC_TAG = "musicdeck-auto-downloads";
 const isOffline = () => navigator.onLine === false;
 export const messageOf = (error: unknown): string => {
   if (error instanceof DOMException && error.name === "QuotaExceededError") return "Browser storage is full. Remove downloads or free device space, then retry.";
+  if (error instanceof TypeError) return "Network connection was interrupted. Check your connection and retry.";
+  if (error instanceof Error && /^(?:Failed to fetch|network error|Load failed|NetworkError\b)/i.test(error.message.trim())) {
+    return "Network connection was interrupted. Check your connection and retry.";
+  }
   return error instanceof Error ? error.message : "Offline storage could not complete the operation.";
 };
+
+type AndroidDownloadBridgePort = { postMessage(message: string): void };
+function androidDownloadsBridge(): AndroidDownloadBridgePort | undefined {
+  if (typeof window === "undefined") return undefined;
+  const bridge = (window as Window & { musicdeckAndroidDownloads?: AndroidDownloadBridgePort }).musicdeckAndroidDownloads;
+  return typeof bridge?.postMessage === "function" ? bridge : undefined;
+}
 export async function checksumBlob(blob: Blob): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error("Integrity verification requires HTTPS or localhost.");
   const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 type Connection = EventTarget & { type?: string; saveData?: boolean; metered?: boolean };
+export interface AndroidNetworkState {
+  metered?: boolean;
+  type?: "wifi" | "ethernet" | "cellular" | "other" | "none" | string;
+}
+export const ANDROID_NETWORK_CHANGED_EVENT = "musicdeck:android-network-changed";
+export function androidNetworkState(): AndroidNetworkState | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as Window & { __musicdeckAndroidNetwork?: AndroidNetworkState }).__musicdeckAndroidNetwork;
+}
 export function networkConnection(): Connection | undefined {
   return (navigator as Navigator & { connection?: Connection }).connection;
 }
 /** effectiveType describes speed, not billing. Unknown cost is never assumed unmetered. */
 export function permitsAutomaticDownload(allowUnknown = false): boolean {
   if (navigator.onLine === false) return false;
+  const androidNet = androidNetworkState();
+  if (androidNet) {
+    if (androidNet.metered === true || androidNet.type === "cellular" || androidNet.type === "none") return false;
+    if (androidNet.metered === false || androidNet.type === "wifi" || androidNet.type === "ethernet") return true;
+  }
   const connection = networkConnection();
   if (connection?.saveData || connection?.metered || connection?.type === "cellular") return false;
   return connection?.type === "wifi" || connection?.type === "ethernet" || connection?.metered === false || allowUnknown;
@@ -126,23 +160,193 @@ export class OfflineDownloadEngine {
   private snapshot = EMPTY;
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
+  private abortReasons = new Map<string, "cancelled" | "timeout" | "resume-stall">();
+  private activeTransfers = new Map<string, { lastProgressAt: number; stallTimer: ReturnType<typeof setTimeout> | null }>();
   private urls = new Map<string, { url: string; checksum: string }>();
   private channel: BroadcastChannel | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private automaticAllowed: () => boolean = () => permitsAutomaticDownload();
   private refreshId = 0;
+  private lifecycleAttached = false;
+  private androidBridgeActive = false;
+  private androidBridgeLastSentAt = 0;
+  private androidBridgeLastKey = "";
   getOwner = (): string | null => this.owner;
   getSnapshot = (): DownloadSnapshot => this.snapshot;
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
 
+  private abortController(key: string, reason: "cancelled" | "timeout" | "resume-stall"): void {
+    const controller = this.controllers.get(key);
+    if (!controller || controller.signal.aborted) return;
+    this.abortReasons.set(key, reason);
+    controller.abort();
+  }
+
+  private clearStallTimer(key: string): void {
+    const entry = this.activeTransfers.get(key);
+    if (entry?.stallTimer) {
+      clearTimeout(entry.stallTimer);
+      entry.stallTimer = null;
+    }
+  }
+
+  private handleOffline = (): void => {
+    this.syncAndroidDownloadBridge(null, true);
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      this.handleNetworkResume();
+    }
+  };
+
+  private handleNetworkResume = (): void => {
+    void this.resumePendingDownloads();
+  };
+
+  private handleAndroidNetworkChange = (): void => {
+    this.listeners.forEach((listener) => listener());
+    if (this.automaticAllowed()) {
+      void this.resumePendingDownloads();
+    }
+  };
+
+  private attachLifecycleListeners(): void {
+    if (this.lifecycleAttached || typeof window === "undefined") return;
+    this.lifecycleAttached = true;
+    window.addEventListener("online", this.handleNetworkResume);
+    window.addEventListener("offline", this.handleOffline);
+    window.addEventListener(ANDROID_NETWORK_AVAILABLE_EVENT, this.handleNetworkResume);
+    window.addEventListener(ANDROID_NETWORK_CHANGED_EVENT, this.handleAndroidNetworkChange);
+    window.addEventListener(ANDROID_APP_RESUMED_EVENT, this.handleNetworkResume);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private detachLifecycleListeners(): void {
+    if (!this.lifecycleAttached || typeof window === "undefined") return;
+    this.lifecycleAttached = false;
+    window.removeEventListener("online", this.handleNetworkResume);
+    window.removeEventListener("offline", this.handleOffline);
+    window.removeEventListener(ANDROID_NETWORK_AVAILABLE_EVENT, this.handleNetworkResume);
+    window.removeEventListener(ANDROID_NETWORK_CHANGED_EVENT, this.handleAndroidNetworkChange);
+    window.removeEventListener(ANDROID_APP_RESUMED_EVENT, this.handleNetworkResume);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private syncAndroidDownloadBridge(
+    liveProgress?: { receivedBytes: number; totalBytes: number | null; currentTitle?: string } | null,
+    force = false,
+  ): void {
+    const bridge = androidDownloadsBridge();
+    if (!bridge) return;
+    const eligible = this.snapshot.jobs.filter((job) => job.state !== "failed" && (!job.automatic || this.automaticAllowed()));
+    const active = Boolean(this.owner && this.networkEnabled && !isOffline() && (this.controllers.size > 0 || eligible.length > 0));
+    if (!active) {
+      if (this.androidBridgeActive || force) {
+        this.androidBridgeActive = false;
+        this.androidBridgeLastKey = "";
+        this.androidBridgeLastSentAt = Date.now();
+        try { bridge.postMessage(JSON.stringify({ active: false })); } catch { /* Ignore detached bridge. */ }
+      }
+      return;
+    }
+    const current = eligible.find((job) => job.state === "downloading") ?? eligible[0];
+    const remainingCount = Math.max(eligible.length, this.controllers.size);
+    const downloadingCount = Math.max(
+      eligible.filter((job) => job.state === "downloading").length,
+      this.controllers.size,
+    );
+    const currentTitle = liveProgress?.currentTitle ?? current?.track?.title ?? undefined;
+    const receivedBytes = liveProgress?.receivedBytes ?? current?.received ?? 0;
+    const totalBytes = liveProgress ? liveProgress.totalBytes : (current?.total ?? null);
+    const key = `${remainingCount}|${downloadingCount}|${currentTitle ?? ""}`;
+    const now = Date.now();
+    if (!force && this.androidBridgeActive && key === this.androidBridgeLastKey &&
+        now - this.androidBridgeLastSentAt < ANDROID_BRIDGE_THROTTLE_MS) {
+      return;
+    }
+    this.androidBridgeActive = true;
+    this.androidBridgeLastKey = key;
+    this.androidBridgeLastSentAt = now;
+    try {
+      bridge.postMessage(JSON.stringify({
+        active: true,
+        remainingCount,
+        downloadingCount,
+        currentTitle,
+        receivedBytes,
+        totalBytes,
+      }));
+    } catch { /* Ignore detached bridge. */ }
+  }
+
+  private async releasePendingDelays(owner: string, reclaimOrphanedLeases: boolean): Promise<boolean> {
+    return downloadTransaction<boolean>(["queue"], "readwrite", (tx, done) => {
+      const store = tx.objectStore("queue");
+      const request = store.index("owner").openCursor(owner);
+      let updated = false;
+      done(false);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) { done(updated); return; }
+        const job: DownloadJob = cursor.value;
+        if (job.state === "queued" && (job.retryAt > 0 || job.error)) {
+          cursor.update({ ...job, retryAt: 0, error: undefined });
+          updated = true;
+        } else if (reclaimOrphanedLeases && job.state === "downloading" && !this.controllers.has(job.key)) {
+          cursor.update({ ...job, state: "queued", leaseUntil: 0, retryAt: 0, error: undefined });
+          updated = true;
+        }
+        cursor.continue();
+      };
+    });
+  }
+
+  async resumePendingDownloads(stallWatchdogMs = RESUME_STALL_WATCHDOG_MS): Promise<void> {
+    const owner = this.owner;
+    const epoch = this.epoch;
+    if (!owner || !this.networkEnabled || isOffline()) return;
+    const resumedAt = Date.now();
+    for (const [key, entry] of this.activeTransfers.entries()) {
+      this.clearStallTimer(key);
+      entry.stallTimer = setTimeout(() => {
+        const current = this.activeTransfers.get(key);
+        if (current && current.lastProgressAt < resumedAt) {
+          this.abortController(key, "resume-stall");
+        }
+      }, stallWatchdogMs);
+    }
+    try {
+      const updated = await this.releasePendingDelays(owner, isAndroidTauriRuntime());
+      if (epoch !== this.epoch || owner !== this.owner) return;
+      if (updated) await this.refresh();
+    } catch {
+      // Fall through and still attempt to wake the queue processor.
+    }
+    if (epoch === this.epoch && owner === this.owner) {
+      if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+      this.kick();
+    }
+  }
+
   async activate(owner: string | null, networkEnabled = true, broadcastIdentity = true): Promise<void> {
     if (this.owner === owner && this.networkEnabled === networkEnabled) return;
     this.epoch++;
-    this.controllers.forEach((controller) => controller.abort());
+    for (const key of Array.from(this.controllers.keys())) {
+      this.clearStallTimer(key);
+      this.abortController(key, "cancelled");
+    }
     this.urls.forEach(({ url }) => URL.revokeObjectURL(url)); this.urls.clear();
     this.owner = owner; this.networkEnabled = networkEnabled;
-    if (this.timer) clearTimeout(this.timer);
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    if (owner && networkEnabled) this.attachLifecycleListeners();
+    else this.detachLifecycleListeners();
     this.publish(EMPTY);
+    this.syncAndroidDownloadBridge(null, true);
     if (!this.channel && typeof BroadcastChannel !== "undefined") {
       this.channel = new BroadcastChannel(DOWNLOADS_CHANGED);
       this.channel.onmessage = (event) => {
@@ -155,6 +359,9 @@ export class OfflineDownloadEngine {
       };
     }
     if (broadcastIdentity && (networkEnabled || owner === null)) this.channel?.postMessage({ type: "owner-change", owner });
+    if (owner && networkEnabled && isAndroidTauriRuntime()) {
+      await this.releasePendingDelays(owner, true).catch(() => false);
+    }
     await this.refresh();
     if (owner && isDesktopRuntime()) void finishDesktopRemovals(owner).catch(() => undefined);
     if (networkEnabled) this.kick();
@@ -165,7 +372,11 @@ export class OfflineDownloadEngine {
     if (!this.owner) throw new Error("Sign in once on this device before saving offline music.");
     return this.owner;
   }
-  private publish(snapshot: DownloadSnapshot): void { this.snapshot = snapshot; this.listeners.forEach((listener) => listener()); }
+  private publish(snapshot: DownloadSnapshot): void {
+    this.snapshot = snapshot;
+    this.syncAndroidDownloadBridge();
+    this.listeners.forEach((listener) => listener());
+  }
   async refresh(): Promise<void> {
     const owner = this.owner, refresh = ++this.refreshId;
     if (!owner) { this.publish(EMPTY); return; }
@@ -247,7 +458,7 @@ export class OfflineDownloadEngine {
   /** Cancellation removes the persistent job first. A stale worker cannot commit it. */
   async cancelDownload(trackId: string): Promise<void> {
     const key = downloadKey(this.requireOwner(), trackId);
-    this.controllers.get(key)?.abort();
+    this.abortController(key, "cancelled");
     await downloadTransaction<void>(["queue"], "readwrite", (tx) => { tx.objectStore("queue").delete(key); });
     await this.changed();
   }
@@ -256,16 +467,45 @@ export class OfflineDownloadEngine {
   }
   async purgeDownloadedTracks(trackIds: readonly string[]): Promise<void> {
     const owner = this.requireOwner();
-    const ids = [...new Set(trackIds)];
+    const ids = [...new Set(trackIds.map(String))];
     const keys = ids.map((trackId) => downloadKey(owner, trackId));
     if (!keys.length) return;
-    for (const key of keys) this.controllers.get(key)?.abort();
-    await downloadTransaction<void>(["queue", "media", "manifest", "settings"], "readwrite", (tx) => {
+    for (const key of keys) this.abortController(key, "cancelled");
+    await downloadTransaction<void>(["queue", "media", "manifest", "collections", "settings"], "readwrite", (tx) => {
       for (const key of keys) {
         const media = tx.objectStore("media").get(key);
         media.onsuccess = () => queueDesktopRemoval(tx, media.result);
         for (const name of ["queue", "media", "manifest"]) tx.objectStore(name).delete(key);
       }
+      const remaining = new Set<string>();
+      let manifestsDone = false;
+      let jobsDone = false;
+      const pruneCollections = () => {
+        if (!manifestsDone || !jobsDone) return;
+        const colCursor = tx.objectStore("collections").index("owner").openCursor(owner);
+        colCursor.onsuccess = () => {
+          const cursor = colCursor.result;
+          if (!cursor) return;
+          const collection = cursor.value as OfflineCollection;
+          const hasActiveTrack = (collection.trackIds || []).some((id) => remaining.has(String(id)));
+          if (!hasActiveTrack) cursor.delete();
+          cursor.continue();
+        };
+      };
+      const manifestCursor = tx.objectStore("manifest").index("owner").openCursor(owner);
+      manifestCursor.onsuccess = () => {
+        const cursor = manifestCursor.result;
+        if (!cursor) { manifestsDone = true; pruneCollections(); return; }
+        remaining.add(String((cursor.value as OfflineManifest).track_id));
+        cursor.continue();
+      };
+      const jobCursor = tx.objectStore("queue").index("owner").openCursor(owner);
+      jobCursor.onsuccess = () => {
+        const cursor = jobCursor.result;
+        if (!cursor) { jobsDone = true; pruneCollections(); return; }
+        remaining.add(String((cursor.value as DownloadJob).track.id));
+        cursor.continue();
+      };
     });
     for (const key of keys) {
       const url = this.urls.get(key);
@@ -275,9 +515,21 @@ export class OfflineDownloadEngine {
     await this.changed(undefined, true, ids);
     if (isDesktopRuntime()) await finishDesktopRemovals(owner);
   }
+  async removeCollection(kind: OfflineCollection["kind"], id: string): Promise<void> {
+    const owner = this.requireOwner();
+    const key = downloadKey(owner, `${kind}:${id}`);
+    const existing = await readDownload<OfflineCollection>("collections", key);
+    if (existing?.trackIds?.length) {
+      await this.purgeDownloadedTracks(existing.trackIds);
+    }
+    await downloadTransaction<void>(["collections"], "readwrite", (tx) => {
+      tx.objectStore("collections").delete(key);
+    });
+    await this.changed(undefined, true);
+  }
   async purgeAll(): Promise<number> {
     const owner = this.requireOwner();
-    this.controllers.forEach((controller) => controller.abort());
+    for (const key of Array.from(this.controllers.keys())) this.abortController(key, "cancelled");
     const count = await downloadTransaction<number>(["queue", "media", "manifest", "collections", "settings"], "readwrite", (tx, done) => {
       const removed = { count: 0 };
       for (const name of ["queue", "media", "manifest", "collections"]) {
@@ -323,6 +575,31 @@ export class OfflineDownloadEngine {
       };
     });
     await this.changed(String(track.id));
+  }
+
+  /** Lightweight presence & header check used by DownloadsView on mount (avoids full SHA-256 re-hashing). */
+  async hasReadableTrack(trackId: string): Promise<boolean> {
+    const owner = this.owner;
+    if (!owner) return false;
+    const key = downloadKey(owner, trackId);
+    const { manifest, media } = await downloadTransaction<{ manifest?: OfflineManifest; media?: MediaRecord }>(["manifest", "media"], "readonly", (tx, done) => {
+      const result: { manifest?: OfflineManifest; media?: MediaRecord } = {};
+      const manifestReq = tx.objectStore("manifest").get(key), mediaReq = tx.objectStore("media").get(key);
+      manifestReq.onsuccess = () => { result.manifest = manifestReq.result; done(result); };
+      mediaReq.onsuccess = () => { result.media = mediaReq.result; done(result); };
+    });
+    if (!manifest || manifest.status !== "verified") return false;
+    if (media?.desktopFile) {
+      return Boolean(media.desktopFile.fileId && manifest.file_size > 0);
+    }
+    const blob = media?.blob;
+    if (!blob || !blob.size || blob.size !== manifest.file_size) return false;
+    try {
+      const probe = await blob.slice(0, Math.min(16, blob.size)).arrayBuffer();
+      return probe.byteLength > 0;
+    } catch {
+      return false;
+    }
   }
 
   async readVerifiedTrack(trackId: string): Promise<(OfflineManifest & { blob: Blob; trackId: string; size: number; artwork?: Blob }) | null> {
@@ -412,25 +689,66 @@ export class OfflineDownloadEngine {
         request.onsuccess = () => {
           const current: DownloadJob | undefined = request.result;
           if (!current || current.state === "failed" || Math.max(current.retryAt, current.leaseUntil) > Date.now()) return;
-          const claimed: DownloadJob = { ...current, state: "downloading", token: typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")}`, leaseUntil: Date.now() + LEASE_MS };
+          const claimed: DownloadJob = {
+            ...current,
+            state: "downloading",
+            error: undefined,
+            token: typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")}`,
+            leaseUntil: Date.now() + LEASE_MS,
+          };
           store.put(claimed); done(claimed);
         };
       });
       if (!job) continue;
-      const controller = new AbortController(); this.controllers.set(job.key, controller);
+      const controller = new AbortController();
+      this.controllers.set(job.key, controller);
+      this.abortReasons.delete(job.key);
+      this.activeTransfers.set(job.key, { lastProgressAt: Date.now(), stallTimer: null });
       await this.refresh(); this.channel?.postMessage({ owner });
+      this.syncAndroidDownloadBridge({
+        receivedBytes: job.received,
+        totalBytes: job.total,
+        currentTitle: job.track.title,
+      }, true);
       try { await this.download(job, controller); }
       catch (error) {
-        const cancelled = controller.signal.aborted && epoch !== this.epoch;
+        const abortReason = this.abortReasons.get(job.key);
+        const cancelled = abortReason === "cancelled" || (controller.signal.aborted && epoch !== this.epoch);
+        const resumeStall = abortReason === "resume-stall";
+        const timeoutStall = abortReason === "timeout";
         const quotaError = error instanceof Error && ["QuotaExceededError", "NS_ERROR_DOM_QUOTA_REACHED"].includes(error.name);
         if (quotaError) { job.partial = undefined; job.received = 0; job.validator = undefined; }
-        const attempts = quotaError ? 4 : job.attempts + (cancelled || isOffline() ? 0 : 1);
-        const retryAt = Date.now() + Math.min(60_000, 2000 * 2 ** attempts);
-        await this.updateClaim(job, { ...job, attempts, retryAt, leaseUntil: 0,
-          state: attempts >= 4 ? "failed" : "queued", error: messageOf(error) });
-        if (attempts < 4) nextWake = Math.min(nextWake, retryAt);
-      } finally { this.controllers.delete(job.key); await this.changed(String(job.track.id)); }
+        const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+        const transient = resumeStall || timeoutStall || isTransientNetworkError(error) ||
+          (error instanceof Error && /Download interrupted before the complete audio file arrived/i.test(error.message));
+        const preserveAttempt = cancelled || resumeStall || isOffline() ||
+          (transient && (hidden || isInNetworkResumeGrace()));
+        const attempts = quotaError ? 4 : job.attempts + (preserveAttempt ? 0 : 1);
+        const failed = attempts >= 4;
+        const retryDelay = resumeStall
+          ? 250
+          : transient && isInNetworkResumeGrace()
+            ? 1_000
+            : Math.min(60_000, 2000 * 2 ** attempts);
+        const retryAt = failed ? 0 : Date.now() + retryDelay;
+        await this.updateClaim(job, {
+          ...job,
+          attempts,
+          retryAt,
+          leaseUntil: 0,
+          state: failed ? "failed" : "queued",
+          error: failed ? messageOf(error) : undefined,
+        });
+        if (!failed) nextWake = Math.min(nextWake, retryAt);
+      } finally {
+        this.clearStallTimer(job.key);
+        this.activeTransfers.delete(job.key);
+        this.abortReasons.delete(job.key);
+        this.controllers.delete(job.key);
+        await this.changed(String(job.track.id));
+      }
     }
+    this.syncAndroidDownloadBridge(null, true);
     if (Number.isFinite(nextWake) && epoch === this.epoch) {
       if (this.timer) clearTimeout(this.timer);
       this.timer = setTimeout(this.kick, Math.max(250, nextWake - Date.now()));
@@ -445,7 +763,12 @@ export class OfflineDownloadEngine {
   private async download(job: DownloadJob, controller: AbortController): Promise<void> {
     const signal = controller.signal;
     const assertActive = () => {
-      if (signal.aborted || job.owner !== this.owner) throw new DOMException("Download cancelled.", "AbortError");
+      if (signal.aborted || job.owner !== this.owner) {
+        const reason = this.abortReasons.get(job.key);
+        if (reason === "resume-stall") throw new Error("Connection resumed; reconnecting download.");
+        if (reason === "timeout") throw new Error("Download timed out; reconnecting.");
+        throw new DOMException("Download cancelled.", "AbortError");
+      }
       if (job.automatic && !this.automaticAllowed()) throw new Error("Auto-download paused until an unmetered connection is available.");
     };
     assertActive();
@@ -453,8 +776,8 @@ export class OfflineDownloadEngine {
     let blob = job.partial && job.validator ? job.partial : new Blob();
     const headers: Record<string, string> = {};
     if (blob.size) { headers.Range = `bytes=${blob.size}-`; headers["If-Range"] = job.validator!; }
-    const resetTimeout = () => { clearTimeout(timeout); timeout = setTimeout(() => controller.abort(), 45_000); };
-    let timeout = setTimeout(() => controller.abort(), 45_000);
+    const resetTimeout = () => { clearTimeout(timeout); timeout = setTimeout(() => this.abortController(job.key, "timeout"), 45_000); };
+    let timeout = setTimeout(() => this.abortController(job.key, "timeout"), 45_000);
     try {
       const url = getDeviceDownloadUrl(job.track.id, job.quality);
       if (!url) throw new Error("This track has no downloadable stream.");
@@ -474,7 +797,7 @@ export class OfflineDownloadEngine {
         const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") || "");
         if (!range || Number(range[1]) !== blob.size || Number(range[2]) < Number(range[1]) || Number(range[2]) >= Number(range[3]) ||
           (job.validator?.startsWith('"') && response.headers.get("etag") && response.headers.get("etag") !== job.validator)) {
-          job.partial = undefined; job.validator = undefined; throw new Error("The server returned an invalid resume range. Retrying from the beginning.");
+          job.partial = undefined; job.validator = undefined; job.received = 0; throw new Error("The server returned an invalid resume range. Retrying from the beginning.");
         }
         total = Number(range[3]);
       } else {
@@ -488,13 +811,29 @@ export class OfflineDownloadEngine {
       job.validator = etag && !etag.startsWith("W/") ? etag : response.headers.get("last-modified") || undefined;
       job.contentType = type; job.total = total;
       let chunks: BlobPart[] = [], buffered = 0, lastCheckpoint = Date.now();
+      const flushChunksToJob = () => {
+        if (!buffered) return;
+        if (blob.size + buffered > MAX_TRACK_BYTES || (total !== null && blob.size + buffered > total)) return;
+        blob = new Blob([blob, ...chunks], { type });
+        chunks = [];
+        buffered = 0;
+        if (job.validator) {
+          job.partial = blob;
+          job.received = blob.size;
+        }
+      };
       const checkpoint = async (force: boolean) => {
-        if (!force && buffered < CHECKPOINT_BYTES && Date.now() - lastCheckpoint < 5000) return;
+        if (!force && buffered < CHECKPOINT_BYTES && Date.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
         blob = new Blob([blob, ...chunks], { type }); chunks = []; buffered = 0;
-        Object.assign(job, { partial: blob, received: blob.size, leaseUntil: Date.now() + LEASE_MS });
+        Object.assign(job, { partial: job.validator ? blob : undefined, received: blob.size, leaseUntil: Date.now() + LEASE_MS });
         assertActive();
         if (!await this.updateClaim(job, job)) throw new DOMException("Download cancelled in another tab.", "AbortError");
         lastCheckpoint = Date.now(); await this.refresh(); this.channel?.postMessage({ owner: job.owner });
+        this.syncAndroidDownloadBridge({
+          receivedBytes: blob.size,
+          totalBytes: total,
+          currentTitle: job.track.title,
+        });
       };
       const reader = response.body?.getReader();
       try {
@@ -503,7 +842,20 @@ export class OfflineDownloadEngine {
             assertActive(); resetTimeout();
             const { done, value } = await reader.read();
             if (done) break;
-            if (value) { chunks.push(value as Uint8Array<ArrayBuffer>); buffered += value.byteLength; }
+            if (value) {
+              chunks.push(value as Uint8Array<ArrayBuffer>);
+              buffered += value.byteLength;
+              const transfer = this.activeTransfers.get(job.key);
+              if (transfer) {
+                transfer.lastProgressAt = Date.now();
+                this.clearStallTimer(job.key);
+              }
+              this.syncAndroidDownloadBridge({
+                receivedBytes: blob.size + buffered,
+                totalBytes: total,
+                currentTitle: job.track.title,
+              });
+            }
             if (blob.size + buffered > MAX_TRACK_BYTES || (total !== null && blob.size + buffered > total)) {
               job.attempts = 4; throw new Error("Audio size exceeded the declared or supported download size.");
             }
@@ -511,6 +863,14 @@ export class OfflineDownloadEngine {
           }
         } else { const body = await response.blob(); chunks.push(body); buffered += body.size; }
         await checkpoint(true);
+      } catch (streamError) {
+        // Preserve already-received validated bytes so the next attempt resumes instead of restarting.
+        flushChunksToJob();
+        if (!job.validator) {
+          job.partial = undefined;
+          job.received = 0;
+        }
+        throw streamError;
       } finally { if (reader) { await reader.cancel().catch(() => undefined); reader.releaseLock(); } }
       if (!blob.size || blob.size > MAX_TRACK_BYTES || (total !== null && blob.size !== total)) throw new Error("Download interrupted before the complete audio file arrived.");
       clearTimeout(timeout);

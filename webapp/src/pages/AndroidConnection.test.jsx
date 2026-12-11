@@ -30,16 +30,39 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-test("opens the saved server automatically without rendering setup", async () => {
+test("shows the branded logo splash instead of connecting text while opening the saved server", async () => {
   localStorage.setItem(settingsKey, JSON.stringify({ serverUrl: `${gateway}/`, localNetwork: true }));
   invoke.mockResolvedValue(`${gateway}/`);
   render(<AndroidConnection />);
 
   expect(screen.queryByLabelText("Server URL")).not.toBeInTheDocument();
-  expect(screen.getByRole("heading")).toHaveTextContent("Connecting to MusicDeck");
+  expect(screen.queryByText(/Connecting to MusicDeck/i)).not.toBeInTheDocument();
+  expect(screen.getByRole("status", { name: "Loading MusicDeck" })).toBeInTheDocument();
+  expect(screen.getByRole("img", { name: "MusicDeck" })).toBeInTheDocument();
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("connect_musicdeck_server", {
     serverUrl: `${gateway}/`, localNetwork: true, open: true, resumeSaved: true, requestId: expect.any(String),
   }));
+});
+
+test("dismisses the logo splash into an actionable error if opening the saved server times out", async () => {
+  jest.useFakeTimers();
+  try {
+    localStorage.setItem(settingsKey, JSON.stringify({ serverUrl: `${gateway}/`, localNetwork: true }));
+    invoke.mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(undefined);
+    render(<AndroidConnection />);
+
+    expect(screen.getByRole("status", { name: "Loading MusicDeck" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    act(() => { jest.advanceTimersByTime(10_000); });
+    expect(screen.queryByRole("status", { name: "Loading MusicDeck" })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/took too long|in time/i);
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Change server" })).toBeInTheDocument();
+    expect(invoke).toHaveBeenCalledWith("cancel_musicdeck_server_connection", { requestId: expect.any(String) });
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test("keeps the saved server on failure and lets the user open setup intentionally", async () => {

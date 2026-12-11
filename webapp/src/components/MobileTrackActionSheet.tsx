@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useVisualViewportBounds } from "../hooks/useVisualViewportBounds";
+import { useBackOverlay } from "../services/backOverlayStack";
 
 type Props = {
   label: string;
@@ -13,6 +14,7 @@ type Props = {
 export default function MobileTrackActionSheet({ label, triggerRef, onClose, onCancel, children }: Props) {
   const sheet = useRef<HTMLDialogElement>(null);
   useVisualViewportBounds(sheet);
+  useBackOverlay(true, onCancel);
 
   useLayoutEffect(() => {
     const dialog = sheet.current;

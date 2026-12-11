@@ -108,6 +108,21 @@ test("uses downloads on a tunnel failure and restores auth when the Android netw
   expect(openAndroidServerSetup).not.toHaveBeenCalled();
 });
 
+test("retries a saved Android session immediately when returning from background", async () => {
+  jest.useFakeTimers();
+  try {
+    isAndroidTauriRuntime.mockReturnValue(true);
+    getAuthSession.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    getAuthSession.mockResolvedValueOnce({ id: "alice", role: "user" });
+    render(<AuthProvider><Status /></AuthProvider>);
+
+    expect(await screen.findByText("reconnecting")).toBeInTheDocument();
+    await act(async () => { window.dispatchEvent(new Event("musicdeck:android-app-resumed")); });
+    expect(screen.getByText("authenticated")).toBeInTheDocument();
+    expect(getAuthSession).toHaveBeenCalledTimes(2);
+  } finally { jest.useRealTimers(); }
+});
+
 test("retries a saved Android session even when the network does not emit a new event", async () => {
   jest.useFakeTimers();
   try {
@@ -175,4 +190,65 @@ test("explicit sign-out clears the local selector and stops downloads", async ()
   expect(rememberDownloadOwner).toHaveBeenCalledWith(null);
   expect(offlineDownloadEngine.activate).toHaveBeenCalledWith(null, false);
   await waitFor(() => expect(clearAuthSession).toHaveBeenCalled());
+});
+
+test("exits loading via the hard startup safety timeout even if a session check ignores abort", async () => {
+  jest.useFakeTimers();
+  try {
+    isAndroidTauriRuntime.mockReturnValue(true);
+    // Simulate a hung promise that never responds to AbortSignal.
+    getAuthSession.mockImplementationOnce(() => new Promise(() => {}));
+    render(<AuthProvider><Status /></AuthProvider>);
+
+    expect(screen.getByText("loading")).toBeInTheDocument();
+    await act(async () => { jest.advanceTimersByTime(10_000); });
+    expect(screen.getByText("reconnecting")).toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("routes explicit MusicDeck 401 UNAUTHORIZED straight to unauthenticated login instead of gateway blocked", async () => {
+  isAndroidTauriRuntime.mockReturnValue(true);
+  getAuthSession.mockRejectedValueOnce(Object.assign(new Error("Session expired"), { status: 401, code: "UNAUTHORIZED" }));
+  render(<AuthProvider><Status /></AuthProvider>);
+
+  expect(await screen.findByText("local-only")).toBeInTheDocument();
+  expect(openAndroidServerSetup).not.toHaveBeenCalled();
+});
+
+test("enters offline mode immediately in airplane mode with a saved local owner and restores auth when online returns", async () => {
+  const onLineSpy = jest.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+  try {
+    getAuthSession.mockResolvedValueOnce({ id: "alice", role: "user", username: "Alice" });
+    render(<AuthProvider><Status /></AuthProvider>);
+
+    expect(await screen.findByText("reconnecting")).toBeInTheDocument();
+    expect(offlineDownloadEngine.activate).toHaveBeenCalledWith("alice", false);
+    expect(getAuthSession).not.toHaveBeenCalled();
+
+    onLineSpy.mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(await screen.findByText("authenticated")).toBeInTheDocument();
+    expect(getAuthSession).toHaveBeenCalledTimes(1);
+    expect(offlineDownloadEngine.activate).toHaveBeenLastCalledWith("alice", true);
+  } finally {
+    onLineSpy.mockRestore();
+  }
+});
+
+test("still routes to unauthenticated login when returning online from airplane mode with a revoked 401 session", async () => {
+  const onLineSpy = jest.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+  try {
+    getAuthSession.mockRejectedValueOnce(Object.assign(new Error("Session expired"), { status: 401, code: "UNAUTHORIZED" }));
+    render(<AuthProvider><Status /></AuthProvider>);
+
+    expect(await screen.findByText("reconnecting")).toBeInTheDocument();
+
+    onLineSpy.mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(await screen.findByText("local-only")).toBeInTheDocument();
+  } finally {
+    onLineSpy.mockRestore();
+  }
 });

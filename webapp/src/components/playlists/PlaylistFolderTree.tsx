@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { DragEvent, KeyboardEvent, ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
 import { playlistCommands } from "../../services/playlists/PlaylistCommandStore";
@@ -9,6 +8,7 @@ import TrackPlaybackIndicator from "../TrackPlaybackIndicator";
 import { CollectionOfflineBadge } from "../OfflineAvailabilityBadge";
 import FloatingPanel from "../ui/FloatingPanel";
 import PlaylistSearchHighlight from "./PlaylistSearchHighlight";
+import PlaylistTrashDialog from "./PlaylistTrashDialog";
 import { normalizePlaylistSearch } from "../../utils/playlistSearch";
 import "../../styles/playlist-organization.css";
 
@@ -78,7 +78,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   const [trashOpen, setTrashOpen] = useState(false), [trash, setTrash] = useState<Trash[]>([]), [trashLoading, setTrashLoading] = useState(false);
   const epoch = useRef(0), currentOwner = useRef(owner), lock = useRef(false), drag = useRef<Target | null>(null);
   const reads = useRef<AbortController | null>(null), writes = useRef<AbortController | null>(null);
-  const trashDialog = useRef<HTMLDivElement>(null), collectionTrigger = useRef<HTMLButtonElement>(null);
+  const collectionTrigger = useRef<HTMLButtonElement>(null);
   const [collectionMenu, setCollectionMenu] = useState<"actions" | "sort" | null>(null);
   const closeSearch = () => { setSearchOpen(false); setQuery(""); };
   useEffect(() => {
@@ -170,7 +170,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   };
   useEffect(() => {
     if (!trashOpen) return;
-    void loadTrash(); trashDialog.current?.focus();
+    void loadTrash();
     const changed = () => { void loadTrash(); };
     window.addEventListener("playlistsChanged", changed);
     return () => window.removeEventListener("playlistsChanged", changed);
@@ -449,18 +449,15 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
     {onAddPlaylist && <button className="nav-item add-playlist" type="button" title="Add playlist" onClick={event => onAddPlaylist(event.currentTarget)}>
       <span className="nav-icon add-icon" aria-hidden="true">+</span><span className="nav-label">Add playlist</span>
     </button>}
-    {trashOpen && trashOwner === owner && createPortal(<div className="playlist-trash-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) closeTrash(); }}>
-      <div role="dialog" aria-modal="true" aria-labelledby={`${prefix}-trash-title`} ref={trashDialog} tabIndex={-1} className="playlist-trash-dialog" onKeyDown={event => {
-        if (event.key === "Escape") { event.preventDefault(); closeTrash(); }
-        if (event.key === "Tab") { const items = [...(trashDialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled),a[href],[tabindex="0"]') || [])]; const first = items[0], last = items[items.length - 1];
-          if (event.shiftKey && (document.activeElement === first || document.activeElement === trashDialog.current)) { event.preventDefault(); last?.focus(); }
-          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); } }
-      }}><header><div><span className="playlist-undo-caption">YOUR COLLECTION / RECOVERY</span><h2 id={`${prefix}-trash-title`}>Playlist Trash</h2></div><button type="button" disabled={busy} aria-label="Close Trash" onClick={closeTrash}>×</button></header>
-        <p>Deleted playlists keep their tracks and artwork for 30 days. Restoring brings them back to their folders.</p>
-        {error && <p role="alert" className="folder-tree-error">{error}</p>}
-        {trashLoading ? <p role="status">Loading Trash…</p> : !trash.length ? <p className="folder-tree-empty">Trash is empty.</p> : <ul>{trash.map(item => <li key={item.id}><div><strong>{item.name}</strong><span>{item.trackCount} tracks · {Math.max(0, Math.ceil((Date.parse(item.deletedAt) + 30 * 86400000 - Date.now()) / 86400000))} days left</span></div>
-          <button type="button" disabled={busy} onClick={() => { void trashAction(item.id, true); }}>Restore {item.name}</button></li>)}</ul>}
-        <footer><button type="button" disabled={trashLoading || busy} onClick={() => { void loadTrash(); }}>Refresh Trash</button></footer>
-      </div></div>, document.body)}
+    <PlaylistTrashDialog
+      open={trashOpen && trashOwner === owner}
+      items={trash}
+      loading={trashLoading}
+      busy={busy}
+      error={error}
+      onClose={closeTrash}
+      onRefresh={() => { void loadTrash(); }}
+      onRestore={(id) => { void trashAction(id, true); }}
+    />
   </div>;
 }

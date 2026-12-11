@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMobileLayout } from "../Layout/MobileNavigation";
 import { getVisualViewportBounds, observeVisualViewport, useVisualViewportBounds } from "../../hooks/useVisualViewportBounds";
+import { useBackOverlay } from "../../services/backOverlayStack";
 
 function menuItems(panel) {
   return [...(panel?.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]') || [])]
@@ -31,6 +32,7 @@ export default function FloatingPanel({
   closeRef.current = onClose;
   const [position, setPosition] = useState({ visibility: "hidden" });
   useVisualViewportBounds(sheetRef, mobile);
+  useBackOverlay(true, () => closeRef.current?.());
 
   useLayoutEffect(() => {
     if (mobile) return;

@@ -233,6 +233,11 @@ export function downloadToDevice(trackId, quality = "320kbps", track = null) {
   if (offlineDownloadEngine.getOwner()) {
     const owner = offlineDownloadEngine.getOwner();
     return (async () => {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        const existing = await offlineDownloadEngine.readVerifiedTrack(String(trackId));
+        if (existing) return existing;
+        throw new OfflineDownloadError("You're offline. Connect to your server to download music.", "offline");
+      }
       await offlineDownloadEngine.enqueueDownload(track || { id: String(trackId) }, quality);
       return new Promise((resolve, reject) => {
         const check = () => {

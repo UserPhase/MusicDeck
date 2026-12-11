@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAuth } from "../../context/AuthContext";
+import { useBackOverlay } from "../../services/backOverlayStack";
 import { getPlaylistSharing, searchSharingUsers, savePlaylistSharing, createPlaylistInvitation, revokePlaylistInvitation,
   type SharingState, type HouseholdUser, type PlaylistGrant, type PlaylistVisibility, type CollaboratorRole } from "../../api/playlistCollaboration";
 import "../../styles/playlist-collaboration.css";
@@ -36,6 +37,11 @@ function ShareDialog({ ownerId, playlistId, playlistName, onClose, onSaved }: {
   const [invitation, setInvitation] = useState("");
   const dialog = useRef<HTMLDivElement>(null), controller = useRef<AbortController | null>(null), searchController = useRef<AbortController | null>(null);
   const alive = useRef(true), locked = useRef(false), closeRef = useRef(onClose); closeRef.current = onClose;
+  useBackOverlay(true, () => {
+    if (locked.current) return false;
+    closeRef.current();
+    return true;
+  });
   const load = useCallback(async () => {
     controller.current?.abort(); const active = new AbortController(); controller.current = active; setLoading(true); setError("");
     try { const result = await getPlaylistSharing(playlistId, active.signal); if (!active.signal.aborted) { setState(result); setMode(result.mode); setGrants(result.grants); setRecipient(""); setInvitation(""); } }

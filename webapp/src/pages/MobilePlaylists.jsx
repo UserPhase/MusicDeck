@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import { getStarred, LISTENING_ACTIVITY_CHANGED_EVENT, request } from "../api/musicdeck";
 import { deletePlaylist, getPlaylist, getRecentlyPlayedPlaylists } from "../api/playlists";
@@ -7,7 +8,10 @@ import PlaylistCover, { LikedSongsCover } from "../components/PlaylistCover";
 import { CollectionOfflineBadge } from "../components/OfflineAvailabilityBadge";
 import TrackPlaybackIndicator from "../components/TrackPlaybackIndicator";
 import FloatingPanel from "../components/ui/FloatingPanel";
+import PlaylistTrashDialog from "../components/playlists/PlaylistTrashDialog";
 import { useViewStateValue } from "../hooks/useViewStateStore";
+import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
+import { useBackOverlay } from "../services/backOverlayStack";
 import { normalizePlaylistSearch } from "../utils/playlistSearch";
 
 const sorts = { custom: "Custom order", recent: "Recently played", az: "Alphabetical", za: "Z\u2013A", newest: "Newest", oldest: "Oldest" };
@@ -108,7 +112,41 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
   const sort = Object.hasOwn(sorts, savedSort) ? savedSort : "az";
   const [notice, setNotice] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashItems, setTrashItems] = useState([]);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashError, setTrashError] = useState("");
+  const confirmTitleId = useId();
+  const trashButtonRef = useRef(null);
   const order = usePlaylistRanks(sort);
+
+  useBackOverlay(Boolean(pendingDelete), () => {
+    if (busy) return false;
+    setPendingDelete(null);
+    return true;
+  });
+
+  const loadTrash = useCallback(async () => {
+    setTrashLoading(true);
+    setTrashError("");
+    try {
+      const result = await request("/api/v1/playlists/trash", { cache: "no-store" });
+      setTrashItems(Array.isArray(result?.playlists) ? result.playlists : []);
+    } catch (reason) {
+      setTrashError(reason?.message || "Could not load Trash.");
+    } finally {
+      setTrashLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!trashOpen) return undefined;
+    void loadTrash();
+    const changed = () => { void loadTrash(); };
+    window.addEventListener("playlistsChanged", changed);
+    return () => window.removeEventListener("playlistsChanged", changed);
+  }, [trashOpen, loadTrash]);
   const search = normalizePlaylistSearch(query.trim());
   const visible = useMemo(() => [
     ...playlists.map((playlist) => ({ ...playlist, kind: "regular" })),
@@ -146,11 +184,31 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
     }
   }
 
-  async function removePlaylist(item) {
-    if (!window.confirm(`Move "${item.name}" to Trash? You can restore it for 30 days.`)) return;
+  async function restorePlaylistFromTrash(id) {
+    setBusy(true);
+    setTrashError("");
+    try {
+      await playlistCommands.execute(id, { kind: "restore" });
+      await loadTrash();
+      setNotice({ text: "Playlist restored from Trash." });
+    } catch (reason) {
+      setTrashError(reason?.message || "Could not restore the playlist.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function requestRemovePlaylist(item) {
+    setPendingDelete(item);
+  }
+
+  async function confirmRemovePlaylist() {
+    const item = pendingDelete;
+    if (!item || busy) return;
     setBusy(true);
     try {
       await deletePlaylist(item.id);
+      setPendingDelete(null);
       window.dispatchEvent(new Event("playlistsChanged"));
       setNotice({ text: `Moved ${item.name} to Trash.` });
     } catch (reason) {
@@ -160,15 +218,28 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
     }
   }
 
+  function openPlaylistCreator(event) {
+    window.dispatchEvent(new CustomEvent("musicdeck:open-playlist-creator", { detail: event.currentTarget }));
+  }
+
   return <section className="mobile-playlists" aria-label="Playlists">
     <div className="mobile-playlists-actions">
-      <button type="button" className="mobile-playlist-new" aria-label="New playlist" onClick={(event) => {
-        window.dispatchEvent(new CustomEvent("musicdeck:open-playlist-creator", { detail: event.currentTarget }));
-      }}>
+      <button type="button" className="mobile-playlist-new" aria-label="New playlist" onClick={openPlaylistCreator}>
         <span aria-hidden="true">+</span><span className="mobile-playlist-new-label">New playlist</span>
       </button>
-      <LibraryBrowseControls label="playlists" query={query} onQueryChange={setQuery}
-        sort={sort} onSortChange={setSort} sortChoices={sorts} />
+      <div className="mobile-playlists-tools">
+        <LibraryBrowseControls label="playlists" query={query} onQueryChange={setQuery}
+          sort={sort} onSortChange={setSort} sortChoices={sorts} keepSearchOpen />
+        <button
+          type="button"
+          ref={trashButtonRef}
+          className="folder-sort-trigger mobile-playlist-trash-btn"
+          aria-label="Playlist Trash"
+          onClick={() => { setTrashError(""); setTrashOpen(true); }}
+        >
+          Trash
+        </button>
+      </div>
     </div>
     {notice && <p role={notice.error ? "alert" : "status"} className="home-section-state">{notice.text}</p>}
     {/* eslint-disable-next-line jsx-a11y/no-redundant-roles -- Keep the list exposed in Safari with list markers hidden. */}
@@ -177,7 +248,19 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
         isPlaying={player?.isPlaying} busy={busy} onQueue={queuePlaylist} />
       {visible.map((item) => <PlaylistRow key={`${item.kind}:${item.id}`} item={item}
         active={Boolean(playlistId && String(playlistId) === String(item.id))} isPlaying={player?.isPlaying}
-        busy={busy} onQueue={queuePlaylist} onDelete={removePlaylist} />)}
+        busy={busy} onQueue={queuePlaylist} onDelete={requestRemovePlaylist} />)}
+      <li className="mobile-playlist-row mobile-playlist-row--create">
+        <button type="button" className="mobile-playlist-create-row" onClick={openPlaylistCreator}>
+          <span className="mobile-playlist-cover mobile-playlist-cover--create" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </span>
+          <span className="mobile-playlist-info">
+            <span className="playlist-title">New playlist</span>
+          </span>
+        </button>
+      </li>
     </ul>
     {loading && <p className="home-section-state" role="status">Loading playlists…</p>}
     {error && <p className="home-section-state" role="alert">{error}</p>}
@@ -185,6 +268,52 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
     {order?.error && <p className="home-section-state" role="status">{order.error}</p>}
     {!loading && !error && !smart.loading && !smart.error && !visible.length && (
       <p className="home-section-state">{search ? "No other playlists match your search." : "No other playlists yet."}</p>
+    )}
+    <PlaylistTrashDialog
+      open={trashOpen}
+      items={trashItems}
+      loading={trashLoading}
+      busy={busy}
+      error={trashError}
+      onClose={() => { if (!busy) { setTrashOpen(false); trashButtonRef.current?.focus(); } }}
+      onRefresh={() => { void loadTrash(); }}
+      onRestore={(id) => { void restorePlaylistFromTrash(id); }}
+    />
+    {pendingDelete && createPortal(
+      <div
+        className="playlist-trash-backdrop"
+        onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setPendingDelete(null); }}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={confirmTitleId}
+          className="playlist-trash-dialog mobile-playlist-confirm-dialog"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !busy) {
+              event.preventDefault();
+              setPendingDelete(null);
+            }
+          }}
+        >
+          <header>
+            <h2 id={confirmTitleId}>Move “{pendingDelete.name}” to Trash?</h2>
+          </header>
+          <p>You can restore deleted playlists with their tracks and artwork from Trash for 30 days.</p>
+          <footer className="mobile-playlist-confirm-actions">
+            <button type="button" disabled={busy} onClick={() => setPendingDelete(null)}>Cancel</button>
+            <button
+              type="button"
+              className="mobile-playlist-confirm-danger"
+              disabled={busy}
+              onClick={() => { void confirmRemovePlaylist(); }}
+            >
+              {busy ? "Moving…" : "Move to Trash"}
+            </button>
+          </footer>
+        </div>
+      </div>,
+      document.body,
     )}
   </section>;
 }

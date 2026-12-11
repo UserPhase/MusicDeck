@@ -431,3 +431,76 @@ test("ignores a stale drag after the playback queue changes", () => {
   pointerUp(90);
   expect(moveQueueItem).not.toHaveBeenCalled();
 });
+
+test("supports tap-to-play on queued and history tracks, per-track remove, and Clear queue without firing play on control taps", () => {
+  inputCapabilities({ coarse: true, primaryCoarse: true });
+  const playQueueSong = jest.fn();
+  const playSong = jest.fn();
+  const removeFromQueue = jest.fn();
+  const clearQueue = jest.fn();
+  const moveQueueItem = jest.fn();
+  const historySong = { id: "hist-1", title: "Earlier Track", artist: "Artist H", duration: 120 };
+  const queue = [
+    { id: "current", title: "Now Playing", artist: "Artist C" },
+    { id: "up-1", title: "First Up", artist: "Artist 1", duration: 180 },
+    { id: "up-2", title: "Second Up", artist: "Artist 2", duration: 200 },
+  ];
+  usePlayer.mockReturnValue({
+    queue,
+    queueIndex: 0,
+    playHistory: [historySong],
+    playQueueSong,
+    playSong,
+    removeFromQueue,
+    clearQueue,
+    moveQueueItem,
+  });
+
+  render(<QueueSidebar isOpen onClose={jest.fn()} />);
+
+  // Tapping an upcoming row calls playQueueSong with its absolute queue index.
+  fireEvent.click(screen.getByText("Second Up"));
+  expect(playQueueSong).toHaveBeenCalledWith(2);
+
+  // Clicking the per-track remove button removes without triggering tap-to-play.
+  playQueueSong.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Remove First Up from queue" }));
+  expect(removeFromQueue).toHaveBeenCalledWith(1);
+  expect(playQueueSong).not.toHaveBeenCalled();
+
+  // Clicking the drag handle does not trigger tap-to-play.
+  fireEvent.click(screen.getByRole("button", { name: "Reorder First Up, position 1" }));
+  expect(playQueueSong).not.toHaveBeenCalled();
+
+  // Clicking Clear queue invokes clearQueue.
+  fireEvent.click(screen.getByRole("button", { name: "Clear queue" }));
+  expect(clearQueue).toHaveBeenCalledTimes(1);
+
+  // Switching to Recently Played lets users tap a history row to play it.
+  fireEvent.click(screen.getByRole("tab", { name: "Recently Played" }));
+  expect(screen.queryByRole("button", { name: "Clear queue" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Earlier Track"));
+  expect(playSong).toHaveBeenCalledWith(historySong);
+});
+
+test("preserves drag transform style on virtualized queues with more than 100 tracks", () => {
+  inputCapabilities({ coarse: true, primaryCoarse: true });
+  const moveQueueItem = jest.fn();
+  const queue = makeSongs(151, "big");
+  usePlayer.mockReturnValue({ queue, queueIndex: 0, playHistory: [], moveQueueItem });
+
+  render(<QueueSidebar isOpen onClose={jest.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Show full queue" }));
+
+  const rows = measureRows();
+  expect(rows.length).toBeGreaterThan(2);
+  const firstHandle = screen.getByRole("button", { name: "Reorder big song 1, position 1" });
+  pointerDown(firstHandle, 24, "touch");
+  pointerMove(90, "touch");
+
+  expect(rows[0].style.height).toBe("48px");
+  expect(rows[0].style.transform).toMatch(/^translateY\(/);
+
+  pointerUp(90, "touch");
+  expect(moveQueueItem).toHaveBeenCalledWith(1, 2);
+});

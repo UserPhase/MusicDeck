@@ -114,7 +114,7 @@
 :root[data-layout-shell] .sidebar.sidebar--drawer:not([hidden]) {
   display: flex;
   position: fixed;
-  inset: calc(var(--mobile-header, 72px) + 8px) auto max(8px, env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px));
+  inset: calc(var(--mobile-header, 72px) + 8px) auto max(8px, var(--safe-area-bottom)) max(8px, var(--safe-area-left));
   width: min(280px, calc(100% - 24px));
   margin: 0;
   z-index: 32;

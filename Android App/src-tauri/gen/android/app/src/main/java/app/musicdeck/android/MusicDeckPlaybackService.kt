@@ -69,6 +69,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
     companion object {
         private const val ACTION_START_PLAYBACK = "app.musicdeck.android.START_PLAYBACK"
         private const val EXTRA_START_TOKEN = "startToken"
+        private const val MAX_CONSECUTIVE_AUTH_RETRIES = 3
         private val startToken = UUID.randomUUID().toString()
         // All access is on the main thread. The intent carries no queue or WebView state.
         private var queuedStart: StartHandoff? = null
@@ -136,8 +137,14 @@ class MusicDeckPlaybackService : MediaSessionService() {
     private data class Boost(val audioSession: Int, val effect: LoudnessEnhancer?)
     private val boosters = mutableMapOf<ExoPlayer, Boost>()
     private val effectTick = Runnable { updateEffects() }
-    private data class Retry(val key: String, var attempts: Int = 0, var replacement: MediaItem? = null)
+    private data class Retry(
+        val key: String,
+        var attempts: Int = 0,
+        var authFailures: Int = 0,
+        var replacement: MediaItem? = null,
+    )
     private var recovery: Retry? = null
+    private var authExpiredError: String? = null
     private val main = Handler(Looper.getMainLooper())
     private val retry = Runnable { retryStream() }
     private var connectivity: ConnectivityManager? = null
@@ -238,7 +245,16 @@ class MusicDeckPlaybackService : MediaSessionService() {
                 cancelFade()
                 scheduleRecovery(error)
                 // A terminal error can arrive before Media3 replaces the startup card.
-                if (recovery == null && !isPlaybackOngoing()) stopForeground(STOP_FOREGROUND_REMOVE)
+                if (recovery == null && authExpiredError == null && !isPlaybackOngoing()) stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                if (output !== player) return
+                if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                    cancelFade()
+                }
+                scheduleEffects()
+                notifySnapshotChanged()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -531,7 +547,8 @@ class MusicDeckPlaybackService : MediaSessionService() {
 
     private fun planFade(remaining: Long) {
         if (transitionMode != "crossfade" || crossfadeMs <= 0 || sleepBoundaryKey != null ||
-            player.repeatMode == Player.REPEAT_MODE_ONE || remaining > crossfadeMs + 2500) return
+            player.repeatMode == Player.REPEAT_MODE_ONE || remaining > crossfadeMs + 2500 ||
+            player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) return
         val nextIndex = player.nextMediaItemIndex
         val incoming = items.getOrNull(nextIndex) ?: return
         val current = items.getOrNull(player.currentMediaItemIndex) ?: return
@@ -653,6 +670,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
 
     private fun playSession() {
         if (!AndroidRemoteConnection.allowsPlayback(gateway ?: return, owner ?: return)) return
+        authExpiredError = null
         sleepEnded = false
         if (trimmedEndKey != null) { leadingPending = true; player.seekToDefaultPosition() }
         trimmedEndKey = null
@@ -667,6 +685,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
     private fun clearRetry() {
         main.removeCallbacks(retry)
         recovery = null
+        authExpiredError = null
     }
 
     private fun followRecoverySelection(key: String?, reason: Int) {
@@ -690,7 +709,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
         val item = items.getOrNull(player.currentMediaItemIndex) ?: return
         val response = generateSequence<Throwable>(error) { it.cause }
             .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
-        val proxyDenied = response?.responseCode == 401 || response?.responseCode == 403
+        val authStatus = response?.responseCode?.takeIf { it == 401 || it == 403 }
         val transient = if (response != null) response.responseCode in setOf(408, 425, 429) ||
             response.responseCode in 500..599 else error.errorCode in setOf(
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
@@ -698,14 +717,24 @@ class MusicDeckPlaybackService : MediaSessionService() {
             PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
         )
         val state = recovery?.takeIf { it.key == current.mediaId } ?: Retry(current.mediaId)
-        if (proxyDenied) {
-            // A proxy can recover without a network change. Keep retrying the same
-            // protected source with current cookies, also waking on connectivity.
+        if (authStatus != null) {
+            state.authFailures += 1
+            if (state.authFailures > MAX_CONSECUTIVE_AUTH_RETRIES) {
+                clearRetry()
+                authExpiredError = "Your session expired (HTTP $authStatus). Sign in again to continue playback."
+                player.pause()
+                stopForeground(STOP_FOREGROUND_DETACH)
+                notifySnapshotChanged()
+                return
+            }
+            // A proxy can recover without a network change. Retry the same protected
+            // source up to the bounded auth cap, also waking on connectivity.
             state.replacement = null
             recovery = state
             if (player.playWhenReady) scheduleRetry(2_000L shl state.attempts.coerceAtMost(4))
             return
         }
+        state.authFailures = 0
         // A missing file or prepared stream can fall back to its validated original.
         val remote = checkedPlaybackUrl(item.optString("src"), origin, false)
         val fallback = item.optJSONObject("fallback")?.optString("src")?.let { checkedPlaybackUrl(it, origin, false) }
@@ -923,11 +952,12 @@ class MusicDeckPlaybackService : MediaSessionService() {
                 .put("position", 0).put("duration", 0).put("seekable", false).put("prepared", false)
         }
         val failure = player.playerError
+        val authError = authExpiredError
         val recovering = recovery?.key == key && (failure != null || player.playbackState == Player.STATE_IDLE)
         val ended = !sleepEnded && (player.playbackState == Player.STATE_ENDED || trimmedEndKey == key)
         val state = when {
             recovering -> if (player.playWhenReady) "stalled" else "paused"
-            failure != null -> "error"
+            authError != null || failure != null -> "error"
             fade?.duration?.let { it > 0 } == true -> "transitioning"
             player.isPlaying -> "playing"
             player.playWhenReady && !ended && player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "buffering"
@@ -947,7 +977,12 @@ class MusicDeckPlaybackService : MediaSessionService() {
             .put("position", player.currentPosition.coerceAtLeast(0) / 1000.0)
             .put("duration", if (player.duration > 0) player.duration / 1000.0 else hint.coerceAtLeast(0.0))
             .apply {
-                if (failure != null && !recovering) put("error", "Android could not play this audio (${failure.errorCodeName}).")
+                if (authError != null) {
+                    put("error", authError)
+                    put("authExpired", true)
+                } else if (failure != null && !recovering) {
+                    put("error", "Android could not play this audio (${failure.errorCodeName}).")
+                }
                 if (includeQueue) {
                     put("items", queue?.payload)
                     put("queueOrder", queue?.order)

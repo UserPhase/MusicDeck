@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { usePlayer } from "../../context/PlayerContext";
 import type { PlaybackEngine } from "../../services/audio/PlaybackEngine";
 import SleepTimerModal from "./SleepTimerModal";
+import { useBackOverlay } from "../../services/backOverlayStack";
 import "../../styles/audio-tools.css";
 
 export default function PlayerAudioTools() {
@@ -24,6 +25,7 @@ function AudioTools({ engine, albumKeys, local }: {
     dialog.current?.close();
     setOpen(false);
   }
+  useBackOverlay(open, close);
   useEffect(() => {
     const element = dialog.current;
     if (!open || !element) return;

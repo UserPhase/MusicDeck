@@ -120,6 +120,8 @@ function Login({ redirectTo } = {}) {
             setUsername(event.target.value)
           }
           autoComplete="username"
+          autoCapitalize="none"
+          autoCorrect="off"
           required
         />
 
@@ -156,7 +158,7 @@ function Login({ redirectTo } = {}) {
         </label>
 
         {error && (
-          <div className="login-error">
+          <div className="login-error" role="alert">
             {error}
           </div>
         )}

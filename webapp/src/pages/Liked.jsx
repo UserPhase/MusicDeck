@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Link } from "react-router-dom";
 
 import {
   getStarred,
@@ -15,6 +16,7 @@ import TrackRow from "../components/TrackRow";
 import CollectionDownloadButton from "../components/CollectionDownloadButton";
 import FloatingPanel from "../components/ui/FloatingPanel";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
+import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 
 
 import {
@@ -23,6 +25,7 @@ import {
 
 function Liked() {
   const mobile = useMobileLayout();
+  const offlineMode = useIsOfflineMode();
 
   const [
     songs,
@@ -169,6 +172,17 @@ function Liked() {
 
   }
 
+
+  if (offlineMode && !songs.length) {
+    return (
+      <div className="liked-page">
+        <div className="offline-feature-state" role="status">
+          <p>You&apos;re offline. Connect to your server to view Liked Songs, or play your saved music in Downloads.</p>
+          <Link className="offline-feature-link" to="/downloads">Open Downloads</Link>
+        </div>
+      </div>
+    );
+  }
 
   /*
    * Error

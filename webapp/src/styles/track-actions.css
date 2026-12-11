@@ -95,8 +95,8 @@
 .track-action-sheet-surface {
   display: flex;
   flex-direction: column;
-  max-height: min(32rem, calc(var(--visible-viewport-height, 100dvh) - max(12px, env(safe-area-inset-top))));
-  padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  max-height: min(32rem, calc(var(--visible-viewport-height, 100dvh) - max(12px, var(--safe-area-top))));
+  padding: 6px max(8px, var(--safe-area-right)) max(6px, var(--safe-area-bottom)) max(8px, var(--safe-area-left));
 }
 .track-action-sheet .track-menu-header strong { font-size: .9375rem; }
 .track-action-sheet .track-playlist-form input, .track-action-sheet .track-playlist-search { font-size: 16px; }

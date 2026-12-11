@@ -1,7 +1,7 @@
 import { ComponentProps, memo, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useVisualActivity } from "../hooks/useVisualActivity";
 import { createPortal } from "react-dom";
-import type { CSSProperties, DragEvent } from "react";
+import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import TrackRow, { isTrackControl } from "./TrackRow";
 import TrackActionScope, { useTrackActionScope } from "./TrackActionScope";
 import { findScrollParent, indexAtOffset, useVirtualWindow } from "../hooks/useVirtualWindow";
@@ -83,9 +83,16 @@ function VirtualizedTrackList({
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const pointer = useRef<number | null>(null);
+  const touchDragCleanup = useRef<(() => void) | null>(null);
   const dragImage = useRef<HTMLDivElement | null>(null);
   const keyAt = (index: number) => getItemKey?.(index) ?? `${index}:${getItem(index)?.id ?? "pending"}`;
-  const stopDrag = () => { pointer.current = null; setDrag(null); setDropIndex(null); };
+  const stopDrag = () => {
+    touchDragCleanup.current?.();
+    touchDragCleanup.current = null;
+    pointer.current = null;
+    setDrag(null);
+    setDropIndex(null);
+  };
   const boundaryAt = (clientY: number) => {
     const y = clientY - (ref.current?.getBoundingClientRect().top ?? 0);
     if (y <= 0) return 0;
@@ -151,6 +158,56 @@ function VirtualizedTrackList({
     setDrag({ ids, source, label });
     setAnnouncement(`Moving ${label}. Drop between tracks. Escape cancels.`);
   }
+  function beginTouchDrag(source: number, event: ReactPointerEvent<HTMLButtonElement>) {
+    if (!onReorder || editingDisabled || source < 0 || source >= itemCount) return;
+    event.preventDefault();
+    touchDragCleanup.current?.();
+    const key = keyAt(source);
+    const chosen = selection?.selectedIds.has(key) ? selection.selectedIds : new Set([key]);
+    const ids: string[] = [];
+    for (let index = 0; index < itemCount; index++) if (chosen.has(keyAt(index))) ids.push(keyAt(index));
+    const label = `${ids.length} ${ids.length === 1 ? "track" : "tracks"}`;
+    const pointerId = event.pointerId;
+    pointer.current = event.clientY;
+    setDrag({ ids, source, label });
+    setDropIndex(boundaryRef.current(event.clientY));
+    setAnnouncement(`Moving ${label}. Drag up or down to reorder.`);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      moveEvent.preventDefault();
+      pointer.current = moveEvent.clientY;
+      setDropIndex(boundaryRef.current(moveEvent.clientY));
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      const target = boundaryRef.current(upEvent.clientY);
+      cleanup();
+      touchDragCleanup.current = null;
+      pointer.current = null;
+      setDrag(null);
+      setDropIndex(null);
+      onReorder(ids, target);
+      setAnnouncement(`Moved ${label}.`);
+    };
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return;
+      cleanup();
+      touchDragCleanup.current = null;
+      pointer.current = null;
+      setDrag(null);
+      setDropIndex(null);
+    };
+    touchDragCleanup.current = cleanup;
+    window.addEventListener("pointermove", onMove, { passive: false });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  }
   useLayoutEffect(() => {
     onRangeChange?.(windowed.start, windowed.end);
   }, [onRangeChange, windowed.start, windowed.end]);
@@ -179,7 +236,9 @@ function VirtualizedTrackList({
         onQueue={onQueue} onDownload={onDownload}
         onToggleMenu={onToggleMenu} onToggleEntryMenu={onToggleEntryMenu}
         selected={selection ? selection.selectedIds.has(scope?.keyAt(index) ?? keyAt(index)) : undefined} onSelect={scope?.select || selection?.select}
-        reorderable={Boolean(onReorder)} editingDisabled={editingDisabled}
+        reorderable={Boolean(onReorder)}
+        onTouchReorderStart={mobile && onReorder && !editingDisabled ? beginTouchDrag : undefined}
+        editingDisabled={editingDisabled}
         menu={renderMenu?.(song, index)} />
         : <div className="track virtual-track-skeleton" role="row" aria-rowindex={ariaRowIndex}
           aria-label={`Loading track ${index + 1}`} aria-busy="true"><span /><span /><span /></div>}

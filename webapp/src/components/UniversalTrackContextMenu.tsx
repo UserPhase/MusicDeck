@@ -13,6 +13,7 @@ import RecommendationMenuItems from "./RecommendationMenuItems";
 import MobileTrackActionSheet from "./MobileTrackActionSheet";
 import TrackPlaylistPicker, { type PlaylistPickerView } from "./TrackPlaylistPicker";
 import { notifyTrackAction } from "./TrackActionFeedback";
+import { useIsOfflineMode } from "./OfflineStatusBanner";
 import { useMobileLayout } from "./Layout/MobileNavigation";
 import type { Track } from "./TrackRow";
 import "../styles/track-actions.css";
@@ -286,11 +287,14 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
     }
   }
 
+  const offlineMode = useIsOfflineMode();
   const disabled = actionsDisabled || busy || Boolean(actions.busy);
   const unresolved = Boolean(resolveTargets) && (!targets?.length || count > targets.length);
   const mayBeLibrary = unresolved && actions.tracks.every(isLibraryActionTrack);
   const libraryOnly = actions.allLibrary || mayBeLibrary;
-  const downloadLabel = batch || unresolved ? "Download Selected" : offlineStatus === "queued" ? "Queued for Download"
+  const downloadBlockedOffline = offlineMode && !(!batch && ["downloaded", "downloading", "queued"].includes(offlineStatus || ""));
+  const downloadLabel = downloadBlockedOffline ? "Offline — connect to download"
+    : batch || unresolved ? "Download Selected" : offlineStatus === "queued" ? "Queued for Download"
     : offlineStatus === "downloading" ? "Downloading to Device"
     : actions.allLibrary ? offlineStatus === "needs-redownload" ? "Re-download to Device" : offlineStatus === "downloaded" ? "Downloaded to Device"
       : "Download to Device" : "Download via spotDL";
@@ -355,9 +359,9 @@ export default function UniversalTrackContextMenu({ song, targets, targetCount, 
         icon="heart" trailing={actions.allFavorite && !batch ? "check" : undefined} disabled={disabled}
         onClick={() => { void run("toggleFavorite"); }} />}
       {item("saveForLater", "Save for Later", "bookmark", "Library tracks go to Saved for Later; discoveries stay in Saved")}
-      {item("downloadSelected", downloadLabel, "download", offlineError || (offlineStatus === "needs-redownload" ? "Offline copy is missing or damaged"
+      {item("downloadSelected", downloadLabel, "download", offlineError || (downloadBlockedOffline ? "Connect to your server to download music" : offlineStatus === "needs-redownload" ? "Offline copy is missing or damaged"
         : actions.allLibrary ? downloadQualityLabel(downloadQuality) : "Import this track to your server"),
-        (!actions.canDownload && !mayBeLibrary) || (!batch && ["downloaded", "downloading", "queued"].includes(offlineStatus || "")))}
+        downloadBlockedOffline || (!actions.canDownload && !mayBeLibrary) || (!batch && ["downloaded", "downloading", "queued"].includes(offlineStatus || "")))}
       {!batch && actions.allLibrary && item("startRadio", "Start radio", "radio", "Start playing a station based on this track")}
       {artist && <Link className="playlist-menu-item track-context-menu-item" onClick={dismiss} to={`/artist/${encodeURIComponent(artist)}`}>
         <TrackMenuIcon name="artist" /><span className="track-context-menu-label">Go to artist</span></Link>}

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useRemoteControl } from "../../context/RemoteSessionContext";
 import { useCast } from "../../context/CastContext";
 import CastButton from "./CastButton";
+import { useBackOverlay } from "../../services/backOverlayStack";
 import type { RemoteDevice } from "../../types/remoteSession";
 import "../../styles/remote-devices.css";
 
@@ -46,6 +47,7 @@ export default function DeviceSelectorModal({ onClose }: { onClose(): void }) {
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const closeHandler = useRef(onClose); closeHandler.current = onClose;
+  useBackOverlay(true, () => closeHandler.current());
   const [name, setName] = useState(remote?.name || "");
   const [enabling, setEnabling] = useState(false);
   const [handoffPending, setHandoffPending] = useState(false);

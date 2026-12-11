@@ -3,6 +3,7 @@ import { waitFor } from "@testing-library/react";
 import { OfflineDownloadEngine, checksumBlob, permitsAutomaticDownload } from "./OfflineDownloadEngine";
 import { downloadKey, downloadTransaction, listDownloads, readDownload } from "./offlineDatabase";
 import { cachedOfflineArtwork } from "./offlineArtwork";
+import { ANDROID_APP_RESUMED_EVENT, resetNetworkResumeTrackingForTests } from "../networkResume";
 
 // Use real platform Blobs/streams and a transactional IndexedDB implementation.
 const platform = require("vm").runInThisContext("({ Blob, Response, ReadableStream, structuredClone, crypto })");
@@ -27,6 +28,9 @@ afterEach(async () => {
   for (const instance of instances.splice(0)) { await instance.activate(null, false); await instance.drain(); }
   delete window.__MUSICDECK_DESKTOP__;
   delete window.__TAURI__;
+  delete window.musicdeckAndroidDownloads;
+  resetNetworkResumeTrackingForTests();
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
   jest.restoreAllMocks();
 });
 
@@ -244,4 +248,171 @@ test("imports an older local Blob without a server and verifies it in its new ac
   await instance.importLocalBlob(track, new Blob(["legacy audio"], { type: "audio/mpeg" }), "lossless", "2026-01-01T00:00:00.000Z");
   expect(await (await instance.readVerifiedTrack("one")).blob.text()).toBe("legacy audio");
   expect(fetch).not.toHaveBeenCalled();
+});
+
+test("reports active and completed download state to the Android background keep-alive bridge", async () => {
+  const posted = [];
+  window.musicdeckAndroidDownloads = { postMessage: jest.fn((raw) => posted.push(JSON.parse(raw))) };
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload(track, "320kbps");
+  await instance.drain();
+
+  expect(posted.some((msg) => msg.active === true && msg.remainingCount >= 1 && msg.currentTitle === "Offline song")).toBe(true);
+  expect(posted[posted.length - 1]).toEqual({ active: false });
+});
+
+test("preserves buffered bytes on mid-stream network interruption without surfacing an error and resumes immediately on Android app resume", async () => {
+  const encoder = new TextEncoder();
+  let pulls = 0;
+  const brokenStream = new platform.ReadableStream({
+    pull(controller) {
+      if (pulls === 0) {
+        pulls += 1;
+        controller.enqueue(encoder.encode("abc"));
+      } else {
+        controller.error(new TypeError("network error"));
+      }
+    },
+  });
+  fetch
+    .mockResolvedValueOnce(new platform.Response(brokenStream, {
+      status: 200,
+      headers: { "content-type": "audio/mpeg", "content-length": "6", etag: '"v1"' },
+    }))
+    .mockResolvedValueOnce(response("def", 206, { "content-range": "bytes 3-5/6", etag: '"v1"' }));
+
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload(track);
+  await instance.drain();
+
+  // Mid-stream interruption while backgrounded preserves received bytes and does not expose a network error.
+  const queued = instance.getSnapshot().jobs[0];
+  expect(queued).toMatchObject({ state: "queued", received: 3, attempts: 0 });
+  expect(queued.error).toBeUndefined();
+
+  // Returning to foreground clears backoff and resumes seamlessly from byte 3.
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  window.dispatchEvent(new Event(ANDROID_APP_RESUMED_EVENT));
+  await waitFor(async () => {
+    const record = await instance.readVerifiedTrack("one");
+    expect(record).not.toBeNull();
+    expect(await record.blob.text()).toBe("abcdef");
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1][1].headers).toMatchObject({ Range: "bytes=3-", "If-Range": '"v1"' });
+});
+
+test("reclaims orphaned Android download leases immediately when the WebView restarts", async () => {
+  jest.spyOn(navigator, "userAgent", "get").mockReturnValue("MusicDeckAndroid");
+  const key = downloadKey("alice", "one");
+  await downloadTransaction(["queue"], "readwrite", (tx) => {
+    tx.objectStore("queue").put({
+      key,
+      owner: "alice",
+      track,
+      quality: "320kbps",
+      automatic: false,
+      state: "downloading",
+      received: 0,
+      total: 5,
+      attempts: 0,
+      retryAt: 0,
+      leaseUntil: Date.now() + 85_000,
+      token: "dead-webview-token",
+    });
+  });
+
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.drain();
+
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await (await instance.readVerifiedTrack("one")).blob.text()).toBe("audio");
+});
+
+test("recovers a stalled in-flight download after Android resume without losing progress", async () => {
+  const encoder = new TextEncoder();
+  let firstChunkDelivered;
+  const delivered = new Promise((resolve) => { firstChunkDelivered = resolve; });
+  fetch
+    .mockImplementationOnce((_url, { signal }) => {
+      let sent = false;
+      const stalledStream = new platform.ReadableStream({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(encoder.encode("abc"));
+            firstChunkDelivered();
+            return;
+          }
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+          });
+        },
+      });
+      return Promise.resolve(new platform.Response(stalledStream, {
+        status: 200,
+        headers: { "content-type": "audio/mpeg", "content-length": "6", etag: '"v1"' },
+      }));
+    })
+    .mockResolvedValueOnce(response("def", 206, { "content-range": "bytes 3-5/6", etag: '"v1"' }));
+
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload(track);
+  await delivered;
+  // Let reader.read() consume the first chunk and hang on the second pull.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  await instance.resumePendingDownloads(40);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await instance.drain();
+  expect(fetch.mock.calls[1][1].headers).toMatchObject({ Range: "bytes=3-", "If-Range": '"v1"' });
+  expect(await (await instance.readVerifiedTrack("one")).blob.text()).toBe("abcdef");
+});
+
+test("permitsAutomaticDownload respects native Android metered/cellular network state", () => {
+  const { permitsAutomaticDownload } = require("./OfflineDownloadEngine");
+  const prevNet = window.__musicdeckAndroidNetwork;
+  try {
+    window.__musicdeckAndroidNetwork = { metered: true, type: "cellular" };
+    expect(permitsAutomaticDownload(true)).toBe(false);
+
+    window.__musicdeckAndroidNetwork = { metered: false, type: "wifi" };
+    expect(permitsAutomaticDownload(false)).toBe(true);
+
+    window.__musicdeckAndroidNetwork = { metered: true, type: "wifi" };
+    expect(permitsAutomaticDownload(true)).toBe(false);
+  } finally {
+    if (prevNet === undefined) delete window.__musicdeckAndroidNetwork;
+    else window.__musicdeckAndroidNetwork = prevNet;
+  }
+});
+
+test("prunes empty ghost collections when their tracks are purged and verifies presence via hasReadableTrack without SHA-256", async () => {
+  fetch.mockResolvedValueOnce(response("abcdef", 200, { "content-length": "6" }));
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueCollection(
+    { kind: "album", id: "alb-1", name: "Discovery", trackIds: ["one"], trackCount: 1 },
+    [track],
+    "320kbps",
+  );
+  await instance.drain();
+
+  expect(instance.getSnapshot().collections).toHaveLength(1);
+  const digestSpy = jest.spyOn(crypto.subtle, "digest");
+  try {
+    expect(await instance.hasReadableTrack("one")).toBe(true);
+    expect(digestSpy).not.toHaveBeenCalled();
+  } finally {
+    digestSpy.mockRestore();
+  }
+
+  await instance.purgeDownloadedTrack("one");
+  expect(instance.getSnapshot().tracks).toHaveLength(0);
+  expect(instance.getSnapshot().collections).toHaveLength(0);
 });

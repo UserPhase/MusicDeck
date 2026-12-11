@@ -757,3 +757,41 @@ test("rejects an oversized image without uploading", async () => {
 
   expect(setPlaylistArtwork).not.toHaveBeenCalled();
 });
+
+test("in-playlist search stays intact when clicking a filtered track and supports touch Move up / Move down reordering", async () => {
+  reorderPlaylistItems.mockResolvedValueOnce({
+    ...editablePlaylist,
+    itemIds: ["first", "missing", "third", "second"],
+    entry: [editablePlaylist.entry[0], editablePlaylist.entry[2], editablePlaylist.entry[1]],
+  });
+  renderPlaylist(editablePlaylist);
+
+  // Filter tracks and click the matching track — search must NOT clear before playback activates.
+  fireEvent.click(await screen.findByRole("button", { name: "Search this playlist" }));
+  const searchbox = screen.getByRole("searchbox", { name: "Search this playlist" });
+  fireEvent.change(searchbox, { target: { value: "Third" } });
+  const playThird = await screen.findByRole("button", { name: "Play Third" });
+  fireEvent.click(playThird);
+  expect(searchbox).toHaveValue("Third");
+  expect(playContext).toHaveBeenCalledWith(
+    [editablePlaylist.entry[2]],
+    0,
+    expect.objectContaining({ id: editablePlaylist.id }),
+    expect.objectContaining({ query: "Third" }),
+  );
+
+  // Clear search so custom order Move up / Move down actions are active in the track menu.
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  fireEvent.click(screen.getByRole("button", { name: "More options for Third" }));
+  const moveUp = await screen.findByRole("menuitem", { name: "Move up" });
+  expect(screen.getByRole("menuitem", { name: "Move down" })).toBeDisabled();
+  fireEvent.click(moveUp);
+
+  await waitFor(() => {
+    expect(reorderPlaylistItems).toHaveBeenCalledWith(
+      "mdpl_1",
+      ["first", "missing", "third", "second"],
+      editablePlaylist.itemIds,
+    );
+  });
+});

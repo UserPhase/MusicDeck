@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import PlaylistCover from "./PlaylistCover";
 import { useVisualViewportBounds } from "../hooks/useVisualViewportBounds";
+import { useBackOverlay } from "../services/backOverlayStack";
 
 function PlaylistDetailsDialog({ playlist, busy, error, onClose, onSave, prepareCover }) {
   const [name, setName] = useState(playlist.name);
@@ -18,6 +19,11 @@ function PlaylistDetailsDialog({ playlist, busy, error, onClose, onSave, prepare
   const onCloseRef = useRef(onClose);
   busyRef.current = busy;
   onCloseRef.current = onClose;
+  useBackOverlay(true, () => {
+    if (busyRef.current) return false;
+    onCloseRef.current();
+    return true;
+  });
 
   useEffect(() => {
     const previousFocus = document.activeElement;

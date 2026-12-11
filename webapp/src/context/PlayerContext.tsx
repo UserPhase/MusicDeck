@@ -11,6 +11,7 @@ import { getVisualActivity, startVisualPolling } from "../services/visualActivit
 import { flushSync } from "react-dom";
 import type { ReactNode } from "react";
 import { PlayerItemStateProvider } from "./PlayerItemState";
+import { notifyTrackAction } from "../components/TrackActionFeedback";
 import { RemoteSessionContext } from "./RemoteSessionContext";
 import { CastContext } from "./CastContext";
 import { useCastSession } from "../hooks/useCastSession";
@@ -198,6 +199,8 @@ export interface PlayerContextValue {
   resumeMedia: (songs: Song[], index: number, context: PlaybackContextInfo, positionSeconds: number) => Promise<void>;
   playQueueSong: (index: number) => Promise<void>;
   moveQueueItem: (from: number, to: number) => void;
+  removeFromQueue: (indexOrId: number | string) => void;
+  clearQueue: () => void;
   nextSong: () => Promise<void>;
   previousSong: () => Promise<void>;
   toggleShuffle: () => void;
@@ -2428,6 +2431,13 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       await setTrackFavorite(song, !likedSongIds.has(songId));
     } catch (error) {
       console.error("Could not change liked status:", error);
+      const isOfflineNow = typeof navigator !== "undefined" && navigator.onLine === false;
+      const message = isOfflineNow
+        ? "You're offline. Connect to your server to update favorites."
+        : (error instanceof Error && error.message && !/^Failed to fetch$/i.test(error.message)
+          ? error.message
+          : "Could not update favorites. Try again.");
+      notifyTrackAction(message);
     }
   }
 
@@ -2657,6 +2667,35 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     // The reducer accepts only integer, in-range, upcoming positions; the engine
     // cancels any hand-over to an entry that is no longer next.
     storeRef.current.move(from, to);
+  }
+
+  function removeFromQueue(indexOrId: number | string) {
+    const entries = stateRef.current.entries;
+    if (typeof indexOrId === "number") {
+      if (!Number.isInteger(indexOrId) || indexOrId < 0 || indexOrId >= entries.length) return;
+      storeRef.current.removeEntries([entries[indexOrId].entryId]);
+      return;
+    }
+    const target = String(indexOrId);
+    if (!target) return;
+    if (entries.some((entry) => entry.entryId === target)) {
+      storeRef.current.removeEntries([target]);
+    } else {
+      storeRef.current.removeTracks([target]);
+    }
+  }
+
+  function clearQueue() {
+    const { entries, currentIndex } = stateRef.current;
+    if (!entries.length) return;
+    if (currentIndex < 0) {
+      storeRef.current.stop();
+      return;
+    }
+    const upcomingIds = entries.slice(currentIndex + 1).map((entry) => entry.entryId);
+    if (upcomingIds.length) {
+      storeRef.current.removeEntries(upcomingIds);
+    }
   }
 
   async function nextSong(signal?: AbortSignal) {
@@ -3311,6 +3350,10 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       const entry_id = queueOccurrenceAt(from), target_id = queueOccurrenceAt(to);
       if (entry_id && target_id) void controlRemote({ type: "MOVE_QUEUE_ENTRY", entry_id, target_id });
     } : pausedAccountQueue ? (from, to) => { takeAccountQueue(); moveQueueItem(from, to); } : moveQueueItem,
+    removeFromQueue: remotePlayer ? () => {}
+      : pausedAccountQueue ? (indexOrId) => { takeAccountQueue(); removeFromQueue(indexOrId); } : removeFromQueue,
+    clearQueue: remotePlayer ? () => {}
+      : pausedAccountQueue ? () => { takeAccountQueue(); clearQueue(); } : clearQueue,
     nextSong: remotePlayer ? () => controlRemote({ type: "SKIP", direction: "next" }) : pausedAccountQueue ? async () => takeAccountQueue(accountIndex + 1) : () => nextSong(),
     previousSong: remotePlayer ? () => controlRemote({ type: "SKIP", direction: "previous" }) : pausedAccountQueue ? async () => takeAccountQueue(accountIndex - 1) : previousSong,
     toggleShuffle: remotePlayer ? () => controlRemote({ type: "TOGGLE_SHUFFLE" }) : pausedAccountQueue ? () => {

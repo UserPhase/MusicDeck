@@ -29,16 +29,20 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.util.UnstableApi
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.lang.ref.WeakReference
+import kotlin.math.roundToInt
 
 // The gateway keeps its own cookies. Only the origin-scoped audio bridge is exposed.
 class ServerActivity : AppCompatActivity() {
@@ -64,7 +68,9 @@ class ServerActivity : AppCompatActivity() {
                 return true
             }
             if (launching != null && SystemClock.elapsedRealtime() < launchDeadline) return true
-            val server = MusicDeckPlaybackService.active?.activeGateway() ?: return false
+            val server = MusicDeckPlaybackService.active?.activeGateway()
+                ?: MusicDeckDownloadService.activeGateway()
+                ?: return false
             openGateway(host, server, resumeSaved = true)
             return true
         }
@@ -97,24 +103,36 @@ class ServerActivity : AppCompatActivity() {
     private lateinit var gateway: Uri
     private lateinit var startupUrl: String
     private lateinit var startupPanel: LinearLayout
+    private lateinit var startupErrorGroup: LinearLayout
     private lateinit var startupStatus: TextView
     private var playbackBridge: AndroidPlaybackBridge? = null
-    private var waitingForShell = true
+    private val splashState = AndroidStartupSplashState()
+    private val waitingForShell: Boolean get() = splashState.waitingForShell
     private var loadFailed = false
-    private var foreground = false
+    private val lifecycleState = AndroidWebViewLifecycleState()
+    private val foreground: Boolean get() = lifecycleState.foreground
+    private var systemInsets = AndroidSystemInsets()
     private var openingSetup = false
-    private var retryDelay = 3000L
-    private var triedCachedShell = false
-    private var retryCachedShell = false
     private var navigation = 0
     private var booted = false
     private val ui = Handler(Looper.getMainLooper())
-    private val retry = Runnable { if (foreground && waitingForShell && loadFailed) loadGateway(retryCachedShell) }
+    private val retry = Runnable { if (foreground && waitingForShell && loadFailed) loadGateway(splashState.retryCachedShell) }
     private val readinessCheck = Runnable { checkShellReady() }
     private val loadTimeout = Runnable {
         if (waitingForShell && !loadFailed) {
             webView?.stopLoading()
             showReconnect()
+        }
+    }
+    private val splashSafetyTimeout = Runnable {
+        if (waitingForShell && splashState.mode == AndroidStartupSplashMode.SPLASH && !isFinishing && !isDestroyed && !openingSetup) {
+            webView?.stopLoading()
+            loadFailed = true
+            ui.removeCallbacks(loadTimeout)
+            ui.removeCallbacks(readinessCheck)
+            val decision = splashState.onSafetyTimeout()
+            renderStartupPanel()
+            if (foreground) ui.postDelayed(retry, decision.retryDelayMs)
         }
     }
     private var connectivityManager: ConnectivityManager? = null
@@ -129,14 +147,50 @@ class ServerActivity : AppCompatActivity() {
             runOnUiThread {
                 if (!isDestroyed && !isFinishing && !openingSetup) {
                     notifyPlaybackNetworkAvailable()
+                    pushNetworkState()
                     if (waitingForShell) {
-                        if (foreground && loadFailed) loadGateway(retryCachedShell)
+                        if (foreground && loadFailed) loadGateway(splashState.retryCachedShell)
                     } else {
                         webView?.evaluateJavascript("window.dispatchEvent(new Event('musicdeck:android-network-available'))", null)
                     }
                 }
             }
         }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing && !openingSetup) {
+                    pushNetworkState()
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing && !openingSetup) {
+                    pushNetworkState()
+                }
+            }
+        }
+    }
+
+    private fun pushNetworkState(view: WebView? = webView) {
+        val target = view ?: return
+        val cm = connectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return
+        val active = cm.activeNetwork
+        val caps = active?.let { cm.getNetworkCapabilities(it) }
+        val metered = cm.isActiveNetworkMetered
+        val transport = when {
+            caps == null -> "none"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            else -> "other"
+        }
+        target.evaluateJavascript(
+            "(function(){ var s = { metered: $metered, type: '$transport' }; window.__musicdeckAndroidNetwork = s; window.dispatchEvent(new CustomEvent('musicdeck:android-network-changed', { detail: s })); })()",
+            null,
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,22 +213,32 @@ class ServerActivity : AppCompatActivity() {
         startupUrl = if (restoredRoute != null || savedInstanceState != null || intent.getBooleanExtra(RESUME_SAVED, false)) {
             resumeUrl(restoredRoute ?: gateway)
         } else gateway.toString()
+        val density = resources.displayMetrics.density
+        val logoSizePx = (84f * density).roundToInt()
+        val gapPx = (16f * density).roundToInt()
+        val sidePadPx = (24f * density).roundToInt()
+        val nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val isDark = nightMode == Configuration.UI_MODE_NIGHT_YES
         startupStatus = TextView(this).apply {
-            text = "Connecting to MusicDeck…"
+            text = ""
             gravity = Gravity.CENTER
+            setTextColor(if (isDark) 0xffe4e4e7.toInt() else 0xff111827.toInt())
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        startupPanel = LinearLayout(this).apply {
+        startupErrorGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            val nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-            setBackgroundColor(if (nightMode == Configuration.UI_MODE_NIGHT_YES) 0xff121212.toInt() else 0xfffafafa.toInt())
-            addView(startupStatus)
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            setPadding(sidePadPx, gapPx, sidePadPx, 0)
+            addView(startupStatus, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = gapPx })
             addView(Button(context).apply {
                 text = "Retry connection"
                 setOnClickListener {
-                    triedCachedShell = false
-                    retryDelay = 3000L
+                    splashState.onManualRetry()
+                    renderStartupPanel()
                     loadGateway()
                 }
             })
@@ -183,12 +247,60 @@ class ServerActivity : AppCompatActivity() {
                 setOnClickListener { openServerSetup(fromDevice = true) }
             })
         }
+        val startupLogo = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher_foreground)
+            contentDescription = getString(R.string.app_name)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        startupPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(if (isDark) 0xff07080a.toInt() else 0xffffffff.toInt())
+            addView(startupLogo, LinearLayout.LayoutParams(logoSizePx, logoSizePx))
+            addView(startupErrorGroup, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+        }
+        renderStartupPanel()
         content = FrameLayout(this).apply { addView(startupPanel, FrameLayout.LayoutParams(-1, -1)) }
         setContentView(content)
+        ViewCompat.setOnApplyWindowInsetsListener(content) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeBottomPx = if (windowInsets.isVisible(WindowInsetsCompat.Type.ime())) ime.bottom else 0
+            startupPanel.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, imeBottomPx))
+            view.setPadding(0, 0, 0, imeBottomPx)
+            val next = AndroidSystemInsets.fromPixels(
+                topPx = bars.top,
+                rightPx = bars.right,
+                bottomPx = if (imeBottomPx > 0) 0 else bars.bottom,
+                leftPx = bars.left,
+                density = resources.displayMetrics.density,
+                imeBottomPx = imeBottomPx,
+            )
+            if (next != systemInsets) {
+                systemInsets = next
+                pushSystemInsets()
+            }
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(content)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val view = webView
-                if (!waitingForShell && view?.canGoBack() == true) view.goBack() else moveTaskToBack(true)
+                if (waitingForShell || view == null) {
+                    moveTaskToBack(true)
+                    return
+                }
+                view.evaluateJavascript(
+                    "(function(){ return typeof window.__musicdeckDismissOverlay === 'function' && window.__musicdeckDismissOverlay() === true; })()",
+                ) { result ->
+                    if (result == "true") return@evaluateJavascript
+                    if (view === webView && view.canGoBack()) view.goBack() else moveTaskToBack(true)
+                }
             }
         })
         // A restored WebView history entry does not restore its display. Navigate
@@ -211,11 +323,17 @@ class ServerActivity : AppCompatActivity() {
         val view = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.mediaPlaybackRequiresUserGesture = false
             settings.userAgentString += " MusicDeckAndroid"
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                    if (view === webView) playbackBridge?.resetDocument()
+                    if (view === webView) {
+                        playbackBridge?.resetDocument()
+                        pushSystemInsets(view)
+                        pushNetworkState(view)
+                    }
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -247,6 +365,7 @@ class ServerActivity : AppCompatActivity() {
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
+                    if (view === webView) pushSystemInsets(view)
                     if (view !== webView || !waitingForShell || loadFailed || !isGatewayOrigin(Uri.parse(url))) return
                     ui.removeCallbacks(readinessCheck)
                     ui.post(readinessCheck)
@@ -257,11 +376,13 @@ class ServerActivity : AppCompatActivity() {
                         // Keep the native session running while its UI reconnects.
                         disposeWebView(rendererGone = true)
                         startupUrl = resumeUrl()
-                        triedCachedShell = false
-                        waitingForShell = true
-                        loadFailed = false
-                        startupPanel.visibility = View.VISIBLE
-                        showReconnect("Restoring MusicDeck…")
+                        loadFailed = true
+                        ui.removeCallbacks(loadTimeout)
+                        ui.removeCallbacks(splashSafetyTimeout)
+                        ui.removeCallbacks(readinessCheck)
+                        val decision = splashState.onRenderProcessGone("Restoring MusicDeck…")
+                        renderStartupPanel()
+                        if (foreground) ui.postDelayed(retry, decision.retryDelayMs)
                     }
                     return true
                 }
@@ -300,17 +421,51 @@ class ServerActivity : AppCompatActivity() {
                 }
             """.trimIndent(), setOf("${gateway.scheme}://${gateway.encodedAuthority}"))
         }
-        playbackBridge = AndroidPlaybackBridge(this, gateway).also { it.install(view); it.setVisible(foreground) }
+        playbackBridge = AndroidPlaybackBridge(this, gateway) { active ->
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) onDownloadsActiveChanged(active)
+            }
+        }.also { it.install(view); it.setVisible(foreground) }
         content.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
+        ViewCompat.requestApplyInsets(content)
         return view
+    }
+
+    private fun pushSystemInsets(target: WebView? = webView) {
+        target?.evaluateJavascript(systemInsets.cssUpdateScript(), null)
+    }
+
+    private fun renderStartupPanel() {
+        when (splashState.mode) {
+            AndroidStartupSplashMode.SPLASH -> {
+                startupPanel.visibility = View.VISIBLE
+                startupErrorGroup.visibility = View.GONE
+            }
+            AndroidStartupSplashMode.ERROR -> {
+                startupStatus.text = splashState.statusMessage
+                startupErrorGroup.visibility = View.VISIBLE
+                startupPanel.visibility = View.VISIBLE
+            }
+            AndroidStartupSplashMode.DISMISSED -> {
+                startupPanel.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun armSplashSafetyTimeout() {
+        ui.removeCallbacks(splashSafetyTimeout)
+        if (foreground && waitingForShell && splashState.mode == AndroidStartupSplashMode.SPLASH) {
+            ui.postDelayed(splashSafetyTimeout, AndroidStartupSplashState.HARD_SAFETY_TIMEOUT_MS)
+        }
     }
 
     private fun loadGateway(cached: Boolean = false) {
         if (isFinishing || isDestroyed || openingSetup) return
         ++navigation
         booted = false
-        retryCachedShell = false
         loadFailed = false
+        splashState.onStartLoad()
+        renderStartupPanel()
         ui.removeCallbacks(retry)
         ui.removeCallbacks(loadTimeout)
         ui.removeCallbacks(readinessCheck)
@@ -318,7 +473,10 @@ class ServerActivity : AppCompatActivity() {
         // route had a lazy chunk the worker has never seen.
         val url = if (cached) resumeUrl(gateway.buildUpon().path("/downloads").build(), cached = true) else startupUrl
         (webView ?: installWebView()).loadUrl(url)
-        if (foreground) ui.postDelayed(loadTimeout, 15000)
+        if (foreground) {
+            ui.postDelayed(loadTimeout, AndroidStartupSplashState.INITIAL_LOAD_TIMEOUT_MS)
+            armSplashSafetyTimeout()
+        }
     }
 
     private fun resumeUrl(route: Uri = gateway, cached: Boolean = false): String {
@@ -361,29 +519,30 @@ class ServerActivity : AppCompatActivity() {
             if (ready == "\"booting\"" && !booted) {
                 booted = true
                 ui.removeCallbacks(loadTimeout)
-                ui.postDelayed(loadTimeout, 10000)
+                ui.postDelayed(loadTimeout, AndroidStartupSplashState.BOOTED_READY_TIMEOUT_MS)
             }
             if (ready != "\"ready\"") {
                 ui.postDelayed(readinessCheck, 200)
                 return@evaluateJavascript
             }
-            waitingForShell = false
-            retryDelay = 3000L
+            splashState.onShellReady()
             ui.removeCallbacks(loadTimeout)
-            startupPanel.visibility = View.GONE
+            ui.removeCallbacks(splashSafetyTimeout)
+            renderStartupPanel()
         }
     }
 
-    private fun showReconnect(message: String = "Offline · Reconnecting to MusicDeck…") {
+    private fun showReconnect(message: String = "Offline · Reconnecting to MusicDeck…", revealErrorImmediately: Boolean = false) {
         if (loadFailed || isFinishing || isDestroyed || openingSetup) return
         loadFailed = true
         ui.removeCallbacks(loadTimeout)
         ui.removeCallbacks(readinessCheck)
-        startupStatus.text = message
-        retryCachedShell = !triedCachedShell
-        triedCachedShell = true
-        if (foreground) ui.postDelayed(retry, if (retryCachedShell) 150 else retryDelay)
-        retryDelay = (retryDelay * 2).coerceAtMost(20000L)
+        val decision = splashState.onLoadFailure(message, revealErrorImmediately)
+        if (decision.mode == AndroidStartupSplashMode.ERROR) {
+            ui.removeCallbacks(splashSafetyTimeout)
+        }
+        renderStartupPanel()
+        if (foreground) ui.postDelayed(retry, decision.retryDelayMs)
     }
 
     @androidx.annotation.OptIn(UnstableApi::class)
@@ -392,8 +551,10 @@ class ServerActivity : AppCompatActivity() {
         openingSetup = true
         ui.removeCallbacks(retry)
         ui.removeCallbacks(loadTimeout)
+        ui.removeCallbacks(splashSafetyTimeout)
         ui.removeCallbacks(readinessCheck)
         playbackBridge?.stopPlayback()
+        MusicDeckDownloadService.stop(this)
         if (fromDevice) MusicDeckPlaybackService.stopForDeviceServerSwitch(gateway)
         fun open() {
             if (isFinishing || isDestroyed) return
@@ -417,29 +578,50 @@ class ServerActivity : AppCompatActivity() {
     private fun effectivePort(url: Uri): Int =
         if (url.port != -1) url.port else if (url.scheme == "https") 443 else 80
 
+    private fun onDownloadsActiveChanged(active: Boolean) {
+        when (lifecycleState.onDownloadsActiveChanged(active)) {
+            WebViewPauseAction.PAUSE -> webView?.onPause()
+            WebViewPauseAction.RESUME -> webView?.onResume()
+            WebViewPauseAction.NONE -> Unit
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        foreground = true
+        val effect = lifecycleState.onResume()
         playbackBridge?.setVisible(true)
-        webView?.onResume()
+        if (effect.shouldResumeWebView) {
+            webView?.onResume()
+        }
+        pushSystemInsets()
         if (waitingForShell) {
-            if (loadFailed) loadGateway(retryCachedShell)
+            if (loadFailed) loadGateway(splashState.retryCachedShell)
             else if (webView != null) {
                 ui.removeCallbacks(loadTimeout)
-                ui.postDelayed(loadTimeout, 15000)
+                ui.postDelayed(loadTimeout, AndroidStartupSplashState.INITIAL_LOAD_TIMEOUT_MS)
+                armSplashSafetyTimeout()
                 ui.removeCallbacks(readinessCheck)
                 ui.post(readinessCheck)
             }
+        } else if (effect.returningFromBackground) {
+            notifyPlaybackNetworkAvailable()
+            webView?.evaluateJavascript(
+                "window.dispatchEvent(new Event('musicdeck:android-app-resumed'))",
+                null,
+            )
         }
     }
 
     override fun onPause() {
-        foreground = false
+        val shouldPauseWebView = lifecycleState.onPause()
         ui.removeCallbacks(retry)
         ui.removeCallbacks(loadTimeout)
+        ui.removeCallbacks(splashSafetyTimeout)
         ui.removeCallbacks(readinessCheck)
         playbackBridge?.setVisible(false)
-        webView?.onPause()
+        if (shouldPauseWebView) {
+            webView?.onPause()
+        }
         if (::gateway.isInitialized) CookieManager.getInstance().flush()
         super.onPause()
     }
@@ -452,6 +634,7 @@ class ServerActivity : AppCompatActivity() {
     private fun disposeWebView(rendererGone: Boolean = false) {
         val view = webView ?: return
         webView = null
+        lifecycleState.onWebViewDisposed()
         playbackBridge?.close(rendererGone)
         playbackBridge = null
         val picker = fileCallback

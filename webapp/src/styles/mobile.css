@@ -1,9 +1,9 @@
 :root[data-layout-shell="mobile"] {
   --mobile-gutter: 18px;
-  --mobile-left: max(var(--mobile-gutter), env(safe-area-inset-left, 0px));
-  --mobile-right: max(var(--mobile-gutter), env(safe-area-inset-right, 0px));
-  --mobile-safe-top: env(safe-area-inset-top, 0px);
-  --mobile-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --mobile-left: max(var(--mobile-gutter), var(--safe-area-left));
+  --mobile-right: max(var(--mobile-gutter), var(--safe-area-right));
+  --mobile-safe-top: var(--safe-area-top);
+  --mobile-safe-bottom: var(--safe-area-bottom);
   --mobile-header: calc(60px + var(--mobile-safe-top));
   --mobile-nav: calc(58px + var(--mobile-safe-bottom));
   --mobile-player-height: 62px;
@@ -82,8 +82,10 @@
 :root[data-layout-shell="mobile"] .main.sidebar-open {
   --main-padding-x: var(--mobile-gutter);
   --main-padding-top: 20px;
+  --main-scroll-clearance: 32px;
   inset: var(--mobile-header) 0 var(--mobile-dock);
-  padding: 0 max(0px, calc(env(safe-area-inset-right, 0px) - var(--mobile-gutter))) 24px max(0px, calc(env(safe-area-inset-left, 0px) - var(--mobile-gutter)));
+  padding: 0 max(0px, calc(var(--safe-area-right) - var(--mobile-gutter))) var(--main-scroll-clearance) max(0px, calc(var(--safe-area-left) - var(--mobile-gutter)));
+  scroll-padding-bottom: var(--main-scroll-clearance);
   border: 0;
   border-radius: 0;
   overscroll-behavior-y: contain;
@@ -143,7 +145,15 @@
   padding-inline: 0;
 }
 :root[data-layout-shell="mobile"] :is(.album-actions, .artist-header .full-hero-actions) :is(.album-play, .artist-play, .detail-secondary-action, .artist-follow-control button) { min-height: 44px; }
-:root[data-layout-shell="mobile"] :is(.album-actions, .artist-header .full-hero-actions) .detail-secondary-action { width: 44px; }
+:root[data-layout-shell="mobile"] :is(.album-actions, .artist-header .full-hero-actions) .detail-secondary-action {
+  min-width: 44px;
+  width: auto;
+  padding: 0 14px;
+}
+:root[data-layout-shell="mobile"] :is(.album-actions, .artist-header .full-hero-actions) > .detail-secondary-action:not(.album-import-action) {
+  width: 44px;
+  padding: 0;
+}
 :root[data-layout-shell="mobile"] .artist-page > .artist-tracks { margin-bottom: 24px; }
 
 :root[data-layout-shell="mobile"] :is(.artist-grid, .search-group-albums .album-grid) {
@@ -390,7 +400,7 @@
 :root[data-layout-shell="mobile"] .library-header { display: grid; align-items: start; gap: 12px; }
 :root[data-layout-shell="mobile"] .library-actions { flex-wrap: wrap; row-gap: 6px; }
 :root[data-layout-shell="mobile"] .library:has(.mobile-playlists) .library-header { margin-bottom: 4px; }
-.mobile-playlists { margin-bottom: 28px; }
+.mobile-playlists { margin-bottom: 28px; padding-bottom: 12px; }
 .mobile-playlists-actions {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -414,6 +424,40 @@
 }
 .mobile-playlist-new > [aria-hidden] { color: var(--accent-text); font-size: 21px; line-height: 1; }
 .mobile-playlists-actions .collector-panel { min-width: 0; margin: 0; }
+.mobile-playlists-tools {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.mobile-playlist-trash-btn {
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.track-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  touch-action: none;
+  cursor: grab;
+}
+.track-drag-handle:active {
+  color: var(--accent-text);
+  cursor: grabbing;
+}
+.track-drag-handle:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
 .mobile-playlists-actions .collector-panel-heading { flex-wrap: nowrap; }
 .mobile-playlists-actions .folder-sort-trigger { min-width: 44px; min-height: 44px; justify-content: center; }
 .mobile-playlists-actions:has(.playlist-track-search) { grid-template-columns: minmax(0, 1fr); }
@@ -450,9 +494,32 @@
 .mobile-playlist-cover img { width: 100%; height: 100%; object-fit: cover; }
 .mobile-playlist-cover .playlist-cover-icon { font-size: 24px; }
 .mobile-playlist-cover.smart-playlist-cover { background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-app)); }
+.mobile-playlist-row--create { margin-top: 4px; }
+.mobile-playlist-create-row {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 64px;
+  padding: 4px 12px 4px 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.mobile-playlist-cover--create {
+  border: 1px dashed color-mix(in srgb, var(--accent) 42%, transparent);
+  background-color: color-mix(in srgb, var(--accent) 12%, var(--placeholder-surface));
+  color: var(--accent-text);
+}
 .mobile-playlist-info { flex: 1; min-width: 0; }
-.mobile-playlist-info .playlist-title { display: block; }
-.mobile-playlist-info .playlist-title { margin-bottom: 2px; }
+.mobile-playlist-info .playlist-title { display: block; margin-bottom: 2px; }
+.mobile-playlist-create-row .playlist-title { margin-bottom: 0; }
 .mobile-playlist-info .playlist-meta { font-size: 12px; }
 .mobile-playlist-row.is-current .playlist-title { color: var(--accent-text); }
 .mobile-playlist-row .track-equalizer { flex: 0 0 auto; }
@@ -471,7 +538,7 @@
 @media (hover: hover) {
   .mobile-playlist-row:hover, .mobile-playlist-new:hover { background: rgb(var(--tint-rgb) / 6%); }
 }
-.mobile-playlists :is(.mobile-playlist-link, .mobile-playlist-new, .mobile-playlist-more):focus-visible {
+.mobile-playlists :is(.mobile-playlist-link, .mobile-playlist-create-row, .mobile-playlist-new, .mobile-playlist-more):focus-visible {
   outline: var(--focus-ring);
   outline-offset: -2px;
 }
@@ -532,7 +599,7 @@
 .mobile-nav-item:focus-visible { outline: var(--focus-ring); outline-offset: -3px; border-radius: 10px; }
 
 .player.mobile-player {
-  inset: auto max(8px, env(safe-area-inset-right, 0px)) calc(var(--mobile-nav) + 5px) max(8px, env(safe-area-inset-left, 0px));
+  inset: auto max(8px, var(--safe-area-right)) calc(var(--mobile-nav) + 5px) max(8px, var(--safe-area-left));
   height: var(--mobile-player-height);
   grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 2px;
@@ -551,6 +618,18 @@
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border-hover));
 }
 .player.mobile-player[hidden], .player-audio-tools-mobile:empty { display: none; }
+:root[data-layout-shell="mobile"]:is(
+  [data-android-ime-open="true"],
+  :has(input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="color"]):focus, textarea:focus, [contenteditable="true"]:focus)
+) {
+  --mobile-dock: 0px;
+}
+:root[data-layout-shell="mobile"]:is(
+  [data-android-ime-open="true"],
+  :has(input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="color"]):focus, textarea:focus, [contenteditable="true"]:focus)
+) :is(.mobile-nav, .player.mobile-player) {
+  display: none;
+}
 .mobile-player-toast {
   position: fixed;
   z-index: 23;
@@ -614,7 +693,7 @@
 
 :root[data-layout-shell="mobile"] .queue-sidebar {
   display: flex;
-  inset: calc(var(--mobile-header) + 6px) max(8px, env(safe-area-inset-right, 0px)) calc(var(--mobile-dock) + 4px) max(8px, env(safe-area-inset-left, 0px));
+  inset: calc(var(--mobile-header) + 6px) max(8px, var(--safe-area-right)) calc(var(--mobile-dock) + 4px) max(8px, var(--safe-area-left));
   z-index: 25;
   width: auto;
   background: var(--aside-surface);

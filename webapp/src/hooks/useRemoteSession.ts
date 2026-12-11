@@ -899,6 +899,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     };
     window.addEventListener("online", recoverTransport);
     window.addEventListener("musicdeck:android-network-available", recoverTransport);
+    window.addEventListener("musicdeck:android-app-resumed", recoverTransport);
     const publishState = () => {
       if (sessionRevoked || socket.current?.readyState !== WebSocket.OPEN) return;
       const state = adapterRef.current.state();
@@ -971,6 +972,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       window.removeEventListener("pageshow", pageShown);
       window.removeEventListener("online", recoverTransport);
       window.removeEventListener("musicdeck:android-network-available", recoverTransport);
+      window.removeEventListener("musicdeck:android-app-resumed", recoverTransport);
       releaseSocketOwnership();
       clearOwnershipLease();
       adapterRef.current.setPlaybackLeaseDeadline?.(null);

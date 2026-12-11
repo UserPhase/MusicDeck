@@ -37,6 +37,14 @@
 .track-list-header-duration { text-align: right; }
 .track-not-downloaded .track-title { color: var(--text-muted); }
 .track-not-downloaded .track-play { cursor: default; }
+.track.track-offline-unavailable { cursor: default; }
+.track.track-offline-unavailable :is(.track-info, .track-album, .track-duration, .track-number-text, .track-date-added) { opacity: 0.56; }
+.track.track-offline-unavailable .track-title { color: var(--text-muted); }
+.track.track-offline-unavailable .track-cover-art { filter: grayscale(0.78) opacity(0.54); }
+.track.track-offline-unavailable:hover .track-cover-art,
+.track.track-offline-unavailable:focus-within .track-cover-art { filter: grayscale(0.78) opacity(0.54); }
+.track.track-offline-unavailable .track-play { background: var(--control-surface); color: var(--text-muted); cursor: not-allowed; }
+.track.track-offline-unavailable:hover { background: rgb(var(--tint-rgb) / 4%); }
 .album-completion { color: var(--text-muted); }
 
 .track { display: grid; grid-template-columns: var(--track-grid-columns); gap: var(--track-grid-gap); align-items: center; min-height: 4rem; padding: .625rem 1rem; border: 0; border-radius: .375rem; background: transparent; transition: background 0.15s ease; }

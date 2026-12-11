@@ -60,12 +60,14 @@ function PlayerProgress({ player, compact = false, inline = false, label = "Song
   const { currentSong, isPlaying, isBuffering, isRemotePlayback, duration, isSeekable, seek, readPlaybackPosition } = player;
   const currentTime = usePlaybackDisplayPosition(player);
   const progressRef = useRef(null);
+  const isDraggingRef = useRef(false);
+  const dragPercentRef = useRef(null);
   const visualActive = useVisualActivity();
   const desktop = isDesktopRuntime();
   const animateProgress = Boolean((!desktop || isRemotePlayback) && visualActive && currentSong && duration > 0 && isPlaying && !isBuffering && readPlaybackPosition);
 
   useLayoutEffect(() => {
-    if (!visualActive) return;
+    if (!visualActive || isDraggingRef.current) return;
     const position = (!desktop || isRemotePlayback) && currentSong && readPlaybackPosition ? readPlaybackPosition() : currentTime;
     paintProgress(progressRef.current, progressPercent(position, duration));
   }, [currentSong, currentTime, duration, animateProgress, readPlaybackPosition, visualActive, desktop, isRemotePlayback]);
@@ -77,10 +79,12 @@ function PlayerProgress({ player, compact = false, inline = false, label = "Song
     let previousPercent;
     let frame;
     const draw = () => {
-      const percent = progressPercent(readPlaybackPosition(), duration);
-      if (previousPercent !== percent) {
-        paintProgress(progress, percent);
-        previousPercent = percent;
+      if (!isDraggingRef.current) {
+        const percent = progressPercent(readPlaybackPosition(), duration);
+        if (previousPercent !== percent) {
+          paintProgress(progress, percent);
+          previousPercent = percent;
+        }
       }
       frame = requestAnimationFrame(draw);
     };
@@ -91,6 +95,25 @@ function PlayerProgress({ player, compact = false, inline = false, label = "Song
 
   if (compact) return <div className="mobile-player-progress" ref={progressRef} aria-hidden="true" />;
 
+  const commitDrag = (element) => {
+    if (!isDraggingRef.current) return;
+    const target = dragPercentRef.current ?? element.valueAsNumber;
+    isDraggingRef.current = false;
+    dragPercentRef.current = null;
+    if (Number.isFinite(target)) {
+      paintProgress(element, target);
+      seek(target);
+    }
+  };
+
+  const cancelDrag = (element) => {
+    if (!isDraggingRef.current) return;
+    isDraggingRef.current = false;
+    dragPercentRef.current = null;
+    const position = (!desktop || isRemotePlayback) && currentSong && readPlaybackPosition ? readPlaybackPosition() : currentTime;
+    paintProgress(element, progressPercent(position, duration));
+  };
+
   const scrubber = (
     <input
       ref={progressRef}
@@ -99,9 +122,20 @@ function PlayerProgress({ player, compact = false, inline = false, label = "Song
       max="100"
       step="any"
       defaultValue={0}
+      onPointerDown={(event) => {
+        isDraggingRef.current = true;
+        dragPercentRef.current = event.currentTarget.valueAsNumber;
+      }}
+      onPointerUp={(event) => commitDrag(event.currentTarget)}
+      onPointerCancel={(event) => cancelDrag(event.currentTarget)}
+      onBlur={(event) => commitDrag(event.currentTarget)}
       onChange={(event) => {
         const percent = event.currentTarget.valueAsNumber;
         paintProgress(event.currentTarget, percent);
+        if (isDraggingRef.current) {
+          dragPercentRef.current = percent;
+          return;
+        }
         seek(percent);
       }}
       disabled={!currentSong || !(duration > 0) || isSeekable === false}
@@ -224,7 +258,7 @@ function MobilePlayer({ hidden = false, mini = false, soundcloud = false, hideDe
       {playbackMessage && <div className="player-toast" role="status">{playbackMessage}</div>}
       <button type="button" className="mobile-player-track" ref={nowPlayingButtonRef} onClick={onOpenNowPlaying}
         aria-label={currentSong?.title ? `Open Now Playing: ${currentSong.title}` : "Open Now Playing"}
-        aria-haspopup="dialog">
+        aria-haspopup={onOpenNowPlaying ? "dialog" : undefined}>
         <span className="now-cover" aria-hidden="true">
           {coverUrl ? <img src={coverUrl} onError={onCoverError} alt="" width="56" height="56" /> : "♫"}
         </span>
@@ -235,7 +269,7 @@ function MobilePlayer({ hidden = false, mini = false, soundcloud = false, hideDe
             {!playbackUnavailable && isPreview && " · Preview"}
           </span>}
         </span>
-        {!mini && <svg className="mobile-player-expand" viewBox="0 0 24 24" aria-hidden="true">
+        {!mini && Boolean(onOpenNowPlaying) && <svg className="mobile-player-expand" viewBox="0 0 24 24" aria-hidden="true">
           <path d="m6 15 6-6 6 6" />
         </svg>}
       </button>

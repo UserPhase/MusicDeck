@@ -7,6 +7,7 @@ import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
 import { cancelAcquisition, getAcquisitions, retryAcquisition } from "../api/musicdeck";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { ANDROID_APP_RESUMED_EVENT, resetNetworkResumeTrackingForTests } from "../services/networkResume";
 
 jest.mock("../context/AuthContext", () => ({ useAuth: jest.fn() }));
 jest.mock("../context/PlayerContext", () => ({ usePlayer: jest.fn() }));
@@ -35,7 +36,10 @@ beforeEach(() => {
   (storageBoundary as jest.Mock).mockResolvedValue({ mode: "web", usage: 100, quota: 1000, persistent: false });
   Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
 });
-afterEach(() => { Object.defineProperty(navigator, "onLine", { configurable: true, value: true }); });
+afterEach(() => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  resetNetworkResumeTrackingForTests();
+});
 
 test("opens verified downloads offline without treating the local account as authenticated", async () => {
   mount();
@@ -131,4 +135,77 @@ test("saves the Favorites rule and reports integrity diagnostic results", async 
   await waitFor(() => expect(screen.getByRole("button", { name: "Verify Offline Files Integrity" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Verify Offline Files Integrity" }));
   expect(await screen.findByText("1 files verified. 2 files need downloading again.")).toBeInTheDocument();
+});
+
+test("shows reconnecting status instead of a network error for queued retrying jobs and suppresses transient post-resume server download blips", async () => {
+  jest.useFakeTimers();
+  try {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+    (useAuth as jest.Mock).mockReturnValue({ isAuthenticated: true, session: { id: "alice" } });
+    (engine.getSnapshot as jest.Mock).mockReturnValue({
+      tracks: [track],
+      jobs: [{
+        key: "job-1",
+        owner: "alice",
+        track: { id: "two", title: "Retrying song" },
+        quality: "320kbps",
+        automatic: false,
+        state: "queued",
+        received: 1024,
+        total: 4096,
+        attempts: 1,
+        retryAt: Date.now() + 2000,
+        leaseUntil: 0,
+        token: "",
+        error: "Failed to fetch",
+      }],
+      collections: [],
+      error: null,
+    });
+    (getAcquisitions as jest.Mock)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce([]);
+
+    window.dispatchEvent(new Event(ANDROID_APP_RESUMED_EVENT));
+    const view = mount();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/Reconnecting…/)).toBeInTheDocument();
+    expect(screen.queryByText("Failed to fetch")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Couldn’t refresh server downloads/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      jest.advanceTimersByTime(1100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("No server downloads yet.")).toBeInTheDocument();
+    view.unmount();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("uses lightweight hasReadableTrack on mount instead of full SHA-256 readVerifiedTrack and allows removing collection cards", async () => {
+  const hasReadableTrack = jest.fn().mockResolvedValue(true);
+  const removeCollection = jest.fn().mockResolvedValue(undefined);
+  (engine as any).hasReadableTrack = hasReadableTrack;
+  (engine as any).removeCollection = removeCollection;
+  try {
+    mount();
+    await screen.findByRole("button", { name: "Play Saved song" });
+    expect(hasReadableTrack).toHaveBeenCalledWith("one");
+    expect(engine.readVerifiedTrack).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Playlists" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(removeCollection).toHaveBeenCalledWith("playlist", undefined));
+  } finally {
+    delete (engine as any).hasReadableTrack;
+    delete (engine as any).removeCollection;
+  }
 });

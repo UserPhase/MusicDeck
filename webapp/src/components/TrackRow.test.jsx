@@ -4,6 +4,7 @@ import { Profiler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import TrackRow from "./TrackRow";
+import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
 
 
 const mockTogglePlay = jest.fn();
@@ -232,4 +233,66 @@ test("offers a re-download for a damaged offline copy and explains failures", as
   expect(await screen.findByText(/Not enough storage on this device/)).toBeInTheDocument();
   expect(mockDownloadToDevice).toHaveBeenCalledWith("track-damaged", "320kbps", damaged);
   consoleError.mockRestore();
+});
+
+test("dims un-downloaded tracks offline, blocks broken playback attempts, and keeps downloaded tracks playable", () => {
+  const onLineSpy = jest.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+  const ownerSpy = jest.spyOn(offlineDownloadEngine, "getOwner").mockReturnValue("alice");
+  const snapshotSpy = jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({
+    tracks: [{
+      key: "alice:track-downloaded",
+      owner: "alice",
+      track_id: "track-downloaded",
+      track: { id: "track-downloaded", title: "Saved Signal", artist: "MusicDeck" },
+      file_size: 512,
+      checksum: "sha",
+      status: "verified",
+      quality: "320kbps",
+      downloaded_at: new Date().toISOString(),
+    }],
+    jobs: [],
+    collections: [],
+    error: null,
+  });
+
+  const feedbackMessages = [];
+  const onFeedback = (event) => feedbackMessages.push(event.detail);
+  window.addEventListener("musicdeck:track-action-feedback", onFeedback);
+
+  try {
+    const onPlay = jest.fn();
+    const unDownloadedSong = { ...song, id: "track-cloud", title: "Cloud Only" };
+    const downloadedSong = { ...song, id: "track-downloaded", title: "Saved Signal" };
+
+    render(
+      <MemoryRouter>
+        <TrackRow song={unDownloadedSong} index={0} onPlay={onPlay} />
+        <TrackRow song={downloadedSong} index={1} onPlay={onPlay} />
+      </MemoryRouter>,
+    );
+
+    const rows = screen.getAllByRole("row");
+    expect(rows[0]).toHaveClass("track-offline-unavailable");
+    expect(rows[0]).toHaveAttribute("aria-disabled", "true");
+    expect(rows[0]).toHaveAttribute("data-offline-unavailable", "true");
+
+    fireEvent.click(rows[0]);
+    expect(onPlay).not.toHaveBeenCalled();
+    expect(feedbackMessages).toContain("This track isn't downloaded for offline playback.");
+
+    expect(rows[1]).not.toHaveClass("track-offline-unavailable");
+    expect(rows[1]).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(rows[1]);
+    expect(onPlay).toHaveBeenCalledWith(downloadedSong, 1);
+
+    // Opening the track menu offline disables Download to Device with clear offline text instead of hanging.
+    fireEvent.click(screen.getByRole("button", { name: "More options for Cloud Only" }));
+    const offlineDownloadItem = screen.getByRole("menuitem", { name: "Offline — connect to download" });
+    expect(offlineDownloadItem).toBeDisabled();
+  } finally {
+    window.removeEventListener("musicdeck:track-action-feedback", onFeedback);
+    onLineSpy.mockRestore();
+    ownerSpy.mockRestore();
+    snapshotSpy.mockRestore();
+  }
 });

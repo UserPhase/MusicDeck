@@ -23,6 +23,7 @@ import { DiscoveryArtwork } from "./DiscoveryCards";
 import { AlbumOfflineBadge, CollectionOfflineBadge } from "./OfflineAvailabilityBadge";
 import { useSmartPlaylists } from "../hooks/useSmartPlaylists";
 import { useVisualViewportBounds } from "../hooks/useVisualViewportBounds";
+import { useBackOverlay } from "../services/backOverlayStack";
 import SmartPlaylistBuilder from "./SmartPlaylistBuilder";
 
 const navigation = [
@@ -167,7 +168,15 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
   const triggerRef = useRef(null);
   const modalRef = useRef(null);
   const modalBackdropRef = useRef(null);
-  useVisualViewportBounds(modalBackdropRef, Boolean(modalStep && modalStep !== "advanced-mix"));
+  const createModalOpen = Boolean(modalStep && modalStep !== "advanced-mix");
+  useVisualViewportBounds(modalBackdropRef, createModalOpen);
+  useBackOverlay(createModalOpen, () => {
+    if (busy) return false;
+    if (modalStep === "progress" && importJob && (importJob.status === "queued" || importJob.status === "running")) minimize();
+    setModalStep(null);
+    triggerRef.current?.focus();
+    return true;
+  });
   const handledImportRef = useRef(null);
   const lastOpenTokenRef = useRef(openProgressToken);
 

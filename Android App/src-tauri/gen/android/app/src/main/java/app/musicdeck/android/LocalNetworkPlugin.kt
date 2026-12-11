@@ -29,6 +29,7 @@ import java.net.InetAddress
 @Keep
 @TauriPlugin(permissions = [Permission(strings = ["android.permission.ACCESS_LOCAL_NETWORK"], alias = "localNetwork")])
 class LocalNetworkPlugin(private val host: Activity) : Plugin(host) {
+    @Keep
     @InvokeArg
     class ServerArgs {
         lateinit var url: String
@@ -38,6 +39,7 @@ class LocalNetworkPlugin(private val host: Activity) : Plugin(host) {
         var requestId: String? = null
     }
 
+    @Keep
     @InvokeArg
     class CancelArgs {
         lateinit var requestId: String

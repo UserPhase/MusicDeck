@@ -62,6 +62,17 @@
 .explore-album-image::after { position: absolute; inset: 45% 0 0; border-radius: 0 0 .5rem .5rem; background: linear-gradient(transparent, rgb(0 0 0 / 40%)); content: ""; pointer-events: none; }
 .explore-album-play { position: absolute; z-index: 1; right: .625rem; bottom: .625rem; display: grid; width: 2.5rem; height: 2.5rem; place-items: center; border: 0; border-radius: 50%; background: var(--accent); color: #111; font-size: .75rem; opacity: 0; cursor: pointer; transform: translateY(.35rem); transition: opacity 180ms ease, transform 180ms ease; }
 .explore-album:hover .explore-album-play, .explore-album:focus-within .explore-album-play { opacity: 1; transform: translateY(0); }
+.explore-album.is-offline-unavailable,
+.explore-artist.is-offline-unavailable { opacity: 0.54; }
+.explore-album.is-offline-unavailable .explore-artwork,
+.explore-artist.is-offline-unavailable .explore-artist-image { filter: grayscale(0.75); }
+.explore-album.is-offline-unavailable .explore-card-name,
+.explore-artist.is-offline-unavailable .explore-card-name { color: var(--text-muted); }
+.explore-album.is-offline-unavailable :is(.explore-album-play, .explore-album-play-inline) {
+  background: var(--control-surface);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
 .explore-album-caption { display: contents; }
 .explore-album-image .album-admin-actions { top: .625rem; right: .625rem; }
 .external-album-action { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2rem; margin-top: .5rem; padding: .3rem .8rem; border: 1px solid var(--accent); border-radius: 999px; background: transparent; color: var(--accent); font-size: .75rem; font-weight: 700; cursor: pointer; }

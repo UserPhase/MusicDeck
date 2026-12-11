@@ -26,9 +26,12 @@ import { normalizeTheme, readStoredTheme, THEME_SETTING_KEY, THEME_STORAGE_KEY }
 import {
   LAYOUT_PRESET_SETTING_KEY,
   LAYOUT_PRESET_STORAGE_KEY,
+  MOBILE_LAYOUT_QUERY,
+  MOBILE_LAYOUT_SHELL,
   normalizeLayoutPreset,
   readStoredLayoutPreset,
 } from "./utils/layoutPreset";
+import { useMediaQuery } from "./hooks/useMediaQuery";
 
 import { ImportProvider } from "./context/ImportContext";
 import { ServerDeletionProvider } from "./context/ServerDeletionContext";
@@ -59,6 +62,7 @@ import {
 import { BrandingProvider } from "./context/BrandingContext";
 import { PrivacyProvider } from "./context/PrivacyContext";
 import OfflineStatusBanner from "./components/OfflineStatusBanner";
+import BrandMark from "./components/BrandMark";
 import DownloadsView from "./views/DownloadsView";
 import NewReleasesView from "./views/NewReleasesView";
 import { PartyHostBridge } from "./components/playlists/PlaylistPartyPanel";
@@ -130,9 +134,9 @@ function AdminLayout() {
 }
 
 
-function AuthenticatedApp() {
-  const downloadSync = useAutoDownloadSync(true);
-  useEffect(refreshPlaylistsOnFocus, []);
+function AuthenticatedApp({ offlineOnly = false } = {}) {
+  const downloadSync = useAutoDownloadSync(!offlineOnly);
+  useEffect(() => (offlineOnly ? undefined : refreshPlaylistsOnFocus()), [offlineOnly]);
   const location = useLocation();
   const {
     activeSidebar,
@@ -170,16 +174,18 @@ function AuthenticatedApp() {
       }
     };
 
-    Promise.resolve()
-      .then(() => getUserSettings())
-      .then((settings) => {
-        if (cancelled) return;
-        applyTheme(readSetting(settings, THEME_SETTING_KEY));
-        applyLayoutPreset(readSetting(settings, LAYOUT_PRESET_SETTING_KEY));
-      })
-      .catch(() => {
-        // Fall back to the locally stored theme and layout preset.
-      });
+    if (!offlineOnly) {
+      Promise.resolve()
+        .then(() => getUserSettings())
+        .then((settings) => {
+          if (cancelled) return;
+          applyTheme(readSetting(settings, THEME_SETTING_KEY));
+          applyLayoutPreset(readSetting(settings, LAYOUT_PRESET_SETTING_KEY));
+        })
+        .catch(() => {
+          // Fall back to the locally stored theme and layout preset.
+        });
+    }
 
     function handleUserSettingsChanged(event) {
       applyTheme(event.detail?.[THEME_SETTING_KEY]);
@@ -191,7 +197,7 @@ function AuthenticatedApp() {
       cancelled = true;
       window.removeEventListener(USER_SETTINGS_CHANGED_EVENT, handleUserSettingsChanged);
     };
-  }, []);
+  }, [offlineOnly]);
 
   const toggleMute = useCallback(() => {
     if (volume > 0) {
@@ -253,7 +259,7 @@ function AuthenticatedApp() {
     <>
       {isDesktopRuntime() && <DesktopPlaybackBridge onMute={toggleMute} />}
       {!isAdminRoute && <AmbientBackground />}
-      <PartyHostBridge />
+      {!offlineOnly && <PartyHostBridge />}
       <CustomCssStyle />
       <CustomCssResetButton />
       {downloadSync.error && <p className="downloads-notice" role="status">{downloadSync.error}</p>}
@@ -288,7 +294,7 @@ function AuthenticatedApp() {
               <RouteBoundary>
                 <Routes>
                   <Route path="/" element={<Home soundcloud={layoutPreset === "soundcloud"} />} />
-                  <Route path="/login" element={<Navigate to="/" replace />} />
+                  <Route path="/login" element={offlineOnly ? <Login /> : <Navigate to="/" replace />} />
                   <Route path="/library" element={<Library />}>
                     <Route index element={<Navigate to="playlists" replace />} />
                     <Route path="tracks" element={<Tracks />} />
@@ -336,8 +342,36 @@ function AuthenticatedApp() {
 }
 
 
+function StandaloneDownloadsShell() {
+  const isMobile = useMediaQuery(MOBILE_LAYOUT_QUERY);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isMobile) {
+      root.dataset.layoutShell = MOBILE_LAYOUT_SHELL;
+      return () => {
+        if (root.dataset.layoutShell === MOBILE_LAYOUT_SHELL) {
+          delete root.dataset.layoutShell;
+        }
+      };
+    }
+    return undefined;
+  }, [isMobile]);
+
+  return (
+    <div className="standalone-downloads-layout">
+      <div className="standalone-downloads-scroll">
+        <DownloadsView />
+      </div>
+      <Player mobile={isMobile} />
+    </div>
+  );
+}
+
+
 function AppContent() {
-  const { status, isLoading, isAuthenticated, isReconnecting } = useAuth();
+  const { status, isLoading, isAuthenticated, isReconnecting, offlineOwner } = useAuth();
+  const location = useLocation();
 
   useEffect(() => {
     document.documentElement.dataset.musicdeckBooted = "true";
@@ -345,11 +379,30 @@ function AppContent() {
   }, [isLoading]);
 
   if (isLoading) {
-    return <div className="loading">Loading...</div>;
+    return (
+      <div className="app-boot-splash" role="status" aria-label="Loading MusicDeck">
+        <BrandMark size={72} />
+      </div>
+    );
   }
 
   if (!isAuthenticated) {
-    const downloads = <><DownloadsView /><Player /></>;
+    const canEnterOfflineShell = Boolean(offlineOwner) && status === "reconnecting";
+    const isAndroidResumeTimeout = canEnterOfflineShell
+      && navigator.onLine !== false
+      && location.pathname === "/"
+      && location.search.includes("android-resume=1");
+    if (canEnterOfflineShell && !isAndroidResumeTimeout) {
+      return (
+        <ImportProvider>
+          <ServerDeletionProvider>
+            <AuthenticatedApp offlineOnly />
+          </ServerDeletionProvider>
+        </ImportProvider>
+      );
+    }
+
+    const downloads = <StandaloneDownloadsShell />;
     const fallbackPath = isReconnecting || status === "downloads-only" || navigator.onLine === false ? "/downloads" : "/login";
     return (
       <>

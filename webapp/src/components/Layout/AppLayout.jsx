@@ -29,6 +29,7 @@ import MobileNavBar from "./MobileNavBar";
 import { MobileNavigationProvider } from "./MobileNavigation";
 import SidebarResizeHandle from "./SidebarResizeHandle";
 import { useMobilePlaybackOverlays } from "./useMobilePlaybackOverlays";
+import { useBackOverlay } from "../../services/backOverlayStack";
 
 const NOW_PLAYING_ID = "now-playing-sidebar";
 const QUEUE_ID = "playback-queue-sidebar";
@@ -183,6 +184,7 @@ function AppLayout({ preset = DEFAULT_LAYOUT_PRESET, children }) {
     setLibraryOpen(false);
     navToggleRef.current?.focus({ preventScroll: true });
   }, []);
+  useBackOverlay(libraryDrawerOpen, dismissLibrary);
 
   useLayoutEffect(() => {
     if (libraryDrawerOpen) libraryDrawerRef.current?.focus({ preventScroll: true });

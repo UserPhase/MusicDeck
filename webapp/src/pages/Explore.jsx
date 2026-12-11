@@ -16,6 +16,7 @@ import LightHero from "../components/Layout/LightHero";
 import ShelfCarousel from "../components/ui/ShelfCarousel";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
+import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 
 import { toAlbumRouteIdFromApiId } from "../utils/idResolver";
 import { uniqueTracks } from "../utils/uniqueTracks";
@@ -97,11 +98,13 @@ function ExploreContent({ local = false, soundcloud = false }) {
 
   const { playSong, playQueue, audioEngine, currentSong, isPlaying, togglePlay } = usePlayer();
   const mobile = useMobileLayout();
+  const offlineMode = useIsOfflineMode();
   const { albumState, artistState } = useDiscoveryPlayback(currentSong, isPlaying, mobile);
   const playbackRequest = useRef(0);
   useEffect(() => () => { playbackRequest.current += 1; }, []);
 
   useEffect(() => {
+    if (offlineMode) return undefined;
     let active = true;
     const load = (key, loader) => {
       Promise.resolve().then(loader).then((items) => {
@@ -158,7 +161,7 @@ function ExploreContent({ local = false, soundcloud = false }) {
       }])) }));
     });
     return () => { active = false; };
-  }, [local]);
+  }, [local, offlineMode]);
 
   const leadArtwork = mobile ? null : getCoverUrl(feeds.featured.items[0]?.coverArt, 640);
   useEffect(() => {
@@ -243,6 +246,20 @@ function ExploreContent({ local = false, soundcloud = false }) {
   }
 
   const albumShelfProps = { mobile, albumState, onPlay: playAlbum, onToggle: toggleAlbumPlayback };
+
+  if (offlineMode) {
+    return (
+      <div className="explore-page">
+        <div className="page-hero-gradient">
+          <LightHero className="explore-page-heading" title={soundcloud ? "Feed" : "Discover"} />
+        </div>
+        <div className="offline-feature-state" role="status">
+          <p>You&apos;re offline. Connect to your server to explore new music and recommendations.</p>
+          <Link className="offline-feature-link" to="/downloads">Open Downloads</Link>
+        </div>
+      </div>
+    );
+  }
 
   if (local) return <div className="explore-page" data-view-loading={localFeedKeys.some((key) => feeds[key].loading)}>
     <div className="page-hero-gradient">

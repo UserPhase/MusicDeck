@@ -10,6 +10,8 @@ import { usePlayer } from "../context/PlayerContext";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { toUnifiedTrack } from "../types/track";
 import { addSongToPlaylist, editPlaylistTracks, getPlaylists, getRecentlyPlayedPlaylists } from "../api/playlists";
+import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import { writeHomeMetadataCache } from "../services/storage/homeMetadataCache";
 
 jest.mock("../api/musicdeck", () => ({
   getAlbum: jest.fn(),
@@ -327,4 +329,112 @@ test("ranks local discover albums and artists from listening-based recommendatio
     const artistSection = screen.getByRole("region", { name: "Discover Artists" });
     expect(queryLayoutElement(artistSection, ".explore-artist")).toHaveTextContent("Justice");
   });
+});
+
+test("renders offline Home with non-blocking indicator, top Downloaded shelf, cached shelves, and dimmed un-downloaded items", async () => {
+  localStorage.clear();
+  const retrySession = jest.fn();
+  const downloadedAlbum = { id: "album-dl", name: "Discovery", artist: "Daft Punk", coverArt: "art-1" };
+  const unDownloadedAlbum = { id: "album-cloud", name: "Homework", artist: "Daft Punk", coverArt: "art-2" };
+  const downloadedSong = { id: "track-dl", title: "Digital Love", artist: "Daft Punk", album: "Discovery", albumId: "album-dl", duration: 241 };
+  const unDownloadedSong = { id: "track-cloud", title: "Around the World", artist: "Daft Punk", album: "Homework", albumId: "album-cloud", duration: 429 };
+
+  writeHomeMetadataCache("sam", {
+    recentAlbums: [downloadedAlbum, unDownloadedAlbum],
+    recentTracks: [downloadedSong, unDownloadedSong],
+    discoverArtists: [artist],
+  });
+
+  const savedManifest = {
+    key: "sam:track-dl",
+    owner: "sam",
+    track_id: "track-dl",
+    track: downloadedSong,
+    file_size: 1024,
+    checksum: "abc",
+    status: "verified",
+    quality: "320kbps",
+    downloaded_at: new Date().toISOString(),
+  };
+  const snapshotSpy = jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({
+    tracks: [savedManifest],
+    jobs: [],
+    collections: [{
+      key: "sam:album:album-dl",
+      owner: "sam",
+      kind: "album",
+      id: "album-dl",
+      name: "Discovery",
+      trackIds: ["track-dl"],
+      trackCount: 1,
+    }],
+    error: null,
+  });
+  const ownerSpy = jest.spyOn(offlineDownloadEngine, "getOwner").mockReturnValue("sam");
+  const onLineSpy = jest.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+
+  try {
+    jest.clearAllMocks();
+    getCoverUrl.mockImplementation((id) => id ? `/api/artwork/${id}` : null);
+    getArtistPortrait.mockResolvedValue(null);
+    getMusicBrainzArtistPortrait.mockResolvedValue(null);
+    getArtistTracks.mockResolvedValue([]);
+    useAuth.mockReturnValue({
+      status: "reconnecting",
+      session: null,
+      offlineOwner: "sam",
+      offlineProfile: { id: "sam", displayName: "Sam", username: "sam" },
+      isAuthenticated: false,
+      isReconnecting: true,
+      retrySession,
+    });
+    usePlayer.mockReturnValue({ playSong, playQueue, recentlyPlayed: [downloadedSong, unDownloadedSong], currentSong: null, isPlaying: false, togglePlay });
+    useMediaQuery.mockReturnValue(false);
+
+    render(<MemoryRouter><Home /></MemoryRouter>);
+
+    // Greeting uses remembered offline profile and non-blocking offline bar is visible.
+    expect(screen.getByRole("heading", { name: "Welcome back, Sam" })).toBeInTheDocument();
+    const offlineBar = screen.getByRole("status");
+    expect(offlineBar).toHaveTextContent(/Offline/i);
+    expect(within(offlineBar).getByRole("link", { name: "Downloads" })).toHaveAttribute("href", "/downloads");
+    fireEvent.click(within(offlineBar).getByRole("button", { name: "Retry" }));
+    expect(retrySession).toHaveBeenCalledTimes(1);
+
+    // Downloaded / Offline Ready shelf appears at the top above Continue Listening.
+    const downloadedShelf = screen.getByRole("region", { name: "Downloaded" });
+    const continueShelf = screen.getByRole("region", { name: "Continue Listening" });
+    expect(downloadedShelf.compareDocumentPosition(continueShelf) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(downloadedShelf).getByText("Offline Ready")).toBeInTheDocument();
+    expect(within(downloadedShelf).getByText("Digital Love")).toBeInTheDocument();
+
+    // Play all starts playing verified offline tracks without hitting network APIs.
+    fireEvent.click(within(downloadedShelf).getByRole("button", { name: /Play all/i }));
+    expect(playQueue).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ id: "track-dl", offlineOnly: true })]),
+      0,
+      expect.objectContaining({ type: "downloads" }),
+    );
+    expect(getAlbums).not.toHaveBeenCalled();
+
+    // Cached albums shelf renders; un-downloaded album is dimmed while downloaded album stays crisp.
+    const recentAlbumsShelf = screen.getByRole("region", { name: "Recently Added Albums" });
+    const albumCards = Array.from(queryLayoutElements(recentAlbumsShelf, ".explore-album"));
+    expect(albumCards).toHaveLength(2);
+    expect(albumCards[0]).not.toHaveClass("is-offline-unavailable");
+    expect(albumCards[1]).toHaveClass("is-offline-unavailable");
+    expect(albumCards[1]).toHaveAttribute("data-offline-unavailable", "true");
+
+    // Un-downloaded track in cached Recently Added Songs is dimmed and disabled; downloaded track stays playable.
+    const recentSongsShelf = screen.getByRole("region", { name: "Recently Added Songs" });
+    const trackRows = within(recentSongsShelf).getAllByRole("row");
+    expect(trackRows[0]).not.toHaveClass("track-offline-unavailable");
+    expect(trackRows[1]).toHaveClass("track-offline-unavailable");
+    expect(trackRows[1]).toHaveAttribute("aria-disabled", "true");
+  } finally {
+    snapshotSpy.mockRestore();
+    ownerSpy.mockRestore();
+    onLineSpy.mockRestore();
+    localStorage.clear();
+  }
 });

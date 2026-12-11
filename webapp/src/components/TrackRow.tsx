@@ -1,5 +1,5 @@
 import { isValidElement, memo, useCallback, useEffect, useRef, useState } from "react";
-import type { MouseEvent, KeyboardEvent, ReactNode, Ref, TouchEvent as ReactTouchEvent } from "react";
+import type { MouseEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, Ref, TouchEvent as ReactTouchEvent } from "react";
 import type { SelectionModifiers } from "../hooks/useTrackSelection";
 import { Link } from "react-router-dom";
 
@@ -10,6 +10,8 @@ import {
 import { offlineAuditor } from "../services/storage/OfflineAuditor";
 import { useTrackOfflineStatus } from "../hooks/useOfflineDownloadStatus";
 import { OfflineDownloadGlyph } from "./OfflineAvailabilityBadge";
+import { useIsOfflineMode } from "./OfflineStatusBanner";
+import { notifyTrackAction } from "./TrackActionFeedback";
 import { formatDuration } from "../utils/formatDuration";
 
 import AvailabilityHint from "./AvailabilityHint";
@@ -86,6 +88,7 @@ export interface TrackRowProps {
   onLongPress?: (index: number) => void;
   onSelect?: (index: number, modifiers: SelectionModifiers) => void;
   reorderable?: boolean;
+  onTouchReorderStart?: (index: number, event: ReactPointerEvent<HTMLButtonElement>) => void;
   editingDisabled?: boolean;
   onQueue?: (song: Track) => void;
   onDownload?: (song: Track) => void;
@@ -136,6 +139,7 @@ function TrackRow({
   selectionMode: modeProp,
   onLongPress,
   reorderable = false,
+  onTouchReorderStart,
   editingDisabled: editingDisabledProp = false,
   onQueue,
   onDownload,
@@ -210,6 +214,9 @@ function TrackRow({
 
   const [offlineError, setOfflineError] = useState<string | null>(null);
   const offlineStatus = useTrackOfflineStatus(song.id);
+  const offlineMode = useIsOfflineMode();
+  const isAvailableOffline = offlineStatus === "downloaded" || Boolean(song.offlineOnly);
+  const isOfflineUnavailable = offlineMode && !isAvailableOffline;
 
   const resolvedDownloaded = typeof isDownloaded === "boolean"
     ? isDownloaded
@@ -251,6 +258,14 @@ function TrackRow({
   }
 
   function activateTrack() {
+    if (isCurrentTrack && isPlaying) {
+      togglePlay?.();
+      return;
+    }
+    if (isOfflineUnavailable) {
+      notifyTrackAction("This track isn't downloaded for offline playback.");
+      return;
+    }
     if (isCurrentTrack) {
       togglePlay?.();
       return;
@@ -311,9 +326,11 @@ function TrackRow({
     ? isPlaying
       ? `Pause ${song.title}`
       : `Resume ${song.title}`
-    : !resolvedDownloaded && song.source?.kind === "external"
-      ? `Play preview of ${song.title}`
-      : `Play ${song.title}`;
+    : isOfflineUnavailable
+      ? `${song.title || "Track"} — not downloaded for offline playback`
+      : !resolvedDownloaded && song.source?.kind === "external"
+        ? `Play preview of ${song.title}`
+        : `Play ${song.title}`;
 
   const rowClassName = [
     "track",
@@ -321,6 +338,7 @@ function TrackRow({
     showArtwork && "track-with-artwork",
     !showAlbum && "track-album-page",
     dimWhenUnavailable && !resolvedDownloaded && "track-not-downloaded",
+    isOfflineUnavailable && "track-offline-unavailable",
     isCurrentTrack && "is-current-track",
     isCurrentTrack && isPlaying && "is-playing",
     selected && "is-selected",
@@ -341,6 +359,8 @@ function TrackRow({
       aria-rowindex={ariaRowIndex}
       aria-current={compactTile && isCurrentTrack ? "true" : undefined}
       aria-selected={selected}
+      aria-disabled={isOfflineUnavailable ? "true" : undefined}
+      data-offline-unavailable={isOfflineUnavailable ? "true" : undefined}
       aria-keyshortcuts={reorderable ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
       tabIndex={0}
       draggable={reorderable && !editingDisabled}
@@ -392,6 +412,8 @@ function TrackRow({
         {!mobileRow && <button
           type="button"
           className="track-play"
+          aria-disabled={isOfflineUnavailable ? "true" : undefined}
+          title={isOfflineUnavailable ? "Not downloaded for offline playback" : undefined}
           onClick={(event) => {
             event.stopPropagation();
             activateTrack();
@@ -467,6 +489,26 @@ function TrackRow({
               className="track-row-import"
               completedPlaceholder
             />
+          )}
+
+          {mobileRow && reorderable && !editingDisabled && onTouchReorderStart && (
+            <button
+              type="button"
+              className="track-drag-handle"
+              aria-label={`Drag to reorder ${song.title || "track"}`}
+              title="Drag to reorder"
+              onClick={(event) => event.stopPropagation()}
+              onPointerDown={(event) => {
+                event.stopPropagation();
+                onTouchReorderStart(index, event);
+              }}
+            >
+              <svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true">
+                <circle cx="4" cy="4" r="1.5" /><circle cx="10" cy="4" r="1.5" />
+                <circle cx="4" cy="9" r="1.5" /><circle cx="10" cy="9" r="1.5" />
+                <circle cx="4" cy="14" r="1.5" /><circle cx="10" cy="14" r="1.5" />
+              </svg>
+            </button>
           )}
 
           <button

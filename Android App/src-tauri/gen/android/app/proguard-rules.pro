@@ -12,9 +12,11 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve Tauri reflective @InvokeArg payloads under R8 minification.
+-keep @app.tauri.annotation.InvokeArg class * { *; }
+
+# Keep source file names and line numbers for readable release crash stack traces.
+-keepattributes SourceFile,LineNumberTable
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
