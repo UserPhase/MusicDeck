@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -19,7 +20,7 @@ use sqlx::Row;
 use crate::catalog::CatalogService;
 use crate::db::DbPool;
 use crate::external::{DeezerAdapter, ExternalArtworkTokenStore, ExternalProvider, ItunesAdapter};
-use crate::providers::BackendRegistry;
+use crate::providers::{BackendRegistry, PROVIDER_REQUEST_CONCURRENCY};
 use crate::search::{
     SearchMode, SearchOptions, SearchProvider, SearchProviderKind, SearchProviderResult,
     SearchProviderTestResult, SearchResultType, SpotifySearchProvider, UnifiedSearchGroups,
@@ -88,8 +89,18 @@ impl SearchProvider for LibrarySearchProvider {
         query: &str,
         options: &SearchOptions,
     ) -> Result<Vec<UnifiedSearchResult>, String> {
+        self.search_with_degradation(query, options)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    async fn search_with_degradation(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<(Vec<UnifiedSearchResult>, bool), String> {
         let Some(pool) = &self.db else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let catalog = CatalogService::from_pool(pool.clone(), self.backends.clone());
         let res = catalog
@@ -126,7 +137,7 @@ impl SearchProvider for LibrarySearchProvider {
             }
         }
 
-        Ok(items)
+        Ok((items, res.degraded))
     }
 }
 
@@ -579,13 +590,25 @@ impl SearchProviderRegistry {
 
         let total_enabled = enabled_defs.len();
         let mut successful: Vec<SearchProviderResult> = Vec::new();
+        let mut degraded = false;
 
+        let mut requests = Vec::with_capacity(total_enabled);
         for (def, cfg) in enabled_defs {
-            let Some(provider) = self.instantiate(def.id, cfg) else {
-                continue;
-            };
-            match provider.search(query, options).await {
-                Ok(items) => {
+            if let Some(provider) = self.instantiate(def.id, cfg) {
+                requests.push(
+                    async move { (def, provider.search_with_degradation(query, options).await) }
+                        .boxed(),
+                );
+            }
+        }
+        let responses = stream::iter(requests)
+            .buffered(PROVIDER_REQUEST_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for (def, result) in responses {
+            match result {
+                Ok((items, provider_degraded)) => {
+                    degraded |= provider_degraded;
                     if let Ok(mut guard) = self.last_errors.write() {
                         guard.remove(def.id);
                     }
@@ -609,7 +632,7 @@ impl SearchProviderRegistry {
             return Err(String::from("All search providers are unavailable"));
         }
 
-        let degraded = successful.len() < total_enabled;
+        degraded |= successful.len() < total_enabled;
         let flat_items: Vec<UnifiedSearchResult> =
             successful.into_iter().flat_map(|r| r.items).collect();
 

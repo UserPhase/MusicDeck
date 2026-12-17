@@ -1,9 +1,11 @@
 import { artworkCandidates, resolveArtworkUrl } from "./resolveArtworkUrl";
 import { getCoverUrl } from "../api/musicdeck";
 
-test("album summaries try the resolved artwork before an opaque provider cover", () => {
+test("album summaries try the sized canonical cover before an album metadata lookup", () => {
   expect(artworkCandidates({ albumArtworkUrl: "/api/albums/md_album/artwork", coverArt: "opaque" }, 180))
-    .toEqual(["/api/albums/md_album/artwork?size=180", "/api/artwork/opaque?size=180"]);
+    .toEqual(["/api/artwork/opaque?size=180", "/api/albums/md_album/artwork?size=180"]);
+  expect(resolveArtworkUrl({ albumArtworkUrl: "/api/albums/md_album/artwork", coverUrl: "/api/artwork/native" }, 180))
+    .toBe("/api/artwork/native?size=180");
 });
 
 test("handles native IDs, absolute URLs, and authenticated relative URLs", () => {

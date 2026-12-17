@@ -495,7 +495,8 @@ impl AcquisitionService {
         };
         let title = result
             .and_then(|item| item.title.as_deref())
-            .or_else(|| candidate.and_then(|item| item.title.as_deref()));
+            .or_else(|| candidate.and_then(|item| item.title.as_deref()))
+            .or_else(|| target.fallback_title());
         let artist = result
             .and_then(|item| item.artist.as_deref())
             .or_else(|| candidate.and_then(|item| item.artist.as_deref()));

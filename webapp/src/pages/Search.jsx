@@ -454,7 +454,7 @@ function Search() {
                   <Link className="see-all"
                     to={`/album/${encodeURIComponent(toAlbumRouteIdFromApiId(album.localAlbumId || album.id))}`}>
                     <div className="album-cover">
-                      {album.coverArt && <img src={getCoverUrl(album.coverArt, isMobile ? 300 : undefined)}
+                      {album.coverArt && <img src={getCoverUrl(album.coverArt, 300)}
                         alt={`${album.title} cover`} loading="lazy" decoding="async" />}
                     </div>
                     <div className="album-title search-album-title">

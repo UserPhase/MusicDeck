@@ -323,7 +323,8 @@ export async function login(username, password, options = {}) {
 }
 
 export async function logout(signal) {
-  await request("/api/auth/logout", { method: "POST", signal });
+  const result = await request("/api/auth/logout", { method: "POST", redirect: "error", signal });
+  if (result?.ok !== true) throw new Error("The gateway did not confirm MusicDeck sign-out.");
 }
 
 export async function getCurrentSession(signal) {
@@ -740,8 +741,8 @@ export async function getPlayableSources(result) {
   };
 }
 
-export async function getAlbums(limit = 20) {
-  const data = await request(`/api/albums?limit=${encodeURIComponent(limit)}`);
+export async function getAlbums(limit = 20, signal) {
+  const data = await request(`/api/albums?limit=${encodeURIComponent(limit)}`, { signal });
   return (data.albums || []).map((album) => toAlbum(album));
 }
 
@@ -769,12 +770,12 @@ export async function getAllSongs() {
   );
 }
 
-export async function getTrackPage({ offset = 0, limit = 100, filters = [], query = "", sort = "custom", signal } = {}) {
+export async function getTrackPage({ offset = 0, limit = 100, filters = [], query = "", sort = "custom", signal, cache } = {}) {
   const data = filters.length || query || sort !== "custom"
     ? await request("/api/library/tracks/filter", {
       method: "POST", body: JSON.stringify({ filters, offset, limit, ...(query && { query }), ...(sort !== "custom" && { sort }) }), signal,
     })
-    : await request(`/api/tracks?offset=${offset}&limit=${limit}`, { signal });
+    : await request(`/api/tracks?offset=${offset}&limit=${limit}`, { signal, ...(cache && { cache }) });
   return { items: (data.tracks || []).map(toSong), total: data.total, revision: data.revision };
 }
 
@@ -785,31 +786,40 @@ export function trackLibraryFilters({ favoritesOnly, unplayedOnly }) {
   ];
 }
 
-export async function getTrackCollection(query, signal) {
-  // Only an explicit playback action enumerates the complete queue. Reuse the
-  // same result ordering and request larger chunks to minimise startup trips.
+/** @param {{start?: number, revision?: string}} [range] */
+export async function* getTrackCollectionPages(query, signal, range = {}) {
+  const { start = 0, revision } = range;
   const limit = 500;
-  const options = { ...query, filters: trackLibraryFilters(query), limit, signal };
-  const first = await getTrackPage(options);
+  const options = { ...query, filters: trackLibraryFilters(query), limit, signal, cache: "no-store" };
+  const startOffset = Math.floor(start / limit) * limit;
+  const first = await getTrackPage({ ...options, offset: startOffset });
+  const seen = new Set();
   function check(page, offset) {
+    if (signal?.aborted) throw new DOMException("Loading playback was cancelled.", "AbortError");
     if (!Number.isInteger(first.total) || first.total < 0 || page.total !== first.total ||
-        page.revision !== first.revision || page.items.length !== Math.min(limit, first.total - offset)) {
+        (revision !== undefined && first.revision !== revision) || page.revision !== first.revision ||
+        page.items.length !== Math.min(limit, Math.max(0, first.total - offset))) {
       throw new Error("The library changed while loading playback. Try again.");
     }
+    for (const track of page.items) {
+      if (seen.has(track.id)) throw new Error("The library changed while loading playback. Try again.");
+      seen.add(track.id);
+    }
+    return { ...page, offset };
   }
-  check(first, 0);
-  const tracks = [...first.items];
-  for (let offset = limit; offset < first.total; offset += 3 * limit) {
+  yield check(first, startOffset);
+  for (let offset = startOffset + limit; offset < first.total; offset += 3 * limit) {
+    if (signal?.aborted) throw new DOMException("Loading playback was cancelled.", "AbortError");
     const pages = await Promise.all(Array.from({ length: Math.min(3, Math.ceil((first.total - offset) / limit)) },
       (_, index) => getTrackPage({ ...options, offset: offset + index * limit })));
-    pages.forEach((page, index) => {
-      check(page, offset + index * limit);
-      tracks.push(...page.items);
-    });
+    const checked = pages.map((page, index) => check(page, offset + index * limit));
+    yield* checked;
   }
-  if (new Set(tracks.map(track => track.id)).size !== tracks.length) {
-    throw new Error("The library changed while loading playback. Try again.");
-  }
+}
+
+export async function getTrackCollection(query, signal, revision) {
+  const tracks = [];
+  for await (const page of getTrackCollectionPages(query, signal, { revision })) tracks.push(...page.items);
   return tracks;
 }
 
@@ -834,6 +844,13 @@ export async function getCollectorCatalog(includeAlbums, signal) {
 export async function getArtists(signal) {
   const data = await request("/api/artists", { signal });
   return (data.artists || []).map((artist) => toArtist(artist));
+}
+
+export async function getArtistPage({ offset = 0, limit = 100, query = "", sort = "az", signal } = {}) {
+  const params = new URLSearchParams({ offset, limit, sort });
+  if (query) params.set("q", query);
+  const data = await request(`/api/artists?${params}`, { signal });
+  return { items: (data.artists || []).map((artist) => toArtist(artist)), total: data.total, revision: data.revision };
 }
 
 export async function getArtist(artistId) {
@@ -1085,8 +1102,10 @@ export async function getPlaylists(signal) {
 }
 
 export async function getPlaylist(playlistId, signal, options = {}) {
-  const data = await request(`/api/playlists/${encodeURIComponent(playlistId)}`, { ...options, ...(signal && { signal }) });
-  return data.playlist ? toPlaylist(data.playlist) : null;
+  const { window, ...fetchOptions } = options;
+  const suffix = window ? `?${new URLSearchParams(Object.entries(window))}` : "";
+  const data = await request(`/api/playlists/${encodeURIComponent(playlistId)}${suffix}`, { ...fetchOptions, ...(signal && { signal }) });
+  return data.playlist ? { ...toPlaylist(data.playlist), ...(data.window && { window: data.window }) } : null;
 }
 
 export async function patchPlaylist(playlistId, updates) {

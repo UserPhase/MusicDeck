@@ -1,6 +1,7 @@
 import { tasteProfileStore } from '../services/TasteProfileStore';
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useRef,
@@ -27,17 +28,36 @@ import {
 } from "../services/storage/offlineIdentity";
 import { clearHomeMetadataCache } from "../services/storage/homeMetadataCache";
 import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
-import { isAndroidTauriRuntime, openAndroidServerSetup } from "../services/desktop/desktopRuntime";
+import {
+  getDesktopServerUrl,
+  isAndroidTauriRuntime,
+  isDesktopRuntime,
+  openAndroidServerSetup,
+} from "../services/desktop/desktopRuntime";
 import { ANDROID_APP_RESUMED_EVENT, ANDROID_NETWORK_AVAILABLE_EVENT } from "../services/networkResume";
 
 
 /** @typedef {{ id: string, username?: string, displayName?: string, role: "admin" | "user", externalSearchEnabled?: boolean, acquisitionEnabled?: boolean, [key: string]: unknown }} AuthSession */
 /** @typedef {{ id: string, username?: string, displayName?: string }} OfflineProfile */
-/** @typedef {"loading" | "checking-with-downloads" | "reconnecting" | "downloads-only" | "authenticated" | "unauthenticated"} AuthStatus */
-/** @typedef {{ status: AuthStatus, session: AuthSession | null, offlineOwner: string | null, offlineProfile: OfflineProfile | null, isAuthenticated: boolean, isLoading: boolean, isReconnecting: boolean, gatewayAccessBlocked: boolean, retrySession(): void, signIn(username: string, password: string, options?: { rememberMe?: boolean }): Promise<void>, signOut(): Promise<void>, updateSession(user: AuthSession): void }} AuthState */
+/** @typedef {"loading" | "checking-with-downloads" | "reconnecting" | "downloads-only" | "authenticated" | "unauthenticated" | "signing-out" | "logout-pending"} AuthStatus */
+/** @typedef {{ status: AuthStatus, session: AuthSession | null, offlineOwner: string | null, offlineProfile: OfflineProfile | null, offlineStorageLoading: boolean, isAuthenticated: boolean, isLoading: boolean, isReconnecting: boolean, gatewayAccessBlocked: boolean, retrySession(): void, signIn(username: string, password: string, options?: { rememberMe?: boolean }): Promise<void>, signOut(): Promise<void>, updateSession(user: AuthSession): void }} AuthState */
 const AuthContext =
   createContext(/** @type {AuthState | null} */ (null));
 const BOOT_SAFETY_TIMEOUT_MS = 10_000;
+
+function logoutStorageKey() {
+  const key = "musicdeck.auth.pendingLogout";
+  return isDesktopRuntime() ? `${key}:${getDesktopServerUrl()}` : key;
+}
+
+function hasPendingLogout() {
+  if (isAndroidTauriRuntime()) return false;
+  try {
+    return localStorage.getItem(logoutStorageKey()) === "true";
+  } catch {
+    return false;
+  }
+}
 
 function readSavedProfile() {
   return typeof rememberedOfflineProfile === "function" ? rememberedOfflineProfile() : null;
@@ -60,18 +80,47 @@ export function AuthProvider({
   children,
 }) {
   const [status, setStatus] =
-    useState("loading");
+    useState(() => hasPendingLogout() ? "logout-pending" : "loading");
 
   const [session, setSession] =
     useState(null);
   const [offlineOwner, setOfflineOwner] = useState(readSavedOwnerSync);
   const [offlineProfile, setOfflineProfile] = useState(readSavedProfile);
+  const [offlineStorageLoading, setOfflineStorageLoading] = useState(false);
   const [gatewayAccessBlocked, setGatewayAccessBlocked] = useState(false);
+  const storageGeneration = useRef(0);
   const stopStartup = useRef(null);
   const retryStartup = useRef(null);
+  const logoutInFlight = useRef(false);
 
+  const invalidateStorage = useCallback(() => { ++storageGeneration.current; }, []);
+  const acceptSession = useCallback((user, remember = true) => {
+    const owner = String(user.id);
+    const generation = ++storageGeneration.current;
+    const profile = remember ? { id: owner, username: user.username, displayName: user.displayName } : null;
+    setOfflineStorageLoading(true);
+    // Both operations bind the account synchronously before their first await.
+    const hydration = offlineDownloadEngine.activate(owner, true);
+    const identity = rememberDownloadOwner(remember ? owner : null);
+    saveOfflineProfile(profile);
+    offlineAuditor.reset();
+    playlistCommands.activate(owner);
+    tasteProfileStore.activate(owner);
+    setOfflineOwner(remember ? owner : null);
+    setOfflineProfile(profile);
+    setSession(user);
+    setGatewayAccessBlocked(false);
+    setStatus("authenticated");
+    void Promise.allSettled([hydration, identity]).then(() => {
+      if (storageGeneration.current === generation) setOfflineStorageLoading(false);
+    });
+  }, []);
 
   useEffect(() => {
+    if (hasPendingLogout()) {
+      setStatus("logout-pending");
+      return;
+    }
     const android = isAndroidTauriRuntime();
     let cancelled = false;
     let settled = false;
@@ -147,37 +196,29 @@ export function AuthProvider({
           downloadFallback = undefined;
         });
 
-        // Finish any offline activation before applying the server's account.
+        if (cancelled || settled) return;
+        if (currentSession) {
+          settled = true;
+          clearTimeout(bootSafetyTimeout);
+          acceptSession(currentSession);
+          return;
+        }
+
         await localDownloads;
         if (cancelled || settled) return;
-
-        const owner = currentSession ? String(currentSession.id) : null;
-        if (currentSession) {
-          await rememberDownloadOwner(owner);
-          const profile = {
-            id: owner,
-            username: currentSession.username,
-            displayName: currentSession.displayName,
-          };
-          saveOfflineProfile(profile);
-          setOfflineProfile(profile);
-        }
-        const downloadOwner = owner ?? await rememberedDownloadOwner();
+        const downloadOwner = await rememberedDownloadOwner();
         if (cancelled || settled) return;
-        await offlineDownloadEngine.activate(downloadOwner, Boolean(currentSession));
+        await offlineDownloadEngine.activate(downloadOwner, false);
+        if (cancelled || settled) return;
         offlineAuditor.reset();
-        if (cancelled || settled) return;
 
         settled = true;
         clearTimeout(bootSafetyTimeout);
-        playlistCommands.activate(owner); tasteProfileStore.activate(owner);
+        playlistCommands.activate(null); tasteProfileStore.activate(null);
         setOfflineOwner(downloadOwner);
-        setSession(currentSession);
+        setSession(null);
         setGatewayAccessBlocked(false);
-        setStatus(previous => {
-          if (currentSession) return "authenticated";
-          return previous === "checking-with-downloads" ? "downloads-only" : "unauthenticated";
-        });
+        setStatus(previous => previous === "checking-with-downloads" ? "downloads-only" : "unauthenticated");
       } catch (error) {
         if (cancelled || settled) return;
         clearTimeout(bootSafetyTimeout);
@@ -234,6 +275,8 @@ export function AuthProvider({
     loadSession();
     const invalidated = () => {
       stop();
+      invalidateStorage();
+      setOfflineStorageLoading(false);
       offlineAuditor.reset();
       playlistCommands.activate(null);
       tasteProfileStore.activate(null);
@@ -243,7 +286,8 @@ export function AuthProvider({
       setOfflineProfile(null);
       setSession(null);
       setGatewayAccessBlocked(false);
-      setStatus("unauthenticated");
+      setStatus(previous => previous === "signing-out" || previous === "logout-pending"
+        ? previous : "unauthenticated");
     };
     window.addEventListener("musicdeck:downloads-account-invalidated", invalidated);
     window.addEventListener("online", resumeSessionCheck);
@@ -255,6 +299,7 @@ export function AuthProvider({
 
     return () => {
       cancelled = true;
+      invalidateStorage();
       stop();
       if (stopStartup.current === stop) stopStartup.current = null;
       if (retryStartup.current === resumeSessionCheck) retryStartup.current = null;
@@ -265,53 +310,61 @@ export function AuthProvider({
       window.removeEventListener(ANDROID_APP_RESUMED_EVENT, resumeSessionCheck);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, []);
+  }, [acceptSession, invalidateStorage]);
 
 
   async function signIn(username, password, options = {}) {
     const user = await authenticate(username, password, options);
     stopStartup.current?.();
-    const shouldRemember = options?.rememberMe !== false;
-    const owner = String(user.id);
-    await rememberDownloadOwner(shouldRemember ? owner : null);
-    const profile = { id: owner, username: user.username, displayName: user.displayName };
-    saveOfflineProfile(shouldRemember ? profile : null);
-    await offlineDownloadEngine.activate(owner);
-    offlineAuditor.reset();
-    playlistCommands.activate(owner); tasteProfileStore.activate(owner);
-    setOfflineOwner(shouldRemember ? owner : null);
-    setOfflineProfile(shouldRemember ? profile : null);
-    setSession(user);
-    setGatewayAccessBlocked(false);
-    setStatus("authenticated");
+    acceptSession(user, options?.rememberMe !== false);
   }
 
 
-  async function signOut() {
+  async function clearLocalSession() {
     const previousOwner = session?.id ? String(session.id) : offlineOwner;
     stopStartup.current?.();
+    invalidateStorage();
+    setOfflineStorageLoading(false);
     playlistCommands.activate(null); tasteProfileStore.activate(null);
+    const deactivate = offlineDownloadEngine.activate(null, false);
+    if (previousOwner || status !== "logout-pending") clearHomeMetadataCache(previousOwner);
     await rememberDownloadOwner(null);
     saveOfflineProfile(null);
-    clearHomeMetadataCache(previousOwner);
-    await offlineDownloadEngine.activate(null, false);
+    await deactivate;
     offlineAuditor.reset();
     artistOverviewQueryClient.clear();
     setOfflineOwner(null);
     setOfflineProfile(null);
     setSession(null);
     setGatewayAccessBlocked(false);
-    setStatus("unauthenticated");
+  }
 
+  async function signOut() {
+    if (logoutInFlight.current) return;
+    logoutInFlight.current = true;
     const android = isAndroidTauriRuntime();
-    const request = android ? new AbortController() : null;
-    const timeout = request ? setTimeout(() => request.abort(), 3500) : undefined;
+    const key = logoutStorageKey();
+    if (!android) {
+      // Record the intent before the request so an interrupted logout can be retried after boot.
+      try { localStorage.setItem(key, "true"); } catch { /* Still attempt server revocation. */ }
+      setStatus("signing-out");
+    }
+    const request = new AbortController();
+    let timeout;
     try {
-      await clearAuthSession(request?.signal);
+      await clearLocalSession();
+      if (android) setStatus("unauthenticated");
+      timeout = setTimeout(() => request.abort(), android ? 3500 : 8000);
+      await clearAuthSession(request.signal);
+      if (!android) {
+        try { localStorage.removeItem(key); } catch { /* Revocation succeeded on the server. */ }
+        setStatus("unauthenticated");
+      }
     } catch {
-      // The local auth state has already been cleared.
+      if (!android) setStatus("logout-pending");
     } finally {
       clearTimeout(timeout);
+      logoutInFlight.current = false;
       if (android) openAndroidServerSetup(true);
     }
   }
@@ -339,6 +392,7 @@ export function AuthProvider({
         session,
         offlineOwner,
         offlineProfile,
+        offlineStorageLoading,
         isLoading: status === "loading",
         isReconnecting: status === "reconnecting" || status === "checking-with-downloads",
         gatewayAccessBlocked,

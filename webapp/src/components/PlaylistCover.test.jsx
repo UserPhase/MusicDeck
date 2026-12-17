@@ -37,11 +37,24 @@ test("renders the resolved playlist artwork reference", () => {
   );
 
   const image = screen.getByAltText("Road trip cover");
+  expect(image).toHaveAttribute("loading", "lazy");
+  expect(image).toHaveAttribute("decoding", "async");
 
   expect(image).toHaveAttribute(
     "src",
     "/api/artwork/mdplart_abc123_mdpl_1"
   );
+});
+
+test("featured artwork can load eagerly at its requested size", () => {
+  render(<PlaylistCover playlist={{ name: "Featured", coverArt: "featured" }} size={320} eager />);
+
+  const image = screen.getByAltText("Featured cover");
+  expect(image).toHaveAttribute("loading", "eager");
+  expect(image).toHaveAttribute("decoding", "async");
+  expect(image).toHaveAttribute("width", "320");
+  expect(image).toHaveAttribute("height", "320");
+  expect(getCoverUrl).toHaveBeenCalledWith("featured", 320);
 });
 
 

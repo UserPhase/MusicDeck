@@ -39,6 +39,15 @@ export function useBrowserMediaSession(player: SessionPlayer, enabled = true): v
   useEffect(() => {
     if (!available) return;
     const session = navigator.mediaSession;
+    return () => {
+      session.playbackState = "none";
+      session.metadata = null;
+    };
+  }, [available]);
+
+  useEffect(() => {
+    if (!available) return;
+    const session = navigator.mediaSession;
     const invoke = (operation: () => void | Promise<void>) => {
       try { void Promise.resolve(operation()).catch(error => console.warn("Media control failed:", error)); }
       catch (error) { console.warn("Media control failed:", error); }
@@ -67,8 +76,6 @@ export function useBrowserMediaSession(player: SessionPlayer, enabled = true): v
     }
     return () => {
       for (const name of registered) session.setActionHandler(name, null);
-      session.playbackState = "none";
-      session.metadata = null;
     };
   }, [available, local, isSeekable]);
 

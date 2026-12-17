@@ -29,22 +29,28 @@ export async function launchLifecycleBrowser(directory: string) {
   child.stderr?.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-16_384); });
   child.once("error", error => { failure = error; });
   const exit = new Promise<void>(resolve => child.once("exit", () => { exited = true; resolve(); }));
+  const waitForExit = async (timeout: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([exit.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeout); })]); }
+    finally { clearTimeout(timer); }
+  };
   const close = async () => {
+    if (!child.pid || exited) return;
     if (browser) {
-      try { const session = await browser.newBrowserCDPSession(); await session.send("Browser.close"); }
-      catch { /* Browser.close can close the transport before its reply. */ }
-      await browser.close().catch(() => undefined);
+      // Allow profiles to flush on restart even if the CDP close reply never arrives.
+      const connected = browser;
+      void connected.newBrowserCDPSession().then(session => session.send("Browser.close")).catch(() => undefined);
+      if (await waitForExit(5000)) return;
     }
-    if (!exited && child.pid) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try { await Promise.race([exit, new Promise<void>(resolve => { timer = setTimeout(resolve, 5000); })]); }
-      finally { if (timer) clearTimeout(timer); }
-      if (!exited) {
-        if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-        else child.kill("SIGKILL");
-        await exit;
-      }
+    if (process.platform === "win32") {
+      const terminated = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        timeout: 5000, windowsHide: true, stdio: "ignore",
+      });
+      if (terminated.status !== 0) child.kill("SIGKILL");
+    } else {
+      child.kill("SIGKILL");
     }
+    if (!await waitForExit(5000)) throw new Error(`Lifecycle browser ${child.pid} did not exit after shutdown.`);
   };
   try {
     const deadline = Date.now() + 20_000;

@@ -33,6 +33,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::inspector::source_properties;
@@ -93,6 +94,8 @@ pub struct CastLease {
     pub expires_at_ms: i64,
     /// Number of currently open receiver stream connections using this lease.
     pub active_connections: usize,
+    /// Cancelled on ticket revocation, expiry, or a more restrictive privacy policy.
+    pub(crate) revocation: CancellationToken,
 }
 
 /// Error taxonomy for Google Cast ticket and stream operations.
@@ -232,6 +235,7 @@ impl CastGateway {
         request: &CastTicketRequest,
         source_meta: Option<&AudioMetadataSummary>,
         now_ms: i64,
+        privacy_permit: &CancellationToken,
     ) -> Result<CastTicketResponse, CastError> {
         if request.track_id.trim().is_empty() || request.track_id.len() > 300 {
             return Err(CastError::Validation(String::from(
@@ -246,7 +250,18 @@ impl CastGateway {
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, lease| lease.expires_at_ms > now_ms);
+        let revocation = privacy_permit.child_token();
+        if revocation.is_cancelled() {
+            return Err(CastError::Unauthorized(String::from(
+                "Cast stream ticket expired or revoked",
+            )));
+        }
+        guard.retain(|_, lease| {
+            if lease.expires_at_ms <= now_ms {
+                lease.revocation.cancel();
+            }
+            !lease.revocation.is_cancelled()
+        });
 
         let session_lease_count = guard
             .values()
@@ -272,6 +287,7 @@ impl CastGateway {
                 content_type: content_type.clone(),
                 expires_at_ms,
                 active_connections: 0,
+                revocation,
             },
         );
         drop(guard);
@@ -316,7 +332,9 @@ impl CastGateway {
             )));
         }
 
-        guard.remove(&key);
+        if let Some(lease) = guard.remove(&key) {
+            lease.revocation.cancel();
+        }
         Ok(())
     }
 
@@ -344,7 +362,8 @@ impl CastGateway {
             )));
         };
 
-        if lease.expires_at_ms <= now_ms {
+        if lease.expires_at_ms <= now_ms || lease.revocation.is_cancelled() {
+            lease.revocation.cancel();
             guard.remove(&key);
             return Err(CastError::Unauthorized(String::from(
                 "Cast stream ticket expired or revoked",
@@ -373,7 +392,9 @@ impl CastGateway {
     /// Revokes all active leases when external privacy permissions are disabled.
     pub fn revoke_all(&self) {
         if let Ok(mut guard) = self.leases.lock() {
-            guard.clear();
+            for (_, lease) in guard.drain() {
+                lease.revocation.cancel();
+            }
         }
     }
 

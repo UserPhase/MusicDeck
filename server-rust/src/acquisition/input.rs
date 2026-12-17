@@ -345,6 +345,41 @@ impl ValidatedTarget {
             output_format: options.output_format,
         })
     }
+
+    pub(super) fn fallback_title(&self) -> Option<&'static str> {
+        match self.operands.first()? {
+            Operand::Spotify { .. } => Some(match self.kind {
+                AcquisitionKind::Track => "Spotify track",
+                AcquisitionKind::Album => "Spotify album",
+                AcquisitionKind::Playlist => "Spotify playlist",
+                AcquisitionKind::Artist => "Spotify artist",
+            }),
+            Operand::Manual { url, .. } => Some(if url.starts_with("https://music.youtube.com/playlist") {
+                "YouTube Music playlist"
+            } else if url.starts_with("https://music.youtube.com/") {
+                "YouTube Music track"
+            } else if url.starts_with("https://www.youtube.com/playlist") {
+                "YouTube playlist"
+            } else if url.starts_with("https://www.youtube.com/") {
+                "YouTube track"
+            } else if url.starts_with("https://soundcloud.com/") {
+                if self.kind == AcquisitionKind::Playlist {
+                    "SoundCloud set"
+                } else {
+                    "SoundCloud track"
+                }
+            } else if url.contains(".bandcamp.com/") {
+                if self.kind == AcquisitionKind::Playlist {
+                    "Bandcamp album"
+                } else {
+                    "Bandcamp track"
+                }
+            } else {
+                "Manual link"
+            }),
+            Operand::TrackSearch { .. } | Operand::AlbumSearch { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +434,53 @@ mod tests {
         )])
         .unwrap();
         assert!(enabled.acquisition_deezer_ytdlp);
+    }
+
+    #[test]
+    fn manual_links_derive_descriptive_fallback_titles() {
+        assert_eq!(
+            target(json!({"spotifyUrl": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"}))
+                .fallback_title(),
+            Some("Spotify track")
+        );
+        assert_eq!(
+            target(json!({"spotifyUrl": "https://open.spotify.com/album/123"}))
+                .fallback_title(),
+            Some("Spotify album")
+        );
+        assert_eq!(
+            target(json!({"sourceUrl": "https://music.youtube.com/watch?v=dQw4w9WgXcQ"}))
+                .fallback_title(),
+            Some("YouTube Music track")
+        );
+        assert_eq!(
+            target(json!({"sourceUrl": "https://www.youtube.com/playlist?list=PL123456"}))
+                .fallback_title(),
+            Some("YouTube playlist")
+        );
+        assert_eq!(
+            target(json!({
+                "sourceUrl": "https://youtu.be/dQw4w9WgXcQ",
+                "spotifyTrackUrl": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+            }))
+            .fallback_title(),
+            Some("YouTube track")
+        );
+        assert_eq!(
+            target(json!({
+                "sourceUrl": "https://soundcloud.com/artist-name/track-name",
+                "spotifyTrackUrl": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+            }))
+            .fallback_title(),
+            Some("SoundCloud track")
+        );
+        assert_eq!(
+            target(json!({
+                "sourceUrl": "https://artist.bandcamp.com/track/demo-song",
+                "spotifyTrackUrl": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+            }))
+            .fallback_title(),
+            Some("Bandcamp track")
+        );
     }
 }

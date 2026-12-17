@@ -33,7 +33,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::admin::SystemHealthWizard;
+use crate::admin::{DiagnosticReport, SystemHealthWizard};
 use crate::auth::passwords::hash_password;
 use crate::auth::{AuthenticatedUser, RequireAdmin};
 use crate::config::{AppConfig, MusicBackendKind, durable_bytes, durable_json, sync_directory};
@@ -42,8 +42,8 @@ use crate::domain::settings::write_server_setting;
 use crate::error::ServerError;
 use crate::logger::register_log_secret;
 use crate::recovery::{
-    DataExportService, RestoreGuard, MAX_BACKUP_UPLOAD, MAX_EXPANDED_BYTES,
-    PlaylistExportFormat, RecoveryError,
+    DAILY_BACKUP_SETTING, DataExportService, MAX_BACKUP_UPLOAD, MAX_EXPANDED_BYTES,
+    PlaylistExportFormat, RecoveryError, RestoreGuard,
 };
 use crate::users::get_user_by_id;
 
@@ -350,26 +350,84 @@ fn merge_and_validate_candidate_config(
     Ok((next, admin_creds))
 }
 
-async fn persist_setup_configuration(
+enum ConfigurationUpdate {
+    CompleteSetup,
+    Save(RestoreGuard),
+}
+
+async fn require_setup_ready(
+    state: &AppState,
+    config: Arc<AppConfig>,
+) -> Result<DiagnosticReport, Response> {
+    let report = SystemHealthWizard::new(state.db().cloned(), config)
+        .run()
+        .await;
+    if report.ready {
+        return Ok(report);
+    }
+    Err((
+        StatusCode::CONFLICT,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "error": {
+                "code": "SETUP_INCOMPLETE",
+                "message": "Resolve failed connection, storage, and database checks before completing setup."
+            },
+            "report": report,
+        })),
+    )
+        .into_response())
+}
+
+async fn apply_configuration_update(
     state: &AppState,
     request: SetupCompleteRequest,
     session: String,
-) -> Result<AppConfig, Response> {
+    update: ConfigurationUpdate,
+) -> Result<Response, Response> {
     let state = state.clone();
     tokio::spawn(async move {
         let transition = state.begin_runtime_update().await;
-        if let Err(err) = state.revalidate_admin(&session).await {
-            transition.unchanged();
-            return Err(err.into_response());
-        }
-        let (candidate, admin) =
-            match merge_and_validate_candidate_config(&state.config(), &request) {
-                Ok(value) => value,
-                Err(message) => {
-                    transition.unchanged();
-                    return Err(setup_validation_error_response(message));
+        let preflight = async {
+            state
+                .revalidate_admin(&session)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            let current = state.shared_config();
+            let mut report = None;
+            if matches!(update, ConfigurationUpdate::CompleteSetup) && !request.has_any_fields() {
+                report = Some(require_setup_ready(&state, current.clone()).await?);
+            }
+            let (candidate, admin) = merge_and_validate_candidate_config(&current, &request)
+                .map_err(setup_validation_error_response)?;
+            match &update {
+                ConfigurationUpdate::CompleteSetup if report.is_none() => {
+                    // Field-bearing setup can provision storage paths. The wizard reports any
+                    // missing or unwritable paths before the configuration is published.
+                    for directory in [&candidate.music_root, &candidate.acquisition_tmp_dir] {
+                        let _ = tokio::fs::create_dir_all(directory).await;
+                    }
+                    report = Some(require_setup_ready(&state, Arc::new(candidate.clone())).await?);
                 }
-            };
+                ConfigurationUpdate::CompleteSetup => {}
+                ConfigurationUpdate::Save(reservation) => {
+                    state
+                        .recovery_service()
+                        .capture_archive_guarded("safety", reservation)
+                        .await
+                        .map_err(recovery_error_response)?;
+                }
+            }
+            Ok((candidate, admin, report))
+        }
+        .await;
+        let (candidate, admin, report) = match preflight {
+            Ok(value) => value,
+            Err(response) => {
+                transition.unchanged();
+                return Err(response);
+            }
+        };
         let saved = persist_setup_configuration_inner(&state, candidate, admin)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -378,7 +436,31 @@ async fn persist_setup_configuration(
             .await
             .map_err(IntoResponse::into_response)?;
         transition.complete();
-        Ok(saved)
+
+        let (status, body) = if let Some(report) = report {
+            (
+                StatusCode::OK,
+                json!({
+                    "completed": true,
+                    "setupRequired": false,
+                    "configuration": public_configuration_json(&saved),
+                    "report": report,
+                }),
+            )
+        } else {
+            (
+                StatusCode::ACCEPTED,
+                json!({
+                    "accepted": true,
+                    "completed": true,
+                    "setupRequired": false,
+                    "operationId": Uuid::new_v4().to_string(),
+                    "configuration": public_configuration_json(&saved),
+                    "message": "Runtime refreshed. Restoring a backup requires signing in again.",
+                }),
+            )
+        };
+        Ok((status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
     })
     .await
     .map_err(|err| ServerError::Internal(err.to_string()).into_response())?
@@ -677,11 +759,10 @@ async fn get_system_status_handler(
         .flatten()
         .is_some();
 
-        if let Ok(Some(row)) = sqlx::query(
-            "SELECT value FROM server_settings WHERE key = 'recovery.backupDaily'",
-        )
-        .fetch_optional(pool.inner())
-        .await
+        if let Ok(Some(row)) = sqlx::query("SELECT value FROM server_settings WHERE key = ?")
+            .bind(DAILY_BACKUP_SETTING)
+            .fetch_optional(pool.inner())
+            .await
         {
             if let Ok(val) = row.try_get::<String, _>("value") {
                 backup_daily = val.trim() == "true";
@@ -764,128 +845,58 @@ async fn post_system_diagnostics_handler(
 
 async fn post_setup_complete_handler(
     State(state): State<AppState>,
-    _admin: RequireAdmin,
+    admin: RequireAdmin,
     body: Bytes,
 ) -> Response {
-    if !body.is_empty() {
+    let request = if body.is_empty() {
+        SetupCompleteRequest::default()
+    } else {
         let Ok(parsed) = serde_json::from_slice::<SetupCompleteRequest>(&body) else {
             return setup_validation_error_response(
                 "Invalid setup configuration or backup manifest. Check the selected server URL and required fields.",
             );
         };
-
-        if parsed.has_any_fields() {
-            let saved_cfg = match persist_setup_configuration(
-                &state,
-                parsed,
-                _admin.session_id.clone(),
-            )
-            .await
-            {
-                Ok(cfg) => cfg,
-                Err(resp) => return resp,
-            };
-
-            let wizard = SystemHealthWizard::new(state.db().cloned(), state.shared_config());
-            let report = wizard.run().await;
-
-            return (
-                StatusCode::OK,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({
-                    "completed": true,
-                    "setupRequired": false,
-                    "configuration": public_configuration_json(&saved_cfg),
-                    "report": report,
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    let wizard = SystemHealthWizard::new(state.db().cloned(), state.shared_config());
-    let report = wizard.run().await;
-    if !report.ready {
-        return (
-            StatusCode::CONFLICT,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({
-                "error": {
-                    "code": "SETUP_INCOMPLETE",
-                    "message": "Resolve failed connection, storage, and database checks before completing setup.",
-                }
-            })),
-        )
-            .into_response();
-    }
-
-    let current_cfg = match persist_setup_configuration(
+        parsed
+    };
+    apply_configuration_update(
         &state,
-        SetupCompleteRequest::default(),
-        _admin.session_id.clone(),
+        request,
+        admin.session_id,
+        ConfigurationUpdate::CompleteSetup,
     )
     .await
-    {
-        Ok(config) => config,
-        Err(response) => return response,
-    };
-
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "completed": true,
-            "setupRequired": false,
-            "configuration": public_configuration_json(&current_cfg),
-            "report": report,
-        })),
-    )
-        .into_response()
+    .unwrap_or_else(|response| response)
 }
 
 async fn post_system_configuration_handler(
     State(state): State<AppState>,
-    _admin: RequireAdmin,
+    admin: RequireAdmin,
     body: Bytes,
 ) -> Response {
-    if body.is_empty() {
-        return setup_validation_error_response(
-            "Invalid setup configuration or backup manifest. Check the selected server URL and required fields.",
-        );
-    }
-
-    let Ok(parsed) = serde_json::from_slice::<SetupCompleteRequest>(&body) else {
+    let Ok(request) = serde_json::from_slice::<SetupCompleteRequest>(&body) else {
         return setup_validation_error_response(
             "Invalid setup configuration or backup manifest. Check the selected server URL and required fields.",
         );
     };
-
-    if !parsed.has_any_fields() {
+    if !request.has_any_fields() {
         return setup_validation_error_response(
             "Invalid setup configuration or backup manifest. Check the selected server URL and required fields.",
         );
     }
 
-    let saved_cfg =
-        match persist_setup_configuration(&state, parsed, _admin.session_id.clone()).await {
-            Ok(cfg) => cfg,
-            Err(resp) => return resp,
-        };
-
-    let op_id = Uuid::new_v4().to_string();
-    (
-        StatusCode::ACCEPTED,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "accepted": true,
-            "completed": true,
-            "setupRequired": false,
-            "operationId": op_id,
-            "configuration": public_configuration_json(&saved_cfg),
-            "message": "Runtime refreshed. Restoring a backup requires signing in again.",
-        })),
+    // Reserve before taking the runtime write gate, as backup and restore do.
+    let reservation = match state.restore_state().try_acquire() {
+        Ok(reservation) => reservation,
+        Err(error) => return recovery_error_response(error),
+    };
+    apply_configuration_update(
+        &state,
+        request,
+        admin.session_id,
+        ConfigurationUpdate::Save(reservation),
     )
-        .into_response()
+    .await
+    .unwrap_or_else(|response| response)
 }
 
 async fn patch_backup_policy_handler(
@@ -899,7 +910,7 @@ async fn patch_backup_policy_handler(
     let mut conn = pool.inner().acquire().await.map_err(DbError::from)?;
     write_server_setting(
         &mut conn,
-        "recovery.backupDaily",
+        DAILY_BACKUP_SETTING,
         if body.daily { "true" } else { "false" },
         &Utc::now().to_rfc3339(),
     )

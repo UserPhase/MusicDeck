@@ -31,6 +31,7 @@ import {
   getPlaylist,
   getRandomSongs,
   getTrackCollection,
+  getTrackCollectionPages,
   getStarred,
   getStreamUrl,
   inspectAudioStream,
@@ -60,6 +61,7 @@ jest.mock("../api/musicdeck", () => ({
   getPlaylist: jest.fn(),
   getRandomSongs: jest.fn(),
   getTrackCollection: jest.fn(),
+  getTrackCollectionPages: jest.fn(),
   RECOMMENDATION_FEEDBACK_CHANGED_EVENT: "musicdeck:recommendation-feedback-changed",
   getStarred: jest.fn(),
   getStreamUrl: jest.fn(),
@@ -179,6 +181,7 @@ function PlayerHarness() {
     playSongFromSource,
     playContext,
     playQueue,
+    playLibraryTracks,
     queueTracks,
     resumeMedia,
     moveQueueItem,
@@ -267,6 +270,10 @@ function PlayerHarness() {
       <button onClick={() => playQueue(songs, 0)}>
         album-start
       </button>
+      <button onClick={() => void playLibraryTracks({
+        query: { query: "", sort: "custom", favoritesOnly: false, unplayedOnly: false },
+        trackId: songs[1].id, trackOffset: 501, revision: "view-revision",
+      }, new AbortController().signal, new Set(["excluded"]))}>library-row</button>
       <button onClick={() => {
         togglePlaylistLoop("test-playlist");
         void playQueue(songs, songs.length - 1, { type: "playlist", id: "test-playlist", name: "Test playlist", coverArt: null });
@@ -1784,6 +1791,49 @@ test("context playback starts at the clicked track and queues only the remaining
   await waitFor(() => expect(getStreamUrl).toHaveBeenCalledWith("song-2", null, "original"));
 });
 
+test("starts a Library row while the next page is pending and extends the same queue", async () => {
+  let release;
+  const next = new Promise(resolve => { release = resolve; });
+  getTrackCollectionPages.mockImplementationOnce(async function* () {
+    yield { items: [songs[0], songs[1], { ...songs[0], id: "excluded" }], offset: 500, total: 504 };
+    await next;
+    yield { items: [songs[2]], offset: 503, total: 504 };
+  });
+  renderPlayer();
+  await waitFor(() => expect(getUserSettings).toHaveBeenCalled());
+  fireEvent.click(screen.getByText("library-row"));
+  await waitFor(() => expect(getStreamUrl).toHaveBeenCalledWith(songs[1].id, null, "original"));
+  expect(screen.getByTestId("queue")).toHaveTextContent(new RegExp(`^${songs[1].id}$`));
+  expect(getTrackCollectionPages).toHaveBeenCalledWith(expect.anything(), expect.any(AbortSignal), {
+    start: 501, revision: "view-revision",
+  });
+  const started = getStreamUrl.mock.calls.length;
+  await act(async () => release());
+  expect(screen.getByTestId("queue")).toHaveTextContent(`${songs[1].id},${songs[2].id}`);
+  expect(getStreamUrl.mock.calls.filter(([id]) => id === songs[1].id)).toHaveLength(1);
+  expect(getStreamUrl.mock.calls.length).toBeGreaterThanOrEqual(started);
+});
+
+test("discarding a Library queue prevents a stale page from appending", async () => {
+  let release;
+  let signal;
+  const next = new Promise(resolve => { release = resolve; });
+  getTrackCollectionPages.mockImplementationOnce(async function* (_query, activeSignal) {
+    signal = activeSignal;
+    yield { items: [songs[0], songs[1]], offset: 500, total: 503 };
+    await next;
+    yield { items: [songs[2]], offset: 502, total: 503 };
+  });
+  renderPlayer();
+  await waitFor(() => expect(getUserSettings).toHaveBeenCalled());
+  fireEvent.click(screen.getByText("library-row"));
+  await waitFor(() => expect(screen.getByTestId("queue")).toHaveTextContent(new RegExp(`^${songs[1].id}$`)));
+  fireEvent.click(screen.getByText("context-first"));
+  expect(signal.aborted).toBe(true);
+  await act(async () => release());
+  expect(screen.getByTestId("queue")).toHaveTextContent(new RegExp(`^${songs.map(s => s.id).join(",")}$`));
+});
+
 test("the source playlist follows normal and shuffled playback and clears when the queue reaches a standalone track", async () => {
   renderPlayer();
   await playerReady();
@@ -2585,6 +2635,9 @@ test.each([false, true])("crossfade with silence trimming %s sends one completio
     fireEvent.timeUpdate(outgoing);
     await waitFor(() => expect(getSilenceAnalysis.mock.calls.filter(([id]) => id === "song-2"))
       .toEqual(trim ? expect.arrayContaining([["song-2", expect.any(Object)]]) : []));
+    // Authentication and queue persistence can now become ready in separate
+    // turns. Establish the initial checkpoint before simulating the handoff.
+    await waitFor(async () => expect((await savedQueue()).currentTrackId).toBe("song-2"));
 
     await act(async () => {
       jest.advanceTimersByTime(31_000);
@@ -2616,9 +2669,9 @@ test.each([false, true])("crossfade with silence trimming %s sends one completio
     await waitFor(() => expect(saveMediaCheckpoint).toHaveBeenCalledWith(expect.objectContaining({
       type: "album", mediaId: "long-album", trackId: "song-3", trackIndex: 2, positionSeconds: 2.5, durationSeconds: 180,
     }), expect.any(AbortSignal)));
-    await waitFor(() => expect(request.mock.calls.some(([url, options]) =>
-      url === "/api/v1/user/queue-session" && options?.method === "PUT" && JSON.parse(options.body).checkpoint.index === 2
-    )).toBe(true));
+    await waitFor(() => expect(request.mock.calls.filter(([url, options]) =>
+      url === "/api/v1/user/queue-session" && options?.method === "PUT"
+    ).map(([, options]) => JSON.parse(options.body).checkpoint.index)).toContain(2));
     expect(completed()).toHaveLength(1);
   } finally {
     jest.useRealTimers();
@@ -3383,6 +3436,40 @@ test("loads a controller's selection on the active player from the requested tra
   } finally { view.unmount(); hook.mockRestore(); }
 });
 
+test("the active device acknowledges a revision-bound Library row before the deferred page returns", async () => {
+  let adapter;
+  let release;
+  const tail = new Promise(resolve => { release = resolve; });
+  const session = remoteSessionModule.useRemoteSession();
+  const hook = jest.spyOn(remoteSessionModule, "useRemoteSession").mockImplementation((_user, player) => {
+    adapter = player;
+    return session;
+  });
+  getTrackCollectionPages.mockImplementationOnce(async function* () {
+    yield { items: [songs[1]], offset: 500, total: 502 };
+    await tail;
+    yield { items: [songs[2]], offset: 501, total: 502 };
+  });
+  const view = renderPlayer();
+  try {
+    await playerReady();
+    let result;
+    await act(async () => {
+      result = adapter.command({ type: "PLAY_LIBRARY_TRACKS", selection: {
+        ...librarySelection, trackId: songs[1].id, trackOffset: 500, revision: "view-revision", shuffle: false,
+      } }, new AbortController().signal);
+    });
+    await waitFor(() => expect(screen.getByTestId("current-song")).toHaveTextContent(songs[1].id));
+    const audio = activeAudio(view.container);
+    startDeckPlaying(audio, 200, 0);
+    fireEvent.playing(audio);
+    await act(async () => { await result; });
+    expect(adapter.queue().entries.map(entry => entry.trackId)).toEqual([songs[1].id]);
+    await act(async () => release());
+    expect(adapter.queue().entries.map(entry => entry.trackId)).toEqual([songs[1].id, songs[2].id]);
+  } finally { view.unmount(); hook.mockRestore(); }
+});
+
 test("the active device resolves a 1,205-track library reference and retains the complete shuffled repeat queue", async () => {
   let adapter;
   const session = remoteSessionModule.useRemoteSession();
@@ -3406,7 +3493,7 @@ test("the active device resolves a 1,205-track library reference and retains the
     startDeckPlaying(audio, 200, 0);
     fireEvent.playing(audio);
     await act(async () => { await result; });
-    expect(getTrackCollection).toHaveBeenCalledWith(librarySelection.query, controller.signal);
+    expect(getTrackCollection).toHaveBeenCalledWith(librarySelection.query, expect.any(AbortSignal), undefined);
     expect(adapter.queue().shuffle).toBe(true);
     expect(adapter.queue().entries).toHaveLength(1205);
     expect(new Set(adapter.queue().entries.map(entry => entry.trackId))).toEqual(new Set(tracks.map(track => track.id)));

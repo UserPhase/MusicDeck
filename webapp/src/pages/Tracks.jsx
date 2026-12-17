@@ -39,9 +39,9 @@ function Tracks() {
     ...options, ...viewQuery, filters: trackLibraryFilters(viewQuery),
   }), [viewQuery]);
   const library = usePagedLibrary(loadPage, excludeTrack, PAGE_SIZE);
-  const total = library.total;
-  const selectionIdentity = useMemo(() => ({ viewQuery, revision: library.collectionRevision, deletedTracks }),
-    [viewQuery, library.collectionRevision, deletedTracks]);
+  const { total, collectionRevision, getSourceIndex } = library;
+  const selectionIdentity = useMemo(() => ({ viewQuery, revision: collectionRevision, deletedTracks }),
+    [viewQuery, collectionRevision, deletedTracks]);
   const searchTokens = useMemo(() => normalizePlaylistSearch(query).split(/\s+/).filter(Boolean), [query]);
   const loadRange = library.onRangeChange;
   const [, setPageIndex] = useViewStateValue("/library/tracks", "pageIndex", 0);
@@ -60,7 +60,7 @@ function Tracks() {
     return () => playbackRequest.current?.abort();
   }, [viewQuery]);
 
-  const startPlayback = useCallback(async (song, shuffle) => {
+  const startPlayback = useCallback(async (song, shuffle, index) => {
     playbackRequest.current?.abort();
     const request = new AbortController();
     playbackRequest.current = request;
@@ -70,6 +70,8 @@ function Tracks() {
       await playLibraryTracks({
         query: viewQuery,
         trackId: song ? String(song.id) : null,
+        ...(song && Number.isInteger(index) && { trackOffset: getSourceIndex(index) }),
+        ...(collectionRevision && { revision: collectionRevision }),
         ...(shuffle !== undefined && { shuffle }),
       }, request.signal, deletedTracks);
     } catch (error) {
@@ -77,9 +79,9 @@ function Tracks() {
     } finally {
       if (playbackRequest.current === request && !request.signal.aborted) setPreparingQueue(false);
     }
-  }, [viewQuery, playLibraryTracks, deletedTracks]);
-  const handleTrackPlayback = useCallback((song) => {
-    if (search.trim() === viewQuery.query) return startPlayback(song);
+  }, [viewQuery, playLibraryTracks, deletedTracks, getSourceIndex, collectionRevision]);
+  const handleTrackPlayback = useCallback((song, index) => {
+    if (search.trim() === viewQuery.query) return startPlayback(song, undefined, index);
   }, [search, startPlayback, viewQuery.query]);
   const searching = search.trim() !== query;
   const playbackDisabled = searching || library.loading || !total || preparingQueue;

@@ -24,6 +24,13 @@ test("looks up missing album covers without changing identity and retries for a 
   expect(screen.getByAltText("Cover")).toHaveAttribute("src", "/api/metadata/album-artwork?artist=Other&album=Different+Album");
 });
 
+test("falls back to album metadata only after the canonical album cover fails", () => {
+  render(<Artwork item={{ coverArt: "native", coverUrl: "/api/artwork/native", albumArtworkUrl: "/api/albums/a/artwork" }} />);
+  expect(screen.getByAltText("Cover")).toHaveAttribute("src", "/api/artwork/native?size=360");
+  fireEvent.error(screen.getByAltText("Cover"));
+  expect(screen.getByAltText("Cover")).toHaveAttribute("src", "/api/albums/a/artwork?size=360");
+});
+
 test("does not look up unknown artists or albums", () => {
   render(<Artwork item={{ artist: "Unknown artist", album: "Unknown album" }} />);
   expect(screen.getByText("No cover")).toBeInTheDocument();

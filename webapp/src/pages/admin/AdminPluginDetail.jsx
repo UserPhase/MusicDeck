@@ -8,6 +8,7 @@ import {
   updateAdminPlugin,
 } from "../../api/musicdeck";
 import { useAdminData } from "./useAdminData";
+import YoutubeCookiesGuide from "../../components/YoutubeCookiesGuide";
 
 
 const PLUGIN_STATUS_LABELS = {
@@ -31,6 +32,7 @@ function AdminPluginDetail() {
 
   const [testResult, setTestResult] = useState(null);
   const [configValues, setConfigValues] = useState(null);
+  const [clearedSecrets, setClearedSecrets] = useState({});
   const [approvedPermissions, setApprovedPermissions] = useState(null);
 
   const plugin = useMemo(
@@ -84,6 +86,10 @@ function AdminPluginDetail() {
     for (const field of plugin.configFields || []) {
       const value = values[field.key];
       if (field.secret && !value) {
+        if (clearedSecrets[field.key]) {
+          config[field.key] = "";
+          continue;
+        }
         // Empty secret field keeps the existing stored value.
         if (plugin.config?.[field.key] === true) continue;
         config[field.key] = "";
@@ -108,6 +114,7 @@ function AdminPluginDetail() {
     if (updated) {
       replacePlugin(updated);
       setConfigValues(null);
+      setClearedSecrets({});
       setApprovedPermissions(null);
     }
   }
@@ -328,28 +335,102 @@ function AdminPluginDetail() {
                     {field.key === "accessToken" && isNoneAuth
                       ? " (No access token required for None authentication)"
                       : ""}
-                    {field.secret && plugin.config?.[field.key] === true
+                    {field.secret && plugin.config?.[field.key] === true && !clearedSecrets[field.key]
                       ? " (configured — enter to replace, leave empty to keep)"
+                      : ""}
+                    {field.secret && clearedSecrets[field.key]
+                      ? " (will be cleared on save)"
                       : ""}
                   </span>
                   {field.type === "textarea" ||
                   (!field.secret && /url|json|list/i.test(field.key)) ? (
-                    <textarea
-                      rows={3}
-                      value={values[field.key] || ""}
-                      autoComplete="off"
-                      placeholder={
-                        field.secret && plugin.config?.[field.key] === true
-                          ? "Enter to replace, leave empty to keep"
-                          : ""
-                      }
-                      onChange={(event) =>
-                        setConfigValues({
-                          ...values,
-                          [field.key]: event.target.value,
-                        })
-                      }
-                    />
+                    <>
+                      <textarea
+                        rows={field.key === "youtubeCookies" ? 5 : 3}
+                        value={values[field.key] || ""}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder={
+                          field.secret && plugin.config?.[field.key] === true && !clearedSecrets[field.key]
+                            ? "Enter to replace, leave empty to keep"
+                            : field.key === "youtubeCookies"
+                              ? "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t…"
+                              : ""
+                        }
+                        onChange={(event) => {
+                          setClearedSecrets((current) => ({
+                            ...current,
+                            [field.key]: false,
+                          }));
+                          setConfigValues({
+                            ...values,
+                            [field.key]: event.target.value,
+                          });
+                        }}
+                      />
+                      {(field.key === "youtubeCookies" ||
+                        (field.secret && plugin.config?.[field.key] === true)) && (
+                        <>
+                          {field.key === "youtubeCookies" && (
+                            <details style={{ margin: "6px 0" }}>
+                              <summary style={{ cursor: "pointer", fontSize: "12px" }}>
+                                How to export Netscape cookies.txt (step-by-step &amp; terminal command)
+                              </summary>
+                              <YoutubeCookiesGuide />
+                            </details>
+                          )}
+                          <div className="admin-actions">
+                          {field.key === "youtubeCookies" && (
+                            <label className="account-action" style={{ cursor: "pointer" }}>
+                              Upload cookies.txt
+                              <input
+                                type="file"
+                                accept=".txt,text/plain"
+                                style={{ display: "none" }}
+                                onChange={async (event) => {
+                                  const file = event.target.files?.[0];
+                                  event.target.value = "";
+                                  if (!file) return;
+                                  const text = await file.text();
+                                  setClearedSecrets((current) => ({
+                                    ...current,
+                                    [field.key]: false,
+                                  }));
+                                  setConfigValues({
+                                    ...values,
+                                    [field.key]: text,
+                                  });
+                                }}
+                              />
+                            </label>
+                          )}
+                          {field.secret && plugin.config?.[field.key] === true && (
+                            <button
+                              type="button"
+                              className="account-action"
+                              disabled={saving}
+                              onClick={() => {
+                                setClearedSecrets((current) => ({
+                                  ...current,
+                                  [field.key]: !current[field.key],
+                                }));
+                                setConfigValues({
+                                  ...values,
+                                  [field.key]: "",
+                                });
+                              }}
+                            >
+                              {clearedSecrets[field.key]
+                                ? "Keep saved value"
+                                : field.key === "youtubeCookies"
+                                  ? "Clear saved cookies"
+                                  : "Clear saved value"}
+                            </button>
+                          )}
+                          </div>
+                        </>
+                      )}
+                    </>
                   ) : (
                     <input
                       type={
@@ -386,6 +467,9 @@ function AdminPluginDetail() {
                         })
                       }
                     />
+                  )}
+                  {field.description && (
+                    <small className="hint">{field.description}</small>
                   )}
                 </label>
               );

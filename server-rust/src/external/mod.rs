@@ -16,8 +16,8 @@ pub use composite::{
 };
 pub use discovery::{
     DEEZER_CHART_CACHE_MS, DEEZER_CHART_URL, DeezerDiscoveryService, ExternalCharts,
-    SaveDiscoveryInput, SavedDiscoveryRecord, delete_saved_discovery, list_saved_discoveries,
-    normalize_deezer_chart, save_discovery,
+    SaveDiscoveryError, SaveDiscoveryInput, SavedDiscoveryRecord, delete_saved_discovery,
+    list_saved_discoveries, normalize_deezer_chart, save_discovery,
 };
 pub use lyrics::{
     FOUND_TTL_MS, LRCLIB_CLIENT_HEADER, LyricsProviderName, LyricsResult, LyricsService,

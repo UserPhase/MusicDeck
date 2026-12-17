@@ -26,6 +26,7 @@ use musicdeck_server::db::open_database;
 use musicdeck_server::providers::create_provider_registry;
 use musicdeck_server::{AppConfig, AppState, ServerError, create_router, logger};
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 /// Asynchronous process entry point backed by Tokio's multi-threaded work-stealing scheduler.
 #[tokio::main]
@@ -52,21 +53,29 @@ async fn run_server() -> Result<(), ServerError> {
         musicdeck_server::recovery::recover_interrupted_restore(deployment.database_path())
             .map_err(|err| ServerError::Internal(format!("Restore recovery failed: {err}")))?;
     }
-    let config = musicdeck_server::config::apply_system_configuration(deployment)?
-        .with_evaluated_setup_state();
+    let mut config = musicdeck_server::config::apply_system_configuration(deployment)?;
     let bind_addr = config.socket_addr();
 
     tracing::info!(
         host = %config.host(),
         port = config.port(),
         local_only_mode = config.local_only_mode(),
-        setup_required = config.setup_required,
         database_path = %config.database_path(),
         "Initializing MusicDeck Rust server"
     );
 
     let db = open_database(&config).await?;
-    tracing::info!("MusicDeck database is ready");
+    let has_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0)",
+    )
+    .fetch_one(db.inner())
+    .await
+    .map_err(musicdeck_server::db::DbError::from)?;
+    config.setup_required = !has_admin || config.validate_backend().is_err();
+    tracing::info!(
+        setup_required = config.setup_required,
+        "MusicDeck database is ready"
+    );
 
     let state = AppState::with_database_dispatch(config, db.clone(), false)
         .await
@@ -103,6 +112,11 @@ async fn run_server() -> Result<(), ServerError> {
             .clone()
             .run_retention(state.tasks().clone()),
     );
+    let backup_shutdown = CancellationToken::new();
+    let daily_backups = tokio::spawn(musicdeck_server::recovery::run_daily_backups(
+        state.clone(),
+        backup_shutdown.clone(),
+    ));
     let router = create_router(state);
     tracing::info!(
         address = %local_addr,
@@ -111,6 +125,7 @@ async fn run_server() -> Result<(), ServerError> {
 
     let worker = scrobbles.start_worker();
     let tasks_on_signal = tasks.clone();
+    let backup_shutdown_on_signal = backup_shutdown.clone();
     let serving = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -118,8 +133,13 @@ async fn run_server() -> Result<(), ServerError> {
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         tasks_on_signal.close();
+        backup_shutdown_on_signal.cancel();
     })
     .await;
+    backup_shutdown.cancel();
+    if let Err(error) = daily_backups.await {
+        tracing::warn!(%error, "Daily backup scheduler stopped unexpectedly");
+    }
     tasks.shutdown(std::time::Duration::from_secs(6)).await;
     retention.abort();
     let _ = retention.await;

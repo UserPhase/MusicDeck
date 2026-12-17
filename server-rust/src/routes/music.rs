@@ -56,7 +56,7 @@ use crate::state::AppState;
 use crate::streaming::{proxy_upstream_stream, send_error_response};
 
 mod library_views;
-use library_views::{AlbumPage, AlbumSort, TrackPage, post_filter_tracks_handler, post_library_matches_handler};
+use library_views::{AlbumPage, AlbumSort, ArtistPage, ArtistSort, TrackPage, post_filter_tracks_handler, post_library_matches_handler};
 
 #[cfg(test)]
 mod tests;
@@ -636,14 +636,45 @@ async fn get_album_tracks_handler(
     send_error_response(StatusCode::NOT_FOUND, "Album not found", "NOT_FOUND")
 }
 
+#[derive(Deserialize)]
+struct ArtistPageQuery {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    q: Option<String>,
+    sort: Option<ArtistSort>,
+}
+
 async fn list_artists_handler(
     State(state): State<AppState>,
     _auth: AuthenticatedUser,
+    Query(params): Query<ArtistPageQuery>,
 ) -> Response {
     let (catalog, _, _) = match build_catalog_and_resolver(&state) {
         Ok(t) => t,
         Err(res) => return res,
     };
+
+    if params.offset.is_some() || params.limit.is_some() || params.q.is_some() || params.sort.is_some() {
+        let query = params.q.as_deref().unwrap_or_default().trim();
+        if query.chars().count() > 200 {
+            return send_error_response(StatusCode::BAD_REQUEST, "Artist search exceeds 200 characters", "BAD_REQUEST");
+        }
+        return match state.catalog_snapshots().artists(&catalog).await {
+            Ok(snapshot) => {
+                let mut artists: Vec<_> = snapshot.items.iter().collect();
+                params.sort.unwrap_or_default().arrange(&mut artists, query);
+                let total = artists.len();
+                let revision = crate::catalog::snapshot::catalog_revision(
+                    artists.iter().map(|artist| artist.item.id.as_str()), snapshot.degraded,
+                );
+                let offset = params.offset.unwrap_or_default();
+                let limit = params.limit.unwrap_or(100).clamp(1, 200);
+                Json(ArtistPage { artists: artists.into_iter().skip(offset).take(limit).collect(),
+                    total, revision: &revision, degraded: snapshot.degraded }).into_response()
+            }
+            Err(err) => send_error_response(StatusCode::BAD_GATEWAY, err.to_string(), "BACKEND_ERROR"),
+        };
+    }
 
     match catalog.list_artists().await {
         Ok(res) => Json(json!({
@@ -1493,7 +1524,8 @@ async fn fetch_artwork_handler(
                 "BACKEND_ERROR",
             );
         };
-        let service = crate::playlists::PlaylistService::new(db, catalog, library, resolver);
+        let service = crate::playlists::PlaylistService::new(db, catalog, library, resolver)
+            .with_artwork_cache(state.playlist_artwork_cache().clone());
         return match service.render_artwork(&playlist_id, &auth.user, size).await {
             Ok(Some(rendered)) => {
                 let mut res = (StatusCode::OK, rendered.body).into_response();
@@ -1505,6 +1537,9 @@ async fn fetch_artwork_handler(
                     axum::http::header::CACHE_CONTROL,
                     axum::http::HeaderValue::from_static("private, max-age=300"),
                 );
+                if let Ok(etag) = axum::http::HeaderValue::from_str(&rendered.etag) {
+                    res.headers_mut().insert(axum::http::header::ETAG, etag);
+                }
                 res
             }
             Ok(None) => send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND"),
@@ -1560,27 +1595,51 @@ async fn get_favorite_tracks_handler(
 
     let mut seen = TrackDedup::default();
     let mut tracks = Vec::with_capacity(track_ids.len());
-    for track_id in track_ids {
-        let candidates = resolver.candidate_sources(&track_id, None).await;
+    let mut degraded = false;
+    'favorites: for track_id in track_ids {
+        let Ok(candidates) = resolver.try_candidate_sources(&track_id, None).await else {
+            degraded = true;
+            continue;
+        };
+        let mut source_failed = false;
         for candidate in candidates {
-            if let Ok(Some(track)) = candidate
+            let track = match candidate
                 .provider
                 .provider
                 .get_track(&candidate.source.provider_item_id)
                 .await
-                && let Ok(stamped) = catalog
-                    .stamp_track(track, &candidate.source.connection_id)
-                    .await
             {
-                if seen.insert_track(&stamped.item) {
-                    tracks.push(stamped);
+                Ok(Some(track)) => track,
+                Ok(None) | Err(crate::providers::ProviderError::NotFound { .. }) => continue,
+                Err(_) => {
+                    source_failed = true;
+                    continue;
                 }
-                break;
+            };
+            match catalog.stamp_track(track, &candidate.source.connection_id).await {
+                Ok(stamped) => {
+                    if seen.insert_track(&stamped.item) {
+                        tracks.push(stamped);
+                    }
+                    continue 'favorites;
+                }
+                Err(_) => source_failed = true,
             }
         }
+        degraded |= source_failed;
     }
 
-    Json(json!({ "tracks": tracks })).into_response()
+    if degraded && tracks.is_empty() {
+        return ServerError::ServiceUnavailable(String::from(
+            "Could not load favorite tracks. Try again when the media server is available.",
+        ))
+        .into_response();
+    }
+    if degraded {
+        Json(json!({ "tracks": tracks, "degraded": true })).into_response()
+    } else {
+        Json(json!({ "tracks": tracks })).into_response()
+    }
 }
 
 async fn put_favorite_track_handler(

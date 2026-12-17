@@ -2,6 +2,7 @@ import { downloadTransaction, readDownload } from "./offlineDatabase";
 const HINT = "musicdeck:downloads-owner";
 const PROFILE_HINT = "musicdeck:offline-profile";
 const KEY = "device:downloads-owner";
+let ownerWrite = Promise.resolve();
 
 export interface OfflineProfile {
   id: string;
@@ -58,9 +59,10 @@ export async function rememberedDownloadOwner(): Promise<string | null> {
 export async function rememberDownloadOwner(owner: string | null): Promise<void> {
   try { if (owner) localStorage.setItem(HINT, owner); else localStorage.removeItem(HINT); } catch { /* IndexedDB also stores the local identity hint. */ }
   if (!owner) rememberOfflineProfile(null);
-  try {
-    await downloadTransaction<void>(["settings"], "readwrite", (tx) => {
+  ownerWrite = ownerWrite.then(() =>
+    downloadTransaction<void>(["settings"], "readwrite", (tx) => {
       tx.objectStore("settings").put({ key: KEY, owner: "__device__", value: owner });
-    });
-  } catch { /* A storage error must never prevent sign-in or sign-out. */ }
+    })
+  ).catch(() => { /* A storage error must never prevent sign-in or sign-out. */ });
+  await ownerWrite;
 }

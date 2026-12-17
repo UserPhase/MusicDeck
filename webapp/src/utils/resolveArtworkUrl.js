@@ -34,10 +34,20 @@ export function albumArtworkFallback(entity) {
 /** Native IDs always use the authenticated proxy; URLs are never encoded as IDs. */
 export function artworkCandidates(entity, size) {
   const children = [entity?.tracks, entity?.song, entity?.entry].filter(Array.isArray).flat();
+  const own = ownArtwork(entity, size);
+  const albumLookup = /^\/api\/albums\/[^/?]+\/artwork$/.test(entity?.albumArtworkUrl || "")
+    ? resolveDesktopApiUrl(`${entity.albumArtworkUrl}?${new URLSearchParams({ size: String(size || 360) })}`) : null;
+  const canonical = albumLookup && own.find((url) =>
+    /^\/api\/artwork\/[^/?]+(?:\?.*)?$/.test(stripDesktopApiOrigin(url)));
+  const canonicalPath = canonical && stripDesktopApiOrigin(canonical).split("?")[0];
+  const thumbnail = canonicalPath && (own.find((url) => {
+    const [path, query] = stripDesktopApiOrigin(url).split("?");
+    return path === canonicalPath && new URLSearchParams(query).has("size");
+  }) || (size && !canonical.includes("?") ? `${canonical}?size=${encodeURIComponent(size)}` : canonical));
   const candidates = [
-    /^\/api\/albums\/[^/?]+\/artwork$/.test(entity?.albumArtworkUrl || "")
-      ? resolveDesktopApiUrl(`${entity.albumArtworkUrl}?${new URLSearchParams({ size: String(size || 360) })}`) : null,
-    ...ownArtwork(entity, size),
+    thumbnail,
+    albumLookup,
+    ...own,
     ...ownArtwork(entity?.album, size),
     ...children.flatMap((track) => [
       ...ownArtwork(track, size),

@@ -113,7 +113,7 @@ internal class AndroidPlaybackBridge(
                 try {
                     response.put("ready", offlineFiles.execute(request))
                 } catch (_: Exception) {
-                    offlineFiles.abort()
+                    if (request.optString("action") in setOf("begin", "write", "commit", "abort")) offlineFiles.abort()
                     response.put("error", "Could not prepare the downloaded audio for Android.")
                 }
                 main.post { if (!closed) post(reply, response) }

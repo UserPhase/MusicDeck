@@ -136,6 +136,40 @@ const editablePlaylist = {
     { id: "same", playlistItemId: "third", title: "Third", artist: "Artist", isDownloaded: true },
   ],
 };
+test("renders the first playlist window before later occurrences and waits for full playback order", async () => {
+  const first = { ...editablePlaylist, editRevision: 7, sharingRevision: 3, itemIds: ["first", "missing"],
+    entry: editablePlaylist.entry.slice(0, 1), window: { offset: 0, nextOffset: 2 } };
+  const second = { ...first, itemIds: ["second", "third"], entry: editablePlaylist.entry.slice(1),
+    window: { offset: 2, nextOffset: null } };
+  let finish;
+  getPlaylist.mockResolvedValueOnce(first).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const playQueue = jest.fn();
+  renderPlaylist(first, { playQueue });
+  expect(await screen.findByRole("heading", { name: "Evening Drive" })).toBeInTheDocument();
+  expect(screen.getByRole("row", { name: "First by Artist" })).toBeInTheDocument();
+  expect(screen.queryByRole("row", { name: "Third by Artist" })).not.toBeInTheDocument();
+  expect(getPlaylist).toHaveBeenLastCalledWith(first.id, expect.any(AbortSignal), {
+    cache: "no-store", window: { offset: 2, limit: 64, editRevision: 7, sharingRevision: 3 },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Play playlist" }));
+  expect(playQueue).not.toHaveBeenCalled();
+  await act(async () => finish(second));
+  expect(screen.getByRole("row", { name: "Third by Artist" })).toBeInTheDocument();
+  expect(playQueue.mock.calls[0][0].map(song => song.playlistItemId)).toEqual(["first", "second", "third"]);
+});
+
+test("removes the first playlist window if access is revoked before the next page", async () => {
+  const first = { ...editablePlaylist, editRevision: 7, sharingRevision: 3, itemIds: ["first", "missing"],
+    entry: editablePlaylist.entry.slice(0, 1), window: { offset: 0, nextOffset: 2 } };
+  let rejectPage;
+  getPlaylist.mockResolvedValueOnce(first).mockImplementationOnce(() => new Promise((_, reject) => { rejectPage = reject; }));
+  renderPlaylist(first);
+  expect(await screen.findByRole("row", { name: "First by Artist" })).toBeInTheDocument();
+  await act(async () => rejectPage(Object.assign(new Error("Playlist not found"), { status: 404 })));
+  expect(screen.getByText("Playlist access changed. Ask the owner to share it again.")).toBeInTheDocument();
+  expect(screen.queryByRole("row", { name: "First by Artist" })).not.toBeInTheDocument();
+});
+
 test("unavailable occurrences leave consecutive rows and return in their saved order", async () => {
   renderPlaylist(editablePlaylist);
   const grid = await screen.findByRole("grid", { name: "Playlist tracks" });

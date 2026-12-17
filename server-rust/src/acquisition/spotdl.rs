@@ -634,7 +634,7 @@ pub(super) fn downloader_error_message(code: &str) -> &'static str {
             "The source provider is rate limiting downloads. Try again after the cooldown."
         }
         "bot-challenge" => {
-            "The source provider returned a bot challenge. Check the downloader's runtime and sign-in configuration."
+            "YouTube requested sign-in verification (bot challenge). Add or refresh YouTube cookies in Downloads or Admin → Plugins → SpotDL Downloader."
         }
         "missing-js-runtime" => {
             "The downloader could not find a supported JavaScript runtime for the source."
@@ -840,6 +840,94 @@ impl From<ProcessError> for SpotDLDownloadError {
     }
 }
 
+const MAX_YOUTUBE_COOKIES_BYTES: usize = 512 * 1024;
+
+/// Normalizes line endings and guarantees the Netscape header comment required by
+/// `http.cookiejar.MozillaCookieJar` / `yt-dlp`.
+pub(crate) fn normalize_youtube_cookies_content(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first = trimmed.lines().next().unwrap_or_default().trim();
+    if first.starts_with("# Netscape HTTP Cookie File") || first.starts_with("# HTTP Cookie File") {
+        trimmed.to_owned()
+    } else {
+        format!("# Netscape HTTP Cookie File\n{trimmed}")
+    }
+}
+
+/// Validates optional Netscape-format `cookies.txt` content for YouTube sign-in.
+/// Empty input is valid and clears saved cookies.
+pub(crate) fn validate_youtube_cookies(raw: &str) -> Result<(), String> {
+    if raw.len() > MAX_YOUTUBE_COOKIES_BYTES {
+        return Err("YouTube cookies file is too large (maximum 512 KB).".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        return Err(
+            "YouTube cookies must be in Netscape cookies.txt format, not JSON. Export as Netscape format from your browser extension.".into(),
+        );
+    }
+    if trimmed.to_ascii_lowercase().starts_with("cookie:") {
+        return Err(
+            "YouTube cookies must be in Netscape cookies.txt format, not a Cookie header.".into(),
+        );
+    }
+
+    let mut row_count = 0usize;
+    let mut has_youtube_or_google = false;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cookie_line = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            rest
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+        let mut fields = cookie_line.split('\t');
+        let Some(domain) = fields.next().map(str::trim).filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        // Netscape format requires 7 tab-separated columns:
+        // domain, include_subdomains, path, secure, expires, name, value
+        if fields.count() < 6 {
+            return Err(
+                "Invalid Netscape cookies.txt line. Export cookies.txt (Netscape format) from a signed-in YouTube Music browser session.".into(),
+            );
+        }
+        row_count += 1;
+        let host = domain.trim_start_matches('.').to_ascii_lowercase();
+        if host == "youtube.com"
+            || host.ends_with(".youtube.com")
+            || host == "google.com"
+            || host.ends_with(".google.com")
+        {
+            has_youtube_or_google = true;
+        }
+    }
+
+    if row_count == 0 {
+        return Err(
+            "No cookies were found. Export a Netscape cookies.txt file while signed into music.youtube.com.".into(),
+        );
+    }
+    if !has_youtube_or_google {
+        return Err(
+            "The cookies file does not contain youtube.com or google.com cookies. Export cookies while signed into music.youtube.com.".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Adapter orchestrating `spotdl` CLI executions via [`ProcessRunner`].
 #[derive(Clone)]
 pub struct SpotDLDownloaderAdapter {
@@ -923,7 +1011,7 @@ impl SpotDLDownloaderAdapter {
         self.output_format.as_ref().copied().map_err(String::as_str)
     }
 
-    pub(super) fn youtube_cookie_file(&self) -> Option<&Path> {
+    pub(crate) fn youtube_cookie_file(&self) -> Option<&Path> {
         self.cookie_file.as_deref().map(Path::new)
     }
 
@@ -937,6 +1025,13 @@ impl SpotDLDownloaderAdapter {
     #[must_use]
     pub fn with_spotdl_path(mut self, path: impl Into<String>) -> Self {
         self.spotdl_path = path.into();
+        self
+    }
+
+    /// Overrides the FFmpeg executable selected from the environment or PATH.
+    #[must_use]
+    pub(crate) fn with_ffmpeg_path(mut self, path: impl Into<String>) -> Self {
+        self.ffmpeg_path = path.into();
         self
     }
 
@@ -996,11 +1091,12 @@ impl SpotDLDownloaderAdapter {
         }
         if let Some(cookies) = setting("youtubeCookies") {
             use std::io::Write as _;
+            let normalized = normalize_youtube_cookies_content(cookies);
             let mut file = tempfile::Builder::new()
                 .prefix("musicdeck-cookies-")
                 .tempfile()
                 .map_err(|_| "Could not create a private spotDL cookie file")?;
-            writeln!(file, "{cookies}").map_err(|_| "Could not write spotDL cookie file")?;
+            writeln!(file, "{normalized}").map_err(|_| "Could not write spotDL cookie file")?;
             let path = file.into_temp_path();
             self.cookie_file = Some(path.to_string_lossy().into_owned());
             self.cookie_temp = Some(Arc::new(path));
@@ -1798,5 +1894,30 @@ mod settings_tests {
             .await;
         assert!(disabled.tool_paths().is_err());
         assert_eq!(disabled.output_format(), Ok(SpotDLOutputFormat::Mp3));
+    }
+
+    #[test]
+    fn youtube_cookie_validation_and_normalization_catch_bad_formats_and_add_header() {
+        assert!(validate_youtube_cookies("").is_ok());
+        assert!(validate_youtube_cookies("   \n  ").is_ok());
+        assert!(validate_youtube_cookies("[{\"name\":\"SID\"}]").is_err());
+        assert!(validate_youtube_cookies("Cookie: SID=abc; HSID=def").is_err());
+        assert!(
+            validate_youtube_cookies(".example.com\tTRUE\t/\tTRUE\t2147483647\tSID\tvalue").is_err()
+        );
+
+        let valid_without_header =
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\tabc123\r\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\txyz";
+        assert!(validate_youtube_cookies(valid_without_header).is_ok());
+        let normalized = normalize_youtube_cookies_content(valid_without_header);
+        assert!(normalized.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(!normalized.contains('\r'));
+
+        let valid_with_header = "# Netscape HTTP Cookie File\n.google.com\tTRUE\t/\tTRUE\t2147483647\tSID\tabc";
+        assert!(validate_youtube_cookies(valid_with_header).is_ok());
+        assert_eq!(
+            normalize_youtube_cookies_content(valid_with_header),
+            valid_with_header
+        );
     }
 }

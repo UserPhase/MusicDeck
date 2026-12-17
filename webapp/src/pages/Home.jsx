@@ -14,6 +14,7 @@ import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
 import { useCollectionDownloadStatus } from "../hooks/useOfflineDownloadStatus";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { getAlbum, getAlbums, getArtists, getRecentlyAddedSongs, getRecommendations, LISTENING_ACTIVITY_CHANGED_EVENT } from "../api/musicdeck";
+import { artistOverviewQueryClient, libraryCatalogQueryKey } from "../api/artistOverviewQuery";
 import { getRecentlyPlayedPlaylists } from "../api/playlists";
 import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
@@ -29,6 +30,7 @@ import { uniqueTracks } from "../utils/uniqueTracks";
 const HERO_LIMIT = 6;
 const ALBUM_LIMIT = 7;
 const TRACK_LIMIT = 6;
+const DISCOVERY_LIMIT = 2 * ALBUM_LIMIT;
 
 function displayName(profile) {
   return profile?.displayName || profile?.username || "there";
@@ -38,16 +40,32 @@ function recommendationItems(result) {
   return uniqueTracks((result?.sections || []).flatMap((section) => section.items || []), TRACK_LIMIT);
 }
 
-function preferredEntities(tracks, entities, kind) {
-  const key = kind === "album" ? "albumId" : "artistId";
-  const byId = new Map(entities.map((entity) => [String(entity.id), entity]));
-  const ranked = tracks.map((track) => byId.get(String(track.metadata?.[key]))).filter(Boolean);
+function uniqueShelf(items) {
   const seen = new Set();
-  return [...ranked, ...entities].filter((entity) => {
-    if (seen.has(entity.id)) return false;
-    seen.add(entity.id);
-    return true;
-  }).slice(0, ALBUM_LIMIT);
+  const shelf = [];
+  for (const item of items) {
+    if (!item || seen.has(String(item.id))) continue;
+    seen.add(String(item.id));
+    shelf.push(item);
+    if (shelf.length === ALBUM_LIMIT) break;
+  }
+  return shelf;
+}
+
+function discoveryAlbums(tracks, fallback) {
+  const byId = new Map(fallback.map((album) => [String(album.id), album]));
+  const ranked = tracks.flatMap((track) => {
+    const id = track.metadata?.albumId ?? track.albumId;
+    if (!id || track.source?.kind === "external") return [];
+    const album = byId.get(String(id));
+    if (album) return [album];
+    if (!track.album) return [];
+    return [{
+      id: String(id), name: track.album, artist: track.artist, artistId: track.artistId,
+      coverArt: track.coverArt, coverUrl: track.coverUrl,
+    }];
+  });
+  return uniqueShelf([...ranked, ...fallback]);
 }
 
 function toOfflinePlayableTrack(manifest) {
@@ -363,15 +381,22 @@ function OfflineReadyShelf({ mobile, soundcloud, playSong, playQueue }) {
 }
 
 function Home({ soundcloud = false }) {
-  const { playSong, playQueue, recentlyPlayed, currentSong, isPlaying, togglePlay } = usePlayer();
   const auth = useAuth();
-  const { session, offlineOwner, offlineProfile, isReconnecting, retrySession } = auth || {};
+  const owner = auth?.session?.id;
+  const activeOwner = owner ? String(owner) : (auth?.offlineOwner ?? rememberedDownloadOwnerSync());
+  return <HomeContent key={JSON.stringify(libraryCatalogQueryKey(activeOwner))} auth={auth}
+    activeOwner={activeOwner} soundcloud={soundcloud} />;
+}
+
+function HomeContent({ auth, activeOwner, soundcloud }) {
+  const { playSong, playQueue, recentlyPlayed, recentHistoryLoading, currentSong, isPlaying, togglePlay } = usePlayer();
+  const { session, offlineProfile, isReconnecting, retrySession } = auth || {};
+  const accountId = session?.id;
   const online = useOnlineStatus();
   const offlineMode = useIsOfflineMode();
   const isMobile = useMobileLayout();
   const { albumState, artistState } = useDiscoveryPlayback(currentSong, isPlaying, isMobile);
 
-  const activeOwner = session?.id ? String(session.id) : (offlineOwner ?? rememberedDownloadOwnerSync());
   const greetingProfile = session || offlineProfile;
   const initialCache = offlineMode ? readHomeMetadataCache(activeOwner) : null;
 
@@ -457,25 +482,40 @@ function Home({ soundcloud = false }) {
         });
     }
 
-    load(setRecentAlbums, "recentAlbums", () => getAlbums(ALBUM_LIMIT), "Could not load recently added albums.");
-    load(setRecentTracks, "recentTracks", async () => uniqueTracks(await getRecentlyAddedSongs(TRACK_LIMIT), TRACK_LIMIT), "Could not load recently added songs.");
-    const discovery = getRecommendations(["discover"], 30)
+    function catalogRead(key, queryFn) {
+      if (accountId == null) return queryFn({});
+      return artistOverviewQueryClient.fetchQuery({ queryKey: [...libraryCatalogQueryKey(accountId), key], queryFn });
+    }
+
+    const recent = catalogRead("home-albums", ({ signal }) => getAlbums(ALBUM_LIMIT, signal))
+      .then((albums) => uniqueShelf(albums));
+    const artists = catalogRead("home-artists", ({ signal }) => getArtists(signal));
+    const discovery = getRecommendations(["discover"], DISCOVERY_LIMIT)
       .then((data) => (data.sections || []).flatMap((section) => section.items || []));
+
+    load(setRecentAlbums, "recentAlbums", () => recent, "Could not load recently added albums.");
+    load(setRecentTracks, "recentTracks", async () => uniqueTracks(await getRecentlyAddedSongs(TRACK_LIMIT), TRACK_LIMIT), "Could not load recently added songs.");
     load(setDiscoverTracks, "discoverTracks", async () => uniqueTracks(await discovery, TRACK_LIMIT), "Could not load discovery tracks.");
-    const personalized = async (loader, kind) => {
-      const [profile, catalog] = await Promise.allSettled([discovery, loader()]);
-      if (catalog.status === "rejected") throw catalog.reason;
-      return preferredEntities(profile.status === "fulfilled" ? profile.value : [], catalog.value, kind);
-    };
-    load(setDiscoverAlbums, "discoverAlbums", () => personalized(() => getAlbums(500), "album"), "Could not load discovery albums.");
-    load(setDiscoverArtists, "discoverArtists", () => personalized(getArtists, "artist"), "Could not load discovery artists.");
-    load(setUnexploredArtists, "unexploredArtists", async () => (await getArtists()).slice().sort((left, right) => (left.playCount || 0) - (right.playCount || 0)).slice(0, ALBUM_LIMIT), "Could not load unexplored artists.");
+    load(setDiscoverAlbums, "discoverAlbums", async () => {
+      const [profile, catalog] = await Promise.allSettled([discovery, recent]);
+      const albums = discoveryAlbums(profile.status === "fulfilled" ? profile.value : [],
+        catalog.status === "fulfilled" ? catalog.value : []);
+      if (!albums.length && catalog.status === "rejected") throw catalog.reason;
+      return albums;
+    }, "Could not load discovery albums.");
+    load(setDiscoverArtists, "discoverArtists", async () => {
+      const [catalog, tracks] = await Promise.all([artists, discovery.catch(() => [])]);
+      const byId = new Map(catalog.map((artist) => [String(artist.id), artist]));
+      const ranked = tracks.map((track) => byId.get(String(track.metadata?.artistId ?? track.artistId)));
+      return uniqueShelf([...ranked, ...catalog]);
+    }, "Could not load discovery artists.");
+    load(setUnexploredArtists, "unexploredArtists", async () => (await artists).slice().sort((left, right) => (left.playCount || 0) - (right.playCount || 0)).slice(0, ALBUM_LIMIT), "Could not load unexplored artists.");
     load(setDeepCuts, "deepCuts", async () => recommendationItems(await getRecommendations(["forgotten-favorites"], TRACK_LIMIT)), "Could not load deep cuts.");
 
     return () => {
       cancelled = true;
     };
-  }, [activeOwner, offlineMode]);
+  }, [accountId, activeOwner, offlineMode]);
 
   const continueTracks = useMemo(() => uniqueTracks(recentlyPlayed, HERO_LIMIT), [recentlyPlayed]);
   const recentSongs = <CompactTrackList id="recent-tracks-title" title="Recently Added Songs"
@@ -524,6 +564,8 @@ function Home({ soundcloud = false }) {
         {continueTracks.length ? (
           <HomeTracks tracks={continueTracks} onPlay={playSong} listId="continue" className="home-continue-grid"
             showArtwork compactTile={isMobile} soundcloud={soundcloud} />
+        ) : recentHistoryLoading && !offlineMode ? (
+          <SectionSkeleton variant="tracks" count={HERO_LIMIT} />
         ) : <p className="home-section-state">Start listening and your recent music will appear here.</p>}
       </section>
 

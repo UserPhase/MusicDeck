@@ -205,6 +205,12 @@ pub struct LibraryPlaybackSelection {
     query: TrackLibraryQuery,
     track_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_track_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     shuffle: Option<bool>,
 }
 
@@ -308,7 +314,11 @@ impl RemoteCommand {
             }
             Self::Enqueue { tracks, .. } => valid_tracks(tracks),
             Self::PlayLibraryTracks { selection } => selection.query.query.chars().count() <= 200
-                && selection.track_id.as_ref().is_none_or(|id| !id.is_empty() && id.len() <= 1024),
+                && selection.track_id.as_ref().is_none_or(|id| !id.is_empty() && id.len() <= 1024)
+                && selection.track_offset.is_none_or(|offset| selection.track_id.is_some() && offset <= u32::MAX as usize)
+                && selection.revision.as_ref().is_none_or(|rev| rev.len() == 64 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                && selection.excluded_track_ids.len() <= 1000
+                && selection.excluded_track_ids.iter().all(|id| !id.is_empty() && id.len() <= 1024),
             Self::PlayPlaylist { selection } => !selection.playlist_id.is_empty()
                 && selection.playlist_id.len() <= 1024
                 && selection.view.query.chars().count() <= 4096
@@ -3471,6 +3481,17 @@ mod tests {
         assert!(forwarded["timeoutMs"].as_u64().unwrap() > COMMAND_TIMEOUT_MS);
         acknowledge(&forwarded);
         assert_eq!(browser.try_recv().unwrap()["requestId"], "play-library");
+
+        let library_row = json!({"type":"COMMAND", "requestId":"play-library-row", "command": {
+            "type":"PLAY_LIBRARY_TRACKS", "selection": { "trackId": "selected", "trackOffset": 1001,
+                "revision": "a".repeat(64), "excludedTrackIds": ["removed"],
+                "query": {"query":"live", "sort":"title-desc", "favoritesOnly":false, "unplayedOnly":true} }
+        }});
+        hub.handle_message(&controller, serde_json::from_value(library_row.clone()).unwrap());
+        let forwarded = player.try_recv().unwrap();
+        assert_eq!(forwarded["command"], library_row["command"]);
+        acknowledge(&forwarded);
+        assert_eq!(browser.try_recv().unwrap()["requestId"], "play-library-row");
 
         let playlist = json!({"type":"COMMAND", "requestId":"play-playlist", "command": {
             "type":"PLAY_PLAYLIST", "selection": { "playlistId": "large", "startIndex": 1000,

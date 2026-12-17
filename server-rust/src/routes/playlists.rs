@@ -42,6 +42,7 @@ use crate::playlists::{
     MAX_ARTWORK_REQUEST_BYTES, PlaylistBatchEdit, PlaylistError, PlaylistRecord, PlaylistService,
     PlaylistUpdatePayload, parse_image_data_url,
 };
+use crate::playlists::service::PlaylistWindow;
 use crate::state::AppState;
 use crate::streaming::send_error_response;
 
@@ -80,6 +81,24 @@ struct ArtworkUploadBody {
 #[derive(Serialize)]
 struct PlaylistDetailResponse {
     playlist: PlaylistRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<PlaylistWindowResponse>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistDetailQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    edit_revision: Option<i64>,
+    sharing_revision: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistWindowResponse {
+    offset: u32,
+    next_offset: Option<usize>,
 }
 
 /// Mounts all `/api/playlists` and `/api/v1/playlists` routes.
@@ -146,7 +165,8 @@ pub(super) fn build_playlist_service(state: &AppState) -> Result<PlaylistService
     let registry = state.providers().clone();
     let catalog = CatalogService::new(registry.clone(), library.clone());
     let resolver = SourceResolver::new(registry, library.clone());
-    Ok(PlaylistService::new(db, catalog, library, resolver))
+    Ok(PlaylistService::new(db, catalog, library, resolver)
+        .with_artwork_cache(state.playlist_artwork_cache().clone()))
 }
 
 pub(super) fn map_playlist_error(err: PlaylistError) -> Response {
@@ -264,16 +284,31 @@ async fn get_playlist_handler(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
     Path(playlist_id): Path<String>,
+    Query(params): Query<PlaylistDetailQuery>,
 ) -> Response {
     let service = match build_playlist_service(&state) {
         Ok(s) => s,
         Err(res) => return res,
     };
 
-    match service.get_with_timing(&playlist_id, &auth.user).await {
+    let revision = params.edit_revision.zip(params.sharing_revision);
+    let window = match (params.limit, params.offset.unwrap_or_default(), revision) {
+        (None, 0, None) if params.offset.is_none() && params.edit_revision.is_none() && params.sharing_revision.is_none() => None,
+        (Some(limit @ 1..=200), offset, revision)
+            if (offset == 0 || revision.is_some()) && params.edit_revision.is_some() == params.sharing_revision.is_some() =>
+        {
+            Some(PlaylistWindow { limit, offset, revision })
+        }
+        _ => return send_error_response(StatusCode::BAD_REQUEST, "Invalid playlist window or missing playlist revision", "VALIDATION_ERROR"),
+    };
+    match service.get_with_timing(&playlist_id, &auth.user, window).await {
         Ok(Some((playlist, timing))) => {
             let started = Instant::now();
-            let mut response = Json(PlaylistDetailResponse { playlist }).into_response();
+            let window = window.map(|window| {
+                let end = window.offset as usize + playlist.item_ids.as_ref().map_or(0, Vec::len);
+                PlaylistWindowResponse { offset: window.offset, next_offset: (end < playlist.song_count).then_some(end) }
+            });
+            let mut response = Json(PlaylistDetailResponse { playlist, window }).into_response();
             let millis = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0;
             let header = format!(
                 "playlist_db;dur={:.2}, playlist_hydrate;dur={:.2}, playlist_json;dur={:.2}",

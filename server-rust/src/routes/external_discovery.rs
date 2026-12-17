@@ -15,10 +15,12 @@ use serde_json::json;
 
 use crate::auth::AuthenticatedUser;
 use crate::catalog::CatalogService;
+use crate::catalog::merge::TrackRecordingMatcher;
 use crate::db::DbPool;
 use crate::error::ServerError;
 use crate::external::{
-    SaveDiscoveryInput, delete_saved_discovery, list_saved_discoveries, save_discovery,
+    SaveDiscoveryError, SaveDiscoveryInput, delete_saved_discovery, list_saved_discoveries,
+    save_discovery,
 };
 use crate::state::AppState;
 use crate::streaming::send_error_response;
@@ -142,7 +144,10 @@ async fn post_save_discovery_handler(
             };
             (status, Json(json!({ "discovery": record }))).into_response()
         }
-        Err(msg) => send_error_response(StatusCode::BAD_REQUEST, msg, "VALIDATION_ERROR"),
+        Err(SaveDiscoveryError::Invalid(message)) => {
+            send_error_response(StatusCode::BAD_REQUEST, message, "VALIDATION_ERROR")
+        }
+        Err(SaveDiscoveryError::Database(error)) => ServerError::Database(error).into_response(),
     }
 }
 
@@ -177,13 +182,20 @@ async fn get_saved_discoveries_handler(
     };
 
     match list_saved_discoveries(db, &auth.user.id).await {
-        Ok(discoveries) => with_no_store(
-            Json(json!({
-                "discoveries": discoveries,
-                "warning": serde_json::Value::Null,
-            }))
-            .into_response(),
-        ),
+        Ok(mut discoveries) => {
+            if discoveries.iter().any(|item| item.item_type == "track") {
+                let catalog = CatalogService::from_pool(db.clone(), state.providers().clone());
+                let tracks = state.catalog_snapshots().tracks(&catalog).await;
+                let matcher =
+                    TrackRecordingMatcher::new(tracks.items.iter().map(|track| &track.item));
+                for item in &mut discoveries {
+                    item.annotate_track_match(&matcher);
+                }
+            }
+            with_no_store(
+                Json(json!({ "discoveries": discoveries, "warning": null })).into_response(),
+            )
+        }
         Err(err) => ServerError::Database(err).into_response(),
     }
 }

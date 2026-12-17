@@ -71,6 +71,103 @@ mod tests {
     struct FailingProcessRunner;
 
     #[tokio::test]
+    async fn library_index_task_fails_when_all_enabled_providers_return_503() {
+        use crate::config::{JellyfinConfig, NavidromeConfig};
+        use crate::providers::{BackendRegistry, JellyfinClient, NavidromeClient, RegisteredProvider};
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let jellyfin_offline = Arc::new(AtomicBool::new(true));
+        let jellyfin_response = jellyfin_offline.clone();
+        let upstream = Router::new()
+            .route(
+                "/rest/getAlbumList2.view",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
+                "/Items",
+                get(move || {
+                    let offline = jellyfin_response.load(Ordering::Acquire);
+                    async move {
+                        if offline {
+                            Err(StatusCode::SERVICE_UNAVAILABLE)
+                        } else {
+                            Ok(Json(json!({ "Items": [], "TotalRecordCount": 0 })))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let backends = BackendRegistry::new(vec![
+            RegisteredProvider {
+                connection_id: "nav".into(),
+                provider_type: "navidrome".into(),
+                name: "Navidrome".into(),
+                enabled: true,
+                provider: Arc::new(
+                    NavidromeClient::new(NavidromeConfig {
+                        url: url.clone(),
+                        username: "fixture".into(),
+                        password: "fixture".into(),
+                    })
+                    .unwrap(),
+                ),
+            },
+            RegisteredProvider {
+                connection_id: "jelly".into(),
+                provider_type: "jellyfin".into(),
+                name: "Jellyfin".into(),
+                enabled: true,
+                provider: Arc::new(
+                    JellyfinClient::new(JellyfinConfig {
+                        url,
+                        api_key: "fixture".into(),
+                    })
+                    .unwrap(),
+                ),
+            },
+        ]);
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        let manager = TaskManager::new(Some(pool.clone()));
+        manager.initialize_tables().await;
+        manager.register(
+            TaskType::LibraryScan,
+            Arc::new(LibraryScanRunner::new(Some(pool), backends)),
+        );
+        let run = || async {
+            let task = manager
+                .enqueue(TaskType::LibraryScan, json!({}), "admin", None)
+                .await
+                .unwrap();
+            manager
+                .wait_for_settlement(&task.id, Duration::from_secs(5))
+                .await
+                .unwrap()
+        };
+
+        let failed = run().await;
+        assert_eq!(failed.state, TaskStatus::Failed);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("every enabled media server failed")
+        );
+        assert!(failed.progress.percent < 100.0);
+
+        jellyfin_offline.store(false, Ordering::Release);
+        let recovered = run().await;
+        assert_eq!(recovered.state, TaskStatus::Finished);
+        assert_eq!(recovered.progress.items_processed, 0);
+        manager.close();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn shutdown_cancels_spotdl_workers_and_leaves_them_eligible_for_restart_recovery() {
         use tokio::sync::Notify;
 

@@ -25,7 +25,7 @@ use crate::db::DbPool;
 use crate::profile::{
     LibraryHealthIssue, LibraryHealthIssueType, audit_catalog, count_issues,
 };
-use crate::providers::BackendRegistry;
+use crate::providers::{BackendRegistry, ProviderError};
 
 /// Maximum issues included in a [`LibraryHealthReport`] (`500`).
 pub const HEALTH_REPORT_ISSUE_LIMIT: usize = 500;
@@ -195,8 +195,11 @@ impl LibraryHealthScanService {
         Ok(self.status())
     }
 
-    /// Marks the current health report as stale after requesting an upstream artwork rescan.
-    pub fn request_artwork_rescan(&self) -> (bool, LibraryHealthScanStatus) {
+    /// Requests a rescan from the primary media server, then marks the current report as stale.
+    pub async fn request_artwork_rescan(&self) -> Result<LibraryHealthScanStatus, ProviderError> {
+        let backend = self.backends.get_primary()?;
+        backend.provider.request_library_rescan().await?;
+
         if let Ok(mut guard) = self.status.write() {
             if guard.report.is_some() {
                 guard.stale_reason = Some(String::from(
@@ -204,7 +207,7 @@ impl LibraryHealthScanService {
                 ));
             }
         }
-        (true, self.status())
+        Ok(self.status())
     }
 
     fn launch(&self, prune: bool) {
@@ -329,7 +332,23 @@ impl LibraryHealthScanService {
                     ..LibraryHealthPruneResult::default()
                 })
             } else {
-                let (summary, kept) = self.prune_tracks(pool, &orphans).await;
+                let (summary, kept) = match self.prune_tracks(pool, &orphans).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not prune orphaned tracks");
+                        if let Ok(mut guard) = self.status.write() {
+                            if guard.id.as_deref() == Some(run_id) {
+                                guard.state = LibraryHealthScanState::Failed;
+                                guard.phase = None;
+                                guard.finished_at = Some(Utc::now().to_rfc3339());
+                                guard.error = Some(String::from(
+                                    "Could not prune orphaned tracks. Run the prune again to retry.",
+                                ));
+                            }
+                        }
+                        return;
+                    }
+                };
                 orphans = kept;
                 Some(summary)
             }
@@ -438,16 +457,14 @@ impl LibraryHealthScanService {
         &self,
         pool: &DbPool,
         orphans: &[String],
-    ) -> (LibraryHealthPruneResult, Vec<String>) {
+    ) -> Result<(LibraryHealthPruneResult, Vec<String>), sqlx::Error> {
         let mut summary = LibraryHealthPruneResult::default();
         let mut kept = Vec::new();
         if orphans.is_empty() {
-            return (summary, kept);
+            return Ok((summary, kept));
         }
 
-        let Ok(mut tx) = pool.inner().begin().await else {
-            return (summary, orphans.to_vec());
-        };
+        let mut tx = pool.inner().begin().await?;
 
         for id in orphans {
             let in_playlist = sqlx::query(
@@ -455,9 +472,7 @@ impl LibraryHealthScanService {
             )
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .is_some();
 
             if in_playlist {
@@ -469,37 +484,35 @@ impl LibraryHealthScanService {
             let fav_del = sqlx::query("DELETE FROM favorites WHERE track_id = ?")
                 .bind(id)
                 .execute(&mut *tx)
-                .await
-                .map_or(0, |r| r.rows_affected() as usize);
+                .await?
+                .rows_affected() as usize;
             let mfav_del = sqlx::query(
                 "DELETE FROM media_favorites WHERE item_type = 'track' AND item_id = ?",
             )
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_or(0, |r| r.rows_affected() as usize);
+            .await?
+            .rows_affected() as usize;
             let rat_del = sqlx::query(
                 "DELETE FROM media_ratings WHERE item_type = 'track' AND item_id = ?",
             )
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_or(0, |r| r.rows_affected() as usize);
-            let item_del = sqlx::query(
-                "DELETE FROM library_items WHERE id = ? AND type = 'track'",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_or(0, |r| r.rows_affected() as usize);
+            .await?
+            .rows_affected() as usize;
+            // Require a deleted row before committing the associated cleanup.
+            sqlx::query("DELETE FROM library_items WHERE id = ? AND type = 'track' RETURNING id")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
 
             summary.removed_favorites += fav_del + mfav_del;
             summary.removed_ratings += rat_del;
-            summary.pruned_tracks += item_del;
+            summary.pruned_tracks += 1;
         }
 
-        let _ = tx.commit().await;
-        (summary, kept)
+        tx.commit().await?;
+        Ok((summary, kept))
     }
 
     async fn count_dangling_references(&self, pool: &DbPool) -> usize {
@@ -524,5 +537,157 @@ impl LibraryHealthScanService {
         row.and_then(|r| r.try_get::<i64, _>("count").ok())
             .unwrap_or(0)
             .max(0) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse};
+    use crate::config::NavidromeConfig;
+    use crate::db::run_migrations;
+    use crate::providers::{NavidromeClient, RegisteredProvider};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::task::JoinHandle;
+
+    async fn navidrome_fixture(status: StatusCode) -> (BackendRegistry, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = NavidromeClient::new(NavidromeConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            username: "fixture".into(),
+            password: "fixture".into(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let router = Router::new().fallback(move || async move {
+                if !status.is_success() {
+                    return status.into_response();
+                }
+                Json(json!({ "subsonic-response": {
+                    "status": "ok",
+                    "albumList2": { "album": [] },
+                    "artists": { "index": [] },
+                } }))
+                .into_response()
+            });
+            axum::serve(listener, router).await.unwrap();
+        });
+        let backends = BackendRegistry::new(vec![RegisteredProvider {
+            connection_id: "nav".into(),
+            provider_type: "navidrome".into(),
+            name: "Navidrome".into(),
+            enabled: true,
+            provider: Arc::new(provider),
+        }]);
+        (backends, server)
+    }
+
+    async fn prune_and_wait(service: &LibraryHealthScanService) -> LibraryHealthScanStatus {
+        service.start_prune().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.running.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prune finished");
+        service.status()
+    }
+
+    #[tokio::test]
+    async fn failed_orphan_deletion_rolls_back_prune_and_can_be_retried() {
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "
+            INSERT INTO roles (name, description) VALUES ('user', 'Listener');
+            INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+            VALUES ('listener', 'listener', 'unused', 'Listener', 'user', '2026-01-01', '2026-01-01');
+            INSERT INTO library_items (id, type, created_at, updated_at)
+            VALUES ('md_1', 'track', '2026-01-01', '2026-01-01'),
+                   ('md_2', 'track', '2026-01-01', '2026-01-01');
+            INSERT INTO library_item_sources
+                (library_item_id, item_type, connection_id, provider_item_id, created_at)
+            VALUES ('md_1', 'track', 'nav', 'song-1', '2026-01-01'),
+                   ('md_2', 'track', 'nav', 'song-2', '2026-01-01');
+            INSERT INTO favorites (user_id, track_id, created_at)
+            VALUES ('listener', 'md_1', '2026-01-01'), ('listener', 'md_2', '2026-01-01');
+            INSERT INTO media_favorites (user_id, item_type, item_id, created_at)
+            VALUES ('listener', 'track', 'md_2', '2026-01-01');
+            INSERT INTO media_ratings (user_id, item_type, item_id, rating, created_at, updated_at)
+            VALUES ('listener', 'track', 'md_2', 4, '2026-01-01', '2026-01-01');
+            CREATE TRIGGER reject_orphan_delete BEFORE DELETE ON library_items WHEN OLD.id = 'md_2'
+            BEGIN SELECT RAISE(ABORT, 'fixture rejected track deletion'); END;
+            ",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let (backends, server) = navidrome_fixture(StatusCode::OK).await;
+        let service = LibraryHealthScanService::new(Some(pool.clone()), backends);
+
+        let failed = prune_and_wait(&service).await;
+        assert_eq!(failed.state, LibraryHealthScanState::Failed);
+        assert!(failed.finished_at.is_some());
+        assert!(failed.error.as_deref().unwrap().contains("Could not prune"));
+        assert!(failed.report.is_none());
+        let counts = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM library_items), (SELECT COUNT(*) FROM favorites),
+                    (SELECT COUNT(*) FROM media_favorites), (SELECT COUNT(*) FROM media_ratings)",
+        )
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 2, 1, 1));
+
+        sqlx::query("DROP TRIGGER reject_orphan_delete")
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        let completed = prune_and_wait(&service).await;
+        assert_eq!(completed.state, LibraryHealthScanState::Completed);
+        assert_eq!(
+            completed.report.unwrap().prune.unwrap(),
+            LibraryHealthPruneResult {
+                pruned_tracks: 2,
+                removed_favorites: 3,
+                removed_ratings: 1,
+                ..LibraryHealthPruneResult::default()
+            }
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn degraded_prune_preserves_tracks_from_an_unavailable_provider() {
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO library_items (id, type, created_at, updated_at)
+             VALUES ('md_old', 'track', '2026-01-01', '2026-01-01');
+             INSERT INTO library_item_sources
+                 (library_item_id, item_type, connection_id, provider_item_id, created_at)
+             VALUES ('md_old', 'track', 'nav', 'song', '2026-01-01');",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let (backends, server) = navidrome_fixture(StatusCode::SERVICE_UNAVAILABLE).await;
+        let service = LibraryHealthScanService::new(Some(pool.clone()), backends);
+        let completed = prune_and_wait(&service).await;
+        assert_eq!(completed.state, LibraryHealthScanState::Completed);
+        let report = completed.report.unwrap();
+        assert!(report.degraded);
+        let prune = report.prune.unwrap();
+        assert_eq!(prune.pruned_tracks, 0);
+        assert!(prune.skipped_reason.is_some());
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM library_items WHERE id = 'md_old'")
+                .fetch_one(pool.inner())
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        server.abort();
     }
 }

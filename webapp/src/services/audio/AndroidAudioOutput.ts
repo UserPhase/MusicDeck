@@ -8,7 +8,7 @@ type Repeat = "off" | "all" | "one";
 type NativePort = Pick<MessagePort, "onmessage" | "postMessage">;
 type LocalAudio = { checksum: string; size: number };
 type NativeItem = { key: string; src: string | null; metadata: NonNullable<PlayableTrack["nativeMetadata"]>;
-  offlineTrackId?: string; local?: LocalAudio; fallback?: { src: string; gain: number };
+  offlineTrackId?: string; local?: LocalAudio; artworkReady?: boolean; fallback?: { src: string; gain: number };
   duration?: number | null; end?: number | null; gain?: number; start?: number; silence?: PlayableTrack["silenceTrim"];
   unshuffledIndex?: number; albumPlaybackId?: string; albumTrackIndex?: number };
 export type NativeQueueContext = Pick<QueueCheckpoint, "context" | "shuffle" | "shuffleMode" | "shuffleSeed" | "albumAware" | "loopPlaylistId">;
@@ -122,6 +122,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   private owner: string | null = null;
   private tracks = new Map<string, PlayableTrack>();
   private staged = new Map<string, LocalAudio>();
+  private artwork = new Map<string, { reference: LocalAudio; ready: boolean }>();
   private fileTail: Promise<unknown> = Promise.resolve();
   private warmSequence = 0;
   private repeat: Repeat = "off";
@@ -260,6 +261,15 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       item.status === "verified" && item.checksum === local.checksum && item.file_size === local.size) ? local : undefined;
   }
 
+  private itemFor(track: PlayableTrack) {
+    const local = this.localFor(track);
+    const trackId = this.resolveOfflineTrackId(track);
+    const item = nativeItem(track, local, trackId ?? undefined);
+    const artwork = trackId ? this.artwork.get(trackId) : undefined;
+    if (item && local && artwork?.reference === local && artwork.ready) item.artworkReady = true;
+    return item;
+  }
+
   hasLocalPlayback() { return Boolean(this.offlinePort && this.owner); }
 
   canPlay(track: PlayableTrack) {
@@ -267,17 +277,59 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     return Boolean(this.owner && nativeItem(track, local, this.resolveOfflineTrackId(track) ?? undefined) && (local || navigator.onLine !== false));
   }
 
-  prepareDownload(track: PlayableTrack, isCurrent: () => boolean): Promise<boolean> {
+  async prepareDownload(track: PlayableTrack, isCurrent: () => boolean): Promise<boolean> {
     const port = this.offlinePort;
     const owner = this.owner;
     const trackId = this.resolveOfflineTrackId(track);
-    if (!port || !owner || !trackId || !track.nativeMetadata) return Promise.resolve(false);
-    const current = () => !this.closed && owner === this.owner && isCurrent();
+    if (!port || !owner || !trackId || !track.nativeMetadata) return false;
+    const generation = this.operationGeneration;
+    const ownsSession = () => !this.closed && owner === this.owner && generation === this.operationGeneration;
+    const current = () => ownsSession() && isCurrent();
+    const manifest = await offlineDownloadEngine.readVerifiedManifest(trackId).catch(() => null);
+    if (!manifest || manifest.owner !== owner || !current()) return false;
+    const prior = this.localFor(track);
+    const reference = prior?.checksum === manifest.checksum && prior.size === manifest.file_size
+      ? prior : { checksum: manifest.checksum, size: manifest.file_size };
+    const matchesDownload = () => offlineDownloadEngine.getSnapshot().tracks.some(item =>
+      item.track_id === trackId && item.owner === owner && item.status === "verified" &&
+      item.checksum === reference.checksum && item.file_size === reference.size);
+    const audioReady = (cover?: Blob) => {
+      if (!current() || !matchesDownload()) return false;
+      this.staged.set(trackId, reference);
+      if (this.artwork.get(trackId)?.reference !== reference) {
+        const artwork = { reference, ready: false };
+        this.artwork.set(trackId, artwork);
+        const stillStaged = () => ownsSession() && this.artwork.get(trackId) === artwork && matchesDownload();
+        void (async () => {
+          const urls = androidArtworkUrls([track.nativeMetadata?.artwork, ...(track.nativeMetadata?.artworkCandidates ?? [])]);
+          const blob = cover ?? await offlineDownloadEngine.readPlaybackArtwork(owner, trackId) ??
+            await cachedOfflineArtwork(owner, [...urls, ...androidTrackArtworkUrls(manifest.track, true)]);
+          if (!blob || !stillStaged()) return;
+          const data = await blobData(blob);
+          if (!stillStaged()) return;
+          await this.request(port, "artwork", { owner, reference, trackId, data });
+          if (!stillStaged()) return;
+          artwork.ready = true;
+          ++this.queueVersion;
+          this.flushQueueLater();
+        })().catch(() => { /* An artwork failure leaves the verified audio available. */ });
+      }
+      return true;
+    };
+
+    // Probe and read outside the serialized upload so a superseded warmup
+    // cannot make the selected track wait for its IndexedDB checksum.
+    const probe = await this.request(port, "probe", { owner, reference }).catch(() => null);
+    if (!current()) return false;
+    if (probe?.ready) return audioReady();
+    if (this.staged.get(trackId) === prior) this.staged.delete(trackId);
+    if (this.artwork.get(trackId)?.reference === prior) this.artwork.delete(trackId);
+    const record = await offlineDownloadEngine.readVerifiedTrack(trackId).catch(() => null);
+    if (!record || record.owner !== owner || record.checksum !== reference.checksum ||
+        record.blob.size !== reference.size || !current()) return false;
+
     const stage = async () => {
-      if (!current()) return false;
-      const record = await offlineDownloadEngine.readVerifiedTrack(trackId);
-      if (!record || record.owner !== owner || !current()) return false;
-      const reference = { checksum: record.checksum, size: record.blob.size };
+      if (!current() || !matchesDownload()) return false;
       try {
         const { ready } = await this.request(port, "begin", { owner, reference });
         if (!ready) {
@@ -293,18 +345,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
           }
           await this.request(port, "commit", {});
         }
-        if (!current()) return false;
-        this.staged.set(trackId, reference);
-        const metadata = track.nativeMetadata;
-        const urls = androidArtworkUrls([metadata?.artwork, ...(metadata?.artworkCandidates ?? [])]);
-        const artwork = record.artwork ?? await cachedOfflineArtwork(owner, [...urls, ...androidTrackArtworkUrls(record.track, true)]);
-        if (artwork && current()) {
-          try {
-            const data = await blobData(artwork);
-            if (current()) await this.request(port, "artwork", { owner, reference, trackId, data });
-          } catch { /* Cover artwork does not affect the verified audio. */ }
-        }
-        return Boolean(this.localFor(track));
+        return audioReady(record.artwork);
       } catch {
         if (!this.closed) await this.request(port, "abort", {}).catch(() => undefined);
         return false;
@@ -321,7 +362,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
 
   private queueItems(activeKey: string) {
     const items = Array.from(this.tracks.values()).flatMap(track => {
-      const item = nativeItem(track, this.localFor(track), this.resolveOfflineTrackId(track) ?? undefined);
+      const item = this.itemFor(track);
       return item || track.offlineOnly ? [item] : [];
     });
     const index = items.findIndex(item => item?.key === activeKey);
@@ -406,6 +447,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       this.cancelQueuePreparation();
       ++this.operationGeneration;
       this.staged.clear();
+      this.artwork.clear();
       this.snapshot = empty;
       this.pendingLoad = 0;
       this.pendingSleep = undefined;
@@ -429,7 +471,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   }
 
   async load(track: PlayableTrack, options: LoadOptions) {
-    const item = nativeItem(track, this.localFor(track), this.resolveOfflineTrackId(track) ?? undefined);
+    const item = this.itemFor(track);
     const owner = this.owner;
     if (!item || !owner) throw new Error("This track is unavailable in Android playback.");
     this.tracks.set(track.key, track);

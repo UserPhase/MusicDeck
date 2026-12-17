@@ -85,6 +85,85 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn playable_source_timeout_marks_remaining_choices_degraded() {
+        use crate::catalog::{LibraryItemType, LibraryService, SourceRef};
+        use crate::db::{DbPool, run_migrations};
+        use crate::providers::{BackendRegistry, media_fixture};
+        use std::{future::pending, sync::Arc};
+
+        struct UnresponsiveSource;
+
+        #[async_trait::async_trait]
+        impl SourceProvider for UnresponsiveSource {
+            fn id(&self) -> &str {
+                "unresponsive-fixture"
+            }
+
+            fn name(&self) -> &str {
+                "Unresponsive fixture"
+            }
+
+            async fn get_sources(
+                &self,
+                _: &UnifiedSearchResult,
+                _: &SourceResolutionOptions,
+            ) -> Result<Vec<PlayableSource>, String> {
+                pending().await
+            }
+        }
+
+        let db = DbPool::connect_memory().await.unwrap();
+        run_migrations(&db, None).await.unwrap();
+        let backend = media_fixture::provider("fixture-library", |_, _, _, _| {
+            panic!("source discovery should not start streaming");
+        });
+        let track_id = LibraryService::new(db.clone(), None)
+            .ensure_id(
+                LibraryItemType::Track,
+                &SourceRef {
+                    connection_id: backend.connection_id.clone(),
+                    provider_item_id: "fixture-track".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let result = sample_search_track(
+            &track_id,
+            SearchProviderKind::Library,
+            "Fixture Track",
+            "Fixture Artist",
+            "Fixture Album",
+            Some(180),
+        );
+        let registry =
+            SourceProviderRegistry::new(Some(db), BackendRegistry::new(vec![backend]), None);
+        let slow = Arc::new(UnresponsiveSource);
+        registry.register(slow.clone());
+        registry.configure(slow.id(), true, None).await.unwrap();
+
+        let local = registry
+            .resolve(&result, &SourceResolutionOptions::default())
+            .await;
+        assert!(!local.degraded);
+        assert_eq!(local.sources.len(), 1);
+        assert_eq!(local.selected_source, local.sources.first().cloned());
+
+        let partial = registry
+            .resolve(
+                &result,
+                &SourceResolutionOptions {
+                    allow_external: true,
+                    ..SourceResolutionOptions::default()
+                },
+            )
+            .await;
+        assert!(partial.degraded);
+        assert_eq!(partial.sources, local.sources);
+        assert_eq!(partial.selected_source, local.selected_source);
+    }
+
     #[test]
     fn deduplicates_unified_search_groups_preferring_library_over_external() {
         let ext = sample_search_track(

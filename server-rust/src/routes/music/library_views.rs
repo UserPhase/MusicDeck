@@ -11,16 +11,16 @@ use serde_json::{Value, json};
 use super::{build_catalog_and_resolver, require_db};
 use crate::AppState;
 use crate::auth::AuthenticatedUser;
-use crate::catalog::merge::{strong_recording_ids, title_key};
+use crate::catalog::merge::{TrackRecordingMatcher, title_key};
 use crate::catalog::snapshot::{LibraryTrackSort, catalog_revision, library_search_text};
 use crate::catalog::track_dedup::TrackDedup;
 use crate::catalog::{
-    Available, CatalogEntityType, UnifiedCatalogItem, normalize_music_text, recordings_match,
+    Available, CatalogEntityType, UnifiedCatalogItem, normalize_music_text,
 };
 use crate::db::{DbError, DbPool};
 use crate::error::ServerError;
 use crate::profile::LibraryFilter;
-use crate::providers::{Album, IdentityHints, Track, TrackArtistCredit};
+use crate::providers::{Album, Artist, IdentityHints, Track, TrackArtistCredit};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct FilterTracksBody {
@@ -121,6 +121,40 @@ impl AlbumSort {
 #[derive(Serialize)]
 pub(super) struct AlbumPage<'a> {
     pub albums: Vec<&'a Available<Album>>,
+    pub total: usize,
+    pub revision: &'a str,
+    pub degraded: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum ArtistSort {
+    #[default]
+    Az,
+    Za,
+    Most,
+    Fewest,
+}
+
+impl ArtistSort {
+    pub(super) fn arrange(self, artists: &mut Vec<&Available<Artist>>, query: &str) {
+        let query = library_search_text(query);
+        if !query.is_empty() {
+            artists.retain(|artist| library_search_text(&artist.item.name).contains(&query));
+        }
+        let name = |artist: &&Available<Artist>| NaturalText(library_search_text(&artist.item.name));
+        match self {
+            Self::Az => artists.sort_by_cached_key(name),
+            Self::Za => artists.sort_by_cached_key(|artist| Reverse(name(artist))),
+            Self::Most => artists.sort_by_cached_key(|artist| (Reverse(artist.item.album_count), name(artist))),
+            Self::Fewest => artists.sort_by_cached_key(|artist| (artist.item.album_count, name(artist))),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ArtistPage<'a> {
+    pub artists: Vec<&'a Available<Artist>>,
     pub total: usize,
     pub revision: &'a str,
     pub degraded: bool,
@@ -387,22 +421,6 @@ fn album_key(title: &str, artist: &str) -> Option<(String, String)> {
     Some((title_key(title), artist))
 }
 
-fn local_recording(track: &Track) -> UnifiedCatalogItem {
-    UnifiedCatalogItem {
-        id: track.id.clone(),
-        item_type: CatalogEntityType::Track,
-        provider: "library".into(),
-        title: track.title.clone(),
-        artist: Some(track.artist_name.clone()),
-        artist_credits: track.artist_credits.clone(),
-        album: None,
-        duration_seconds: track.duration_seconds,
-        artwork: None,
-        identity_hints: track.identity_hints.clone(),
-        identity: None,
-    }
-}
-
 pub(super) async fn post_library_matches_handler(
     State(state): State<AppState>,
     _auth: AuthenticatedUser,
@@ -453,22 +471,12 @@ pub(super) async fn post_library_matches_handler(
     let (tracks, albums) = tokio::join!(tracks, albums);
     let albums = albums.map_err(|err| ServerError::BadGateway(err.to_string()))?;
 
-    let recordings: Vec<_> = tracks
-        .iter()
-        .flat_map(|snapshot| snapshot.items.iter())
-        .map(|track| local_recording(&track.item))
-        .collect();
-    let mut by_strong_id = HashMap::new();
-    let mut by_title: HashMap<_, Vec<_>> = HashMap::new();
-    for (index, recording) in recordings.iter().enumerate() {
-        for id in strong_recording_ids(recording) {
-            by_strong_id.entry(id).or_insert(index);
-        }
-        by_title
-            .entry(title_key(&recording.title))
-            .or_default()
-            .push(recording);
-    }
+    let recordings = TrackRecordingMatcher::new(
+        tracks
+            .iter()
+            .flat_map(|snapshot| snapshot.items.iter())
+            .map(|track| &track.item),
+    );
     let mut by_album = HashMap::new();
     for album in albums.iter().flat_map(|snapshot| snapshot.items.iter()) {
         if let Some(key) = album_key(&album.item.name, &album.item.artist_name) {
@@ -499,22 +507,7 @@ pub(super) async fn post_library_matches_handler(
                         }),
                         identity: None,
                     };
-                    let matched = strong_recording_ids(&candidate)
-                        .iter()
-                        .filter_map(|id| by_strong_id.get(id))
-                        .min()
-                        .map(|&index| &recordings[index])
-                        .or_else(|| {
-                            if normalize_music_text(Some(&candidate.title)).is_empty() {
-                                return None;
-                            }
-                            by_title
-                                .get(&title_key(&candidate.title))?
-                                .iter()
-                                .copied()
-                                .find(|track| recordings_match(track, &candidate))
-                        });
-                    (matched.map(|track| track.id.as_str()), None)
+                    (recordings.find(&candidate), None)
                 }
                 MatchKind::Album => {
                     let matched = album_key(&item.title, &item.artist)

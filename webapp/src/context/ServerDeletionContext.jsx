@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocation } from "react-router-dom";
 import { deleteServerAlbum, deleteServerTrack } from "../api/adminMedia";
+import { artistOverviewQueryClient, libraryCatalogQueryKey } from "../api/artistOverviewQuery";
 import { useAuth } from "./AuthContext";
 
 /** @typedef {{ id: string | number, title?: string, name?: string }} DeletableItem */
@@ -57,6 +58,9 @@ export function ServerDeletionProvider({ children }) {
         setDeletedAlbums((current) => new Set([...current, target.id]));
         setDeletedTracks((current) => new Set([...current, ...trackIds]));
       }
+      const filters = { queryKey: libraryCatalogQueryKey(session.id) };
+      await artistOverviewQueryClient.cancelQueries(filters);
+      void artistOverviewQueryClient.invalidateQueries(filters);
       window.dispatchEvent(new CustomEvent("musicdeck:server-deleted", {
         detail: { trackIds, albumId: target.kind === "album" ? target.id : null },
       }));

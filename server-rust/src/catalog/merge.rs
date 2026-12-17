@@ -15,12 +15,74 @@
 //!      - Primary artist or any credited artist matches after normalization, and
 //!      - Duration difference is within $\pm 20\text{ seconds}$ (when both durations are non-zero).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::catalog::identity::{
     CatalogEntityType, IdentityStrength, UnifiedCatalogItem, normalize_music_text,
     version_signature,
 };
+use crate::providers::Track;
+
+pub(crate) struct TrackRecordingMatcher {
+    recordings: Vec<UnifiedCatalogItem>,
+    by_strong_id: HashMap<String, usize>,
+    by_title: HashMap<String, Vec<usize>>,
+}
+
+impl TrackRecordingMatcher {
+    pub(crate) fn new<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Self {
+        let mut matcher = Self {
+            recordings: Vec::new(),
+            by_strong_id: HashMap::new(),
+            by_title: HashMap::new(),
+        };
+        for track in tracks {
+            let recording = UnifiedCatalogItem {
+                id: track.id.clone(),
+                item_type: CatalogEntityType::Track,
+                provider: "library".into(),
+                title: track.title.clone(),
+                artist: Some(track.artist_name.clone()),
+                artist_credits: track.artist_credits.clone(),
+                album: None,
+                duration_seconds: track.duration_seconds,
+                artwork: None,
+                identity_hints: track.identity_hints.clone(),
+                identity: None,
+            };
+            let index = matcher.recordings.len();
+            for id in strong_recording_ids(&recording) {
+                matcher.by_strong_id.entry(id).or_insert(index);
+            }
+            matcher
+                .by_title
+                .entry(title_key(&recording.title))
+                .or_default()
+                .push(index);
+            matcher.recordings.push(recording);
+        }
+        matcher
+    }
+
+    pub(crate) fn find(&self, candidate: &UnifiedCatalogItem) -> Option<&str> {
+        let strong_match = strong_recording_ids(candidate)
+            .iter()
+            .filter_map(|id| self.by_strong_id.get(id))
+            .min();
+        if let Some(&index) = strong_match {
+            return Some(self.recordings[index].id.as_str());
+        }
+        if normalize_music_text(Some(&candidate.title)).is_empty() {
+            return None;
+        }
+        self.by_title
+            .get(&title_key(&candidate.title))?
+            .iter()
+            .map(|&index| &self.recordings[index])
+            .find(|track| recordings_match(track, candidate))
+            .map(|track| track.id.as_str())
+    }
+}
 
 pub(crate) fn title_key(title: &str) -> String {
     format!(

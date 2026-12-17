@@ -360,7 +360,13 @@ impl TaskDefinition for LibraryScanRunner {
             .await;
 
         if refresh_index {
-            let tracks = catalog.tracks_for_window().await;
+            let tracks = catalog.tracks_for_indexing().await;
+            context.throw_if_cancelled()?;
+            let tracks = tracks.ok_or_else(|| {
+                TaskError::ExecutionFailed(String::from(
+                    "Could not index library tracks because every enabled media server failed to list them.",
+                ))
+            })?;
             let total = tracks.items.len();
             for (batch_idx, chunk) in tracks.items.chunks(LIBRARY_SCAN_BATCH_SIZE).enumerate() {
                 context.checkpoint().await?;

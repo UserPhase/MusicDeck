@@ -27,6 +27,11 @@ function download(id: string) {
   } satisfies OfflineManifest & { blob: Blob; trackId: string; size: number };
 }
 
+beforeEach(() => {
+  jest.spyOn(offlineDownloadEngine, "readVerifiedManifest").mockImplementation(async id =>
+    offlineDownloadEngine.getSnapshot().tracks.find(item => item.track_id === id && item.status === "verified") ?? null);
+});
+
 test("native handoff requires a prepared seekable timeline, waits for the seek to land, and waits through startup buffering", async () => {
   const wire = nativePort();
   const output = new AndroidAudioOutput(wire.port);
@@ -315,8 +320,11 @@ test.each([true, false])("prefers native local playback when navigator.onLine is
   jest.spyOn(offlineDownloadEngine, "readVerifiedTrack").mockResolvedValue({ ...saved, artwork: cover });
   const webUrl = jest.spyOn(offlineDownloadEngine, "localPlaybackUrl");
   Object.defineProperty(navigator, "onLine", { configurable: true, value: online });
+  let finishArtwork!: (request: { id: number; data: string }) => void;
+  const artworkRequested = new Promise<{ id: number; data: string }>(resolve => { finishArtwork = resolve; });
   offline.port.postMessage.mockImplementation(text => {
     const request = JSON.parse(text);
+    if (request.action === "artwork") { finishArtwork(request); return; }
     offline.push({ id: request.id, ready: request.action === "commit" });
   });
   const events: string[] = [];
@@ -332,10 +340,7 @@ test.each([true, false])("prefers native local playback when navigator.onLine is
   try {
     await engine.load(current, { startAt: 27 });
     const staged = offline.port.postMessage.mock.calls.map(([text]) => JSON.parse(text));
-    expect(staged.map(request => request.action)).toEqual(["begin", "write", "commit", ...(cover ? ["artwork"] : [])]);
-    if (cover) expect(staged[3]).toMatchObject({
-      owner: "listener", trackId: "one", reference: { checksum: saved.checksum, size: saved.size }, data: btoa("saved cover"),
-    });
+    expect(staged.slice(0, 4).map(request => request.action)).toEqual(["probe", "begin", "write", "commit"]);
     expect(wire.lastCommand()).toMatchObject({ action: "load", position: 27, items: [{
       key: "q1", local: { checksum: saved.checksum, size: saved.blob.size },
       src: online ? `${window.location.origin}${current.src}` : null,
@@ -345,7 +350,34 @@ test.each([true, false])("prefers native local playback when navigator.onLine is
     await expect(seeked).resolves.toBe(83);
     expect(webUrl).not.toHaveBeenCalled();
     expect(events).toEqual(["load", "seek"]);
+    if (cover) {
+      const artwork = await artworkRequested;
+      expect(artwork).toMatchObject({
+        owner: "listener", trackId: "one", reference: { checksum: saved.checksum, size: saved.size }, data: btoa("saved cover"),
+      });
+      offline.push({ id: artwork.id, ready: true });
+    }
   } finally { engine.destroy(); }
+});
+
+test("reuses a verified native copy without reading or transferring the audio blob", async () => {
+  const wire = nativePort();
+  const offline = nativePort();
+  const saved = download("one");
+  jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({ tracks: [saved], jobs: [], collections: [], error: null });
+  const read = jest.spyOn(offlineDownloadEngine, "readVerifiedTrack");
+  jest.spyOn(offlineDownloadEngine, "readPlaybackArtwork").mockResolvedValue(undefined);
+  offline.port.postMessage.mockImplementation(text => offline.push({ id: JSON.parse(text).id, ready: true }));
+  const output = new AndroidAudioOutput(wire.port, offline.port);
+  const current = { ...track("one", "q1"), offlineTrackId: "one", offlineOnly: true };
+  output.setQueue([current], "listener", "off", "q1");
+  try {
+    await expect(output.prepareDownload(current, () => true)).resolves.toBe(true);
+    await expect(output.prepareDownload(current, () => true)).resolves.toBe(true);
+    expect(offline.port.postMessage.mock.calls.map(([text]) => JSON.parse(text).action)).toEqual(["probe", "probe"]);
+    expect(read).not.toHaveBeenCalled();
+    expect(output.canPlay(current)).toBe(true);
+  } finally { output.destroy(); }
 });
 
 test("warms the next offline track in the same native queue without restarting the current track", async () => {
@@ -446,6 +478,7 @@ test("streams an eligible track when its saved copy fails verification and passe
   jest.spyOn(offlineDownloadEngine, "readVerifiedTrack").mockResolvedValue(null);
   jest.spyOn(offlineDownloadEngine, "localPlaybackUrl").mockResolvedValue(null);
   const original = track("one", "q1");
+  offline.port.postMessage.mockImplementation(text => offline.push({ id: JSON.parse(text).id, ready: false }));
   const current = { ...original, src: `/api/playback/normalized/${"b".repeat(64)}`, offlineTrackId: "one",
     nativeFallback: { src: original.src, gain: 0.75 } };
   const output = new AndroidAudioOutput(wire.port, offline.port);
@@ -455,7 +488,7 @@ test("streams an eligible track when its saved copy fails verification and passe
     snapshot: { key: "q1", owner: "listener", state: "playing", duration: 200, position: 27 } }));
   try {
     await engine.load(current, { startAt: 27 });
-    expect(offline.port.postMessage).not.toHaveBeenCalled();
+    expect(offline.lastCommand().action).toBe("probe");
     expect(wire.lastCommand()).toMatchObject({ action: "load", position: 27, items: [{
       src: `${window.location.origin}${current.src}`,
       fallback: { src: `${window.location.origin}${original.src}`, gain: 0.75 },

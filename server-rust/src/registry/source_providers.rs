@@ -867,11 +867,8 @@ impl SourceProviderRegistry {
                         sources.push(src);
                     }
                 }
-                Ok(Err(_)) => {
+                Ok(Err(_)) | Err(_) => {
                     degraded = true;
-                }
-                Err(_) => {
-                    // Timed out cleanly after 10s
                 }
             }
         }

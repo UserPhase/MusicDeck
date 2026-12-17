@@ -20,9 +20,13 @@ jest.mock("../services/desktop/desktopRuntime", () => ({
 function Status() {
   const auth = useAuth();
   return <><output>{auth.isLoading ? "loading" : auth.isAuthenticated ? "authenticated" : auth.gatewayAccessBlocked ? "gateway blocked"
-    : auth.isReconnecting ? "reconnecting" : "local-only"}</output><button onClick={auth.signOut}>Sign out</button></>;
+    : auth.isReconnecting ? "reconnecting"
+    : ["signing-out", "logout-pending"].includes(auth.status) ? auth.status : "local-only"}</output>
+    <output>{auth.offlineStorageLoading ? "opening downloads" : "downloads ready"}</output>
+    <button onClick={auth.signOut}>Sign out</button></>;
 }
 beforeEach(() => {
+  localStorage.clear();
   jest.clearAllMocks();
   getAuthSession.mockReset();
   clearAuthSession.mockReset();
@@ -43,6 +47,17 @@ test("reopens a saved Android session automatically", async () => {
   expect(offlineDownloadEngine.activate).toHaveBeenCalledWith("alice", true);
   expect(offlineDownloadEngine.activate).not.toHaveBeenCalledWith("alice", false);
   expect(openAndroidServerSetup).not.toHaveBeenCalled();
+});
+
+test("publishes the authenticated shell while Downloads hydration is still pending", async () => {
+  let finish;
+  getAuthSession.mockResolvedValue({ id: "alice", role: "user" });
+  offlineDownloadEngine.activate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  render(<AuthProvider><Status /></AuthProvider>);
+  expect(await screen.findByText("authenticated")).toBeInTheDocument();
+  expect(screen.getByText("opening downloads")).toBeInTheDocument();
+  await act(async () => finish());
+  expect(screen.getByText("downloads ready")).toBeInTheDocument();
 });
 
 test("opens saved Android downloads while a stalled session request continues in the background", async () => {
@@ -190,6 +205,43 @@ test("explicit sign-out clears the local selector and stops downloads", async ()
   expect(rememberDownloadOwner).toHaveBeenCalledWith(null);
   expect(offlineDownloadEngine.activate).toHaveBeenCalledWith(null, false);
   await waitFor(() => expect(clearAuthSession).toHaveBeenCalled());
+});
+
+test("an interrupted browser logout blocks session restore on boot until a retry succeeds", async () => {
+  getAuthSession.mockResolvedValue({ id: "alice", role: "user" });
+  let interrupt;
+  clearAuthSession
+    .mockImplementationOnce(() => new Promise((resolve, reject) => { interrupt = reject; }))
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockResolvedValueOnce(undefined);
+
+  const firstBoot = render(<AuthProvider><Status /></AuthProvider>);
+  await screen.findByText("authenticated");
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(screen.getByText("signing-out")).toBeInTheDocument();
+  await waitFor(() => expect(clearAuthSession).toHaveBeenCalledTimes(1));
+  firstBoot.unmount();
+  await act(async () => { interrupt(new DOMException("Aborted", "AbortError")); });
+
+  const secondBoot = render(<AuthProvider><Status /></AuthProvider>);
+  expect(screen.getByText("logout-pending")).toBeInTheDocument();
+  await act(async () => { window.dispatchEvent(new Event("online")); });
+  expect(getAuthSession).toHaveBeenCalledTimes(1);
+  expect(rememberedDownloadOwner).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(await screen.findByText("logout-pending")).toBeInTheDocument();
+  expect(clearAuthSession).toHaveBeenCalledTimes(2);
+
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(await screen.findByText("local-only")).toBeInTheDocument();
+  expect(clearAuthSession).toHaveBeenCalledTimes(3);
+
+  secondBoot.unmount();
+  getAuthSession.mockResolvedValueOnce(null);
+  render(<AuthProvider><Status /></AuthProvider>);
+  expect(await screen.findByText("local-only")).toBeInTheDocument();
+  expect(getAuthSession).toHaveBeenCalledTimes(2);
 });
 
 test("exits loading via the hard startup safety timeout even if a session check ignores abort", async () => {

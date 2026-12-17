@@ -652,6 +652,7 @@ pub fn run() {
             offline_storage::desktop_choose_offline_location,
             offline_storage::desktop_write_offline_file,
             offline_storage::desktop_read_offline_file,
+            offline_storage::desktop_offline_file_version,
             offline_storage::desktop_remove_offline_file,
             updater::desktop_update_environment
         ])

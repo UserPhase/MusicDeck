@@ -61,7 +61,7 @@ def official_title(title, artist):
     return key(re.sub(r"(?i)\s*(?:\((?:official )?audio\)|\[(?:official )?audio\])\s*$", "", title))
 
 
-def official_audio(artist, album, title):
+def official_audio(artist, album, title, cookiefile=None):
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
@@ -78,6 +78,8 @@ def official_audio(artist, album, title):
 
     opts = {"quiet": True, "skip_download": True, "cachedir": False, "noplaylist": True,
             "socket_timeout": 12, "retries": 0, "extractor_retries": 0}
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
     with YoutubeDL({**opts, "extract_flat": True, "playlistend": 12}) as ydl:
         results = ydl.extract_info(f"ytsearch12:{artist} {title} audio", download=False)
         ids = dict.fromkeys(row["id"] for row in (results or {}).get("entries", [])
@@ -119,9 +121,9 @@ def official_audio(artist, album, title):
     return {"tracks": tracks}
 
 
-def candidates(mode, artist, album, title):
+def candidates(mode, artist, album, title, cookiefile=None):
     if mode == "official_audio":
-        return official_audio(artist, album, title)
+        return official_audio(artist, album, title, cookiefile)
     from ytmusicapi import YTMusic
 
     yt = YTMusic()

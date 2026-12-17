@@ -14,7 +14,9 @@ import java.io.IOException
 private const val SCHEME = "musicdeck-artwork"
 private const val MAX_CANDIDATES = 8
 
-internal fun playbackArtworkUri(metadata: JSONObject, local: JSONObject?, trackId: String, origin: String, owner: String): Uri? {
+internal fun playbackArtworkUri(
+    metadata: JSONObject, local: JSONObject?, trackId: String, origin: String, owner: String, staged: Boolean = false,
+): Uri? {
     val candidates = metadata.optJSONArray("artworkCandidates")
     val urls = linkedSetOf<String>()
     checkedArtworkUrl(metadata.optString("artwork"), origin)?.let(urls::add)
@@ -29,6 +31,7 @@ internal fun playbackArtworkUri(metadata: JSONObject, local: JSONObject?, trackI
         uri.appendQueryParameter("checksum", localTrack.getString("checksum"))
             .appendQueryParameter("size", localTrack.getLong("size").toString())
             .appendQueryParameter("track", trackId)
+        if (staged) uri.appendQueryParameter("staged", "1")
     }
     urls.take(MAX_CANDIDATES).forEach { uri.appendQueryParameter("url", it) }
     return uri.build()

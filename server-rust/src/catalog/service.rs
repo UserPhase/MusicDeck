@@ -15,13 +15,14 @@
 
 use std::collections::HashSet;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::library::{LibraryItemType, LibraryService, ProviderIdentities, SourceRef};
 use crate::logger::{LogBuffer, LogInput, LogLevel, server_logs};
 use crate::providers::{
     Album, Artist, BackendRegistry, ProviderError, SearchPagination, Track, format_artwork_url,
-    format_stream_url,
+    format_stream_url, ordered_provider_requests,
 };
 
 /// Availability state attached to every catalog item.
@@ -108,7 +109,7 @@ pub struct Available<T> {
 pub struct CatalogListResult<T> {
     /// Stamped items with availability metadata.
     pub items: Vec<Available<T>>,
-    /// `true` when at least one provider failed while at least one succeeded.
+    /// `true` when a provider or catalog item failed to load.
     pub degraded: bool,
 }
 
@@ -380,14 +381,14 @@ impl CatalogService {
         let mut successes = 0usize;
         let mut failures = 0usize;
 
-        for entry in providers {
-            if !entry.enabled {
-                continue;
-            }
+        let responses = ordered_provider_requests(providers.into_iter().filter(|entry| entry.enabled), |entry| async move {
             let result = match limit {
                 Some(limit) => entry.provider.list_albums(Some(limit)).await,
                 None => entry.provider.list_all_albums().await,
             };
+            (entry, result)
+        }).collect::<Vec<_>>().await;
+        for (entry, result) in responses {
             match result {
                 Ok(albums) => {
                     successes += 1;
@@ -428,11 +429,12 @@ impl CatalogService {
         let mut successes = 0usize;
         let mut failures = 0usize;
 
-        for entry in providers {
-            if !entry.enabled {
-                continue;
-            }
-            match entry.provider.get_artists().await {
+        let responses = ordered_provider_requests(providers.into_iter().filter(|entry| entry.enabled), |entry| async move {
+            let result = entry.provider.get_artists().await;
+            (entry, result)
+        }).collect::<Vec<_>>().await;
+        for (entry, result) in responses {
+            match result {
                 Ok(artists) => {
                     successes += 1;
                     for artist in artists {
@@ -490,15 +492,15 @@ impl CatalogService {
         let mut successes = 0usize;
         let mut failures = 0usize;
 
-        for entry in providers {
-            if !entry.enabled {
-                continue;
+        let responses = ordered_provider_requests(providers.into_iter().filter(|entry| entry.enabled), |entry| {
+            let provider_types = &provider_types;
+            async move {
+                let result = entry.provider.search(query, provider_types, pagination).await;
+                (entry, result)
             }
-            match entry
-                .provider
-                .search(query, &provider_types, pagination)
-                .await
-            {
+        }).collect::<Vec<_>>().await;
+        for (entry, result) in responses {
+            match result {
                 Ok(res) => {
                     successes += 1;
                     for artist in res.artists {
@@ -579,24 +581,27 @@ impl CatalogService {
 
     /// Lists tracks across all enabled providers (infallible fallback returning empty list if unconfigured).
     pub async fn list_tracks(&self) -> CatalogListResult<Track> {
-        self.list_provider_tracks(true).await
+        self.list_provider_tracks(true).await.0
     }
 
     /// Lists playable tracks with existing identities using only SQLite reads.
     pub(crate) async fn list_mapped_tracks(&self) -> CatalogListResult<Track> {
-        self.list_provider_tracks(false).await
+        self.list_provider_tracks(false).await.0
     }
 
-    async fn list_provider_tracks(&self, register_missing: bool) -> CatalogListResult<Track> {
+    async fn list_provider_tracks(&self, register_missing: bool) -> (CatalogListResult<Track>, bool) {
         let providers = self.registry.list();
         let mut items = Vec::new();
         let mut failures = 0usize;
 
-        for entry in providers {
-            if !entry.enabled {
-                continue;
-            }
-            match entry.provider.list_tracks().await {
+        let responses = ordered_provider_requests(providers.into_iter().filter(|entry| entry.enabled), |entry| async move {
+            let result = entry.provider.list_tracks().await;
+            (entry, result)
+        }).collect::<Vec<_>>().await;
+        let all_providers_failed =
+            !responses.is_empty() && responses.iter().all(|(_, result)| result.is_err());
+        for (entry, result) in responses {
+            match result {
                 Ok(tracks) => {
                     if tracks.is_empty() { continue; }
                     let (identities, sources) = tokio::join!(
@@ -644,15 +649,24 @@ impl CatalogService {
             }
         }
 
-        CatalogListResult {
-            items,
-            degraded: failures > 0,
-        }
+        (
+            CatalogListResult {
+                items,
+                degraded: failures > 0,
+            },
+            all_providers_failed,
+        )
     }
 
     /// Alias for [`CatalogService::list_tracks`] used by windowed background tasks.
     pub async fn tracks_for_window(&self) -> CatalogListResult<Track> {
         self.list_tracks().await
+    }
+
+    /// Refreshes the track index. Returns `None` if every attempted provider failed.
+    pub(crate) async fn tracks_for_indexing(&self) -> Option<CatalogListResult<Track>> {
+        let (tracks, all_providers_failed) = self.list_provider_tracks(true).await;
+        (!all_providers_failed).then_some(tracks)
     }
 
     /// Fetches a single stamped [`Track`] by its MusicDeck ID (`md_...`).

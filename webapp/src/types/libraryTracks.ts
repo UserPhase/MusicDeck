@@ -15,5 +15,8 @@ export interface TrackLibraryQuery {
 export interface LibraryPlaybackSelection {
   query: TrackLibraryQuery;
   trackId: string | null;
+  trackOffset?: number;
+  revision?: string;
+  excludedTrackIds?: string[];
   shuffle?: boolean;
 }

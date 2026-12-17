@@ -145,6 +145,70 @@ impl SessionStreamGuard {
             _ => None,
         }
     }
+
+    /// Wake idle connections on session changes, with a timer for expiry and missed events.
+    pub(crate) fn watch(&self) -> SessionStreamWatch {
+        let period = Duration::from_millis(STREAM_AUTH_CHECK_MS);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        SessionStreamWatch {
+            events: self.store.events().subscribe(),
+            ticker,
+        }
+    }
+}
+
+pub(crate) struct SessionStreamWatch {
+    events: broadcast::Receiver<SessionEvent>,
+    ticker: tokio::time::Interval,
+}
+
+impl SessionStreamWatch {
+    pub(crate) async fn changed(&mut self) {
+        tokio::select! {
+            _ = self.events.recv() => {},
+            _ = self.ticker.tick() => {},
+        }
+    }
+}
+
+/// Authorize the initial snapshot and each event using the live user and role.
+pub(crate) fn guarded_event_stream<T, F>(
+    guard: SessionStreamGuard,
+    initial: SseEvent,
+    events: broadcast::Receiver<T>,
+    render: F,
+) -> impl Stream<Item = Result<SseEvent, Infallible>>
+where
+    T: Clone + Send + 'static,
+    F: FnMut(&SessionUser, T) -> Option<SseEvent> + Send + 'static,
+{
+    let watch = guard.watch();
+    futures_util::stream::unfold(
+        (guard, watch, Some(initial), events, render),
+        |(guard, mut watch, initial, mut events, mut render)| async move {
+            if let Some(initial) = initial {
+                guard.current_user().await?;
+                return Some((Ok(initial), (guard, watch, None, events, render)));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    () = watch.changed() => { guard.current_user().await?; }
+                    event = events.recv() => match event {
+                        Ok(event) => {
+                            let user = guard.current_user().await?;
+                            if let Some(event) = render(&user, event) {
+                                return Some((Ok(event), (guard, watch, None, events, render)));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    },
+                }
+            }
+        },
+    )
 }
 
 /// Builds an Axum [`Sse`] stream backed by `tokio_stream::wrappers::BroadcastStream`

@@ -181,6 +181,22 @@ impl OfflineStorage {
         Ok(bytes)
     }
 
+    fn file_version(&self, file: &OfflineFile) -> Result<Option<String>, String> {
+        let Some(stat) = existing_file(&self.path_for(file)?)? else {
+            return Ok(None);
+        };
+        let modified = stat.modified().map_err(storage_error)?;
+        let created = stat.created().ok();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (stat.dev(), stat.ino(), stat.ctime(), stat.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let identity = ();
+        Ok(Some(format!("{identity:?}:{created:?}:{modified:?}:{}", stat.len())))
+    }
+
     fn remove(&self, file: &OfflineFile) -> Result<(), String> {
         let path = self.path_for(file)?;
         if existing_file(&path)?.is_some() {
@@ -304,6 +320,14 @@ pub(crate) async fn desktop_read_offline_file(
             .map_err(Clone::clone)?
             .read(&file)?,
     ))
+}
+
+#[tauri::command]
+pub(crate) async fn desktop_offline_file_version(
+    file: OfflineFile,
+    storage: State<'_, StorageState>,
+) -> Result<Option<String>, String> {
+    storage.inner().as_ref().map_err(Clone::clone)?.file_version(&file)
 }
 
 #[tauri::command]

@@ -529,7 +529,22 @@ impl<'a> CatalogAudio<'a> {
         album: &str,
         title: &str,
     ) -> Result<ProviderResult<Candidates>, TaskError> {
-        let args = ["-c", BRIDGE, mode, artist, album, title].map(str::to_owned);
+        let mut args: Vec<String> = ["-c", BRIDGE, mode, artist, album, title]
+            .map(str::to_owned)
+            .into();
+        let _cookie_dir = if mode == "official_audio"
+            && let Some(cookies) = self.downloader.youtube_cookie_file()
+        {
+            let dir = tempfile::tempdir_in(self.stage).map_err(filesystem)?;
+            let local_cookies = dir.path().join("youtube-cookies.txt");
+            if fs::copy(cookies, &local_cookies).await.is_err() {
+                return Ok(Err("downloader-cache"));
+            }
+            args.push(local_cookies.to_string_lossy().into_owned());
+            Some(dir)
+        } else {
+            None
+        };
         Ok(self
             .process(self.stage, &args, "catalog-unavailable")
             .await?

@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use tokio::sync::Mutex;
 
-use crate::acquisition::SpotDLOutputFormat;
+use crate::acquisition::spotdl::validate_youtube_cookies;
+use crate::acquisition::{SpotDLDownloaderAdapter, SpotDLOutputFormat};
 use crate::db::{DbPool, begin_sqlite_write};
 use crate::plugins::manifest::{
     PluginConfigField, PluginConfigOption, PluginConfigSpec, PluginErrorClassification,
@@ -1210,7 +1211,9 @@ impl SpotDLDownloaderPlugin {
                             )),
                             field_type: Some(String::from("textarea")),
                             options: None,
-                            description: None,
+                            description: Some(String::from(
+                                "Upload or paste a Netscape cookies.txt file exported while signed into music.youtube.com to resolve YouTube bot-challenge or sign-in errors.",
+                            )),
                             secret: true,
                             required: false,
                             default: None,
@@ -1233,7 +1236,101 @@ impl MusicDeckPlugin for SpotDLDownloaderPlugin {
             status: PluginErrorStatus::NotConfigured,
             message: msg,
         })?;
+        if let Some(cookies) = config.get("youtubeCookies") {
+            match cookies {
+                Value::Null => {}
+                Value::String(raw) => {
+                    validate_youtube_cookies(raw).map_err(|message| PluginErrorClassification {
+                        status: PluginErrorStatus::NotConfigured,
+                        message,
+                    })?;
+                }
+                _ => {
+                    return Err(PluginErrorClassification {
+                        status: PluginErrorStatus::NotConfigured,
+                        message: String::from(
+                            "YouTube cookies must be provided as Netscape cookies.txt text.",
+                        ),
+                    });
+                }
+            }
+        }
         Ok(())
+    }
+
+    async fn test(
+        &self,
+        config: &Value,
+        approved_permissions: &HashSet<String>,
+    ) -> Result<(bool, String), PluginErrorClassification> {
+        for req_perm in self.manifest().permissions.as_deref().unwrap_or(&[]) {
+            if !approved_permissions.contains(req_perm) {
+                return Err(PluginErrorClassification {
+                    status: PluginErrorStatus::PermissionDenied,
+                    message: String::from("Plugin is missing an approved permission"),
+                });
+            }
+        }
+        self.validate_config(config)?;
+        let mut adapter = SpotDLDownloaderAdapter::new();
+        if let Some(path) = config
+            .get("spotdlPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            adapter = adapter.with_spotdl_path(path);
+        }
+        if let Some(path) = config
+            .get("ffmpegPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            adapter = adapter.with_ffmpeg_path(path);
+        }
+        let (conversion, python_dependencies, javascript_runtime) = adapter.probe_runtime().await;
+        if !python_dependencies {
+            return Ok((
+                false,
+                String::from(
+                    "Python downloader packages (spotdl, yt-dlp, ytmusicapi, mutagen) could not be loaded.",
+                ),
+            ));
+        }
+        if !javascript_runtime {
+            return Ok((
+                false,
+                String::from(
+                    "Deno JavaScript runtime was not found. YouTube downloads require Deno on the server PATH.",
+                ),
+            ));
+        }
+        if !conversion {
+            return Ok((
+                false,
+                String::from("FFmpeg is missing or could not convert audio."),
+            ));
+        }
+        let has_cookies = config
+            .get("youtubeCookies")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| !raw.trim().is_empty());
+        if has_cookies {
+            Ok((
+                true,
+                String::from(
+                    "Downloader runtime (spotDL, yt-dlp, Deno, FFmpeg) is ready and YouTube cookies are configured.",
+                ),
+            ))
+        } else {
+            Ok((
+                true,
+                String::from(
+                    "Downloader runtime (spotDL, yt-dlp, Deno, FFmpeg) is ready. No YouTube cookies are configured — upload cookies.txt if YouTube requests sign-in verification.",
+                ),
+            ))
+        }
     }
 }
 

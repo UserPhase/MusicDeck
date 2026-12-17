@@ -40,6 +40,10 @@ export async function readDesktopOfflineFile(file: DesktopOfflineFile, contentTy
   return bytes.byteLength ? new Blob([bytes], { type: contentType }) : null;
 }
 
+export function desktopOfflineFileVersion(file: DesktopOfflineFile): Promise<string | null> {
+  return command("desktop_offline_file_version", { file });
+}
+
 export async function removeDesktopOfflineFile(file: DesktopOfflineFile): Promise<void> {
   await command("desktop_remove_offline_file", { file });
 }

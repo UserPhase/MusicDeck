@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import Home from "./Home";
 import { getReleaseFeed } from "../api/artistFollows";
+import { artistOverviewQueryClient } from "../api/artistOverviewQuery";
 import { getAlbum, getAlbums, getArtistPortrait, getArtistTracks, getArtists, getCoverUrl, getMediaCheckpoints, getMusicBrainzArtistPortrait, getRecentlyAddedSongs, getRecommendations } from "../api/musicdeck";
 import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
@@ -48,13 +49,15 @@ const album = { id: "album-1", name: "Discovery", artist: "Daft Punk", coverArt:
 const song = { id: "track-1", title: "Digital Love", artist: "Daft Punk", artistId: "artist-1", coverArt: "art-1", duration: 241 };
 const artist = { id: "artist-1", name: "Daft Punk", coverArt: "artist-art", playCount: 0 };
 
-function renderHome({ recentlyPlayed = [song], albums = [album], artists = [artist], recommendations = [song],
+beforeEach(() => artistOverviewQueryClient.clear());
+
+function renderHome({ recentlyPlayed = [song], recentHistoryLoading = false, albums = [album], artists = [artist], recommendations = [song],
   checkpoints = [], mobile = false, recentPlaylists = [], currentSong = null, isPlaying = false, recentlyAdded = [song] } = {}) {
   jest.clearAllMocks();
   getReleaseFeed.mockResolvedValue({ releases: [], artists: [], hasMore: false });
   getCoverUrl.mockImplementation((id) => id ? `/api/artwork/${id}` : null);
   useAuth.mockReturnValue({ session: { id: "sam", displayName: "Sam", username: "sam" } });
-  usePlayer.mockReturnValue({ playSong, playQueue, recentlyPlayed, currentSong, isPlaying, togglePlay });
+  usePlayer.mockReturnValue({ playSong, playQueue, recentlyPlayed, recentHistoryLoading, currentSong, isPlaying, togglePlay });
   useMediaQuery.mockReturnValue(mobile);
   getMediaCheckpoints.mockResolvedValue({ items: checkpoints });
   getAlbums.mockResolvedValue(albums);
@@ -99,6 +102,19 @@ test("renders the artist shelves and discovery sections with a personalized gree
     "Try Something Different",
   ].forEach((heading) => expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument());
   expect(getRecentlyPlayedPlaylists).not.toHaveBeenCalled();
+});
+
+test("shows a placeholder before recent history has resolved", async () => {
+  const view = renderHome({ recentlyPlayed: [], recentHistoryLoading: true });
+  await waitForHome();
+  const shelf = within(screen.getByRole("region", { name: "Continue Listening" }));
+  expect(shelf.getByLabelText("Loading section")).toBeInTheDocument();
+  expect(shelf.queryByText(/start listening/i)).not.toBeInTheDocument();
+
+  usePlayer.mockReturnValue({ ...usePlayer(), recentHistoryLoading: false, recentlyPlayed: [song] });
+  view.rerender(<MemoryRouter><Home /></MemoryRouter>);
+  expect(shelf.getByText(song.title)).toBeInTheDocument();
+  expect(shelf.queryByLabelText("Loading section")).not.toBeInTheDocument();
 });
 
 test("shows all played playlists in server order before recently added albums on mobile", async () => {
@@ -316,19 +332,45 @@ test("ranks local discover albums and artists from listening-based recommendatio
   const secondAlbum = { id: "album-2", name: "Homework", artist: "Daft Punk", coverArt: "art-2" };
   const secondArtist = { id: "artist-2", name: "Justice", coverArt: "art-3" };
   renderHome({
-    albums: [album, secondAlbum],
+    albums: [album],
     artists: [artist, secondArtist],
-    recommendations: [{ ...song, metadata: { albumId: "album-2", artistId: "artist-2" } }],
+    recommendations: [{ ...song, album: secondAlbum.name, coverArt: secondAlbum.coverArt,
+      metadata: { albumId: secondAlbum.id, artistId: secondArtist.id } }],
   });
 
-  await waitFor(() => {
-    const albumSection = screen.getByRole("region", { name: "Discover Albums" });
-    expect(queryLayoutElement(albumSection, ".explore-card-name")).toHaveTextContent("Homework");
-  });
+  const albumSection = screen.getByRole("region", { name: "Discover Albums" });
+  const recommendedAlbum = await within(albumSection).findByRole("link", { name: "Open Homework" });
+  expect(recommendedAlbum).toHaveAttribute("href", "/album/album-2");
+  expect(queryLayoutElement(albumSection, ".explore-card-name")).toHaveTextContent("Homework");
   await waitFor(() => {
     const artistSection = screen.getByRole("region", { name: "Discover Artists" });
     expect(queryLayoutElement(artistSection, ".explore-artist")).toHaveTextContent("Justice");
   });
+  expect(getArtists).toHaveBeenCalledTimes(1);
+  expect(getAlbums).toHaveBeenCalledTimes(1);
+  expect(getAlbums).toHaveBeenCalledWith(7, expect.any(AbortSignal));
+  expect(getRecommendations).toHaveBeenCalledWith(["discover"], 14);
+  expect(getAlbum).not.toHaveBeenCalled();
+});
+
+test("reuses fresh Home catalog requests on remount and scopes them to the signed-in account", async () => {
+  const { unmount } = renderHome();
+  await within(screen.getByRole("region", { name: "Unexplored Artists" })).findByText("Daft Punk");
+  unmount();
+
+  const home = () => <MemoryRouter><Home /></MemoryRouter>;
+  const { rerender } = render(home());
+  await within(screen.getByRole("region", { name: "Unexplored Artists" })).findByText("Daft Punk");
+  expect(getArtists).toHaveBeenCalledTimes(1);
+  expect(getAlbums).toHaveBeenCalledTimes(1);
+
+  getArtists.mockResolvedValue([{ id: "artist-alice", name: "Alice Artist" }]);
+  useAuth.mockReturnValue({ session: { id: "alice", username: "Alice" } });
+  rerender(home());
+  expect(screen.queryByText("Daft Punk", { selector: ".explore-card-name" })).not.toBeInTheDocument();
+  await within(screen.getByRole("region", { name: "Unexplored Artists" })).findByText("Alice Artist");
+  expect(getArtists).toHaveBeenCalledTimes(2);
+  expect(getAlbums).toHaveBeenCalledTimes(2);
 });
 
 test("renders offline Home with non-blocking indicator, top Downloaded shelf, cached shelves, and dimmed un-downloaded items", async () => {

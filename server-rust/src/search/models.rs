@@ -373,6 +373,17 @@ pub trait SearchProvider: Send + Sync {
         options: &SearchOptions,
     ) -> Result<Vec<UnifiedSearchResult>, String>;
 
+    /// Returns normalized results and whether they are incomplete due to an upstream failure.
+    async fn search_with_degradation(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<(Vec<UnifiedSearchResult>, bool), String> {
+        self.search(query, options)
+            .await
+            .map(|items| (items, false))
+    }
+
     /// Optional connectivity and credential diagnostic probe.
     async fn test(&self) -> Result<SearchProviderTestResult, String> {
         Ok(SearchProviderTestResult {

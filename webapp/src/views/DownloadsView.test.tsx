@@ -5,14 +5,30 @@ import { offlineDownloadEngine as engine, storageBoundary } from "../services/st
 import { autoDownloadPolicies } from "../services/storage/AutoDownloadPolicyManager";
 import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
-import { cancelAcquisition, getAcquisitions, retryAcquisition } from "../api/musicdeck";
+import {
+  cancelAcquisition,
+  createAcquisition,
+  getAcquisitions,
+  getAdminPlugins,
+  retryAcquisition,
+  testAdminPlugin,
+  updateAdminPlugin,
+} from "../api/musicdeck";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { ANDROID_APP_RESUMED_EVENT, resetNetworkResumeTrackingForTests } from "../services/networkResume";
 
 jest.mock("../context/AuthContext", () => ({ useAuth: jest.fn() }));
 jest.mock("../context/PlayerContext", () => ({ usePlayer: jest.fn() }));
 jest.mock("../api/playlists", () => ({ getPlaylists: async () => [{ id: "p", name: "Road trip" }] }));
-jest.mock("../api/musicdeck", () => ({ cancelAcquisition: jest.fn(), getAcquisitions: jest.fn(), retryAcquisition: jest.fn() }));
+jest.mock("../api/musicdeck", () => ({
+  cancelAcquisition: jest.fn(),
+  createAcquisition: jest.fn(),
+  getAcquisitions: jest.fn(),
+  getAdminPlugins: jest.fn(),
+  retryAcquisition: jest.fn(),
+  testAdminPlugin: jest.fn(),
+  updateAdminPlugin: jest.fn(),
+}));
 jest.mock("../hooks/useMediaQuery", () => ({ useMediaQuery: jest.fn(() => false) }));
 jest.mock("../components/TrackRow", () => ({ __esModule: true, default: ({ song, onPlay, action, menuAction }: any) =>
   <div><button onClick={onPlay}>Play {song.title}</button>{action}
@@ -208,4 +224,196 @@ test("uses lightweight hasReadableTrack on mount instead of full SHA-256 readVer
     delete (engine as any).hasReadableTrack;
     delete (engine as any).removeCollection;
   }
+});
+
+test("validates empty and unsupported manual URLs on the Downloads page without submitting", async () => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  (useAuth as jest.Mock).mockReturnValue({ isAuthenticated: true, session: { id: "alice" } });
+  (getAcquisitions as jest.Mock).mockResolvedValue([]);
+  mount();
+
+  const input = await screen.findByLabelText("Track or playlist link");
+  const submit = screen.getByRole("button", { name: "Download" });
+
+  fireEvent.click(submit);
+  expect(screen.getByRole("alert")).toHaveTextContent("Paste a link to download.");
+  expect(createAcquisition).not.toHaveBeenCalled();
+
+  fireEvent.change(input, { target: { value: "https://example.com/file.mp3" } });
+  fireEvent.submit(input.closest("form")!);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Unsupported link/i);
+  expect(createAcquisition).not.toHaveBeenCalled();
+});
+
+test("submits a valid Spotify or YouTube Music link via Enter/submit and displays the newly queued job", async () => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  (useAuth as jest.Mock).mockReturnValue({ isAuthenticated: true, session: { id: "alice" } });
+  const queuedJob = { id: "job-manual-1", status: "queued", requestedTitle: "Spotify track" };
+  (getAcquisitions as jest.Mock).mockResolvedValueOnce([]).mockResolvedValue([queuedJob]);
+  (createAcquisition as jest.Mock).mockResolvedValueOnce({ job: queuedJob });
+  mount();
+
+  const input = await screen.findByLabelText("Track or playlist link");
+  fireEvent.change(input, {
+    target: { value: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=share" },
+  });
+  fireEvent.submit(input.closest("form")!);
+
+  await waitFor(() =>
+    expect(createAcquisition).toHaveBeenCalledWith({
+      spotifyUrl: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+    }),
+  );
+  expect(await screen.findByText("Spotify track")).toBeInTheDocument();
+  expect(screen.getByText("Spotify track queued for download.")).toBeInTheDocument();
+  expect(input).toHaveValue("");
+});
+
+test("reveals Spotify track pairing for standard YouTube links and surfaces server bot-challenge errors", async () => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  (useAuth as jest.Mock).mockReturnValue({ isAuthenticated: true, session: { id: "alice" } });
+  (getAcquisitions as jest.Mock).mockResolvedValue([]);
+  (createAcquisition as jest.Mock).mockRejectedValueOnce(
+    new Error("YouTube requested bot verification. Try again later or configure cookies."),
+  );
+  mount();
+
+  const input = await screen.findByLabelText("Track or playlist link");
+  fireEvent.change(input, { target: { value: "https://youtu.be/dQw4w9WgXcQ" } });
+
+  const spotifyInput = screen.getByLabelText("Matching Spotify track link");
+  fireEvent.change(spotifyInput, {
+    target: { value: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Download" }));
+
+  await waitFor(() =>
+    expect(createAcquisition).toHaveBeenCalledWith({
+      sourceUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      spotifyTrackUrl: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+    }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(/bot verification/i);
+  expect(input).toHaveValue("https://youtu.be/dQw4w9WgXcQ");
+});
+
+test("lets an admin fix a Deezer bot-challenge failure directly from Downloads by saving cookies and retrying", async () => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  (useAuth as jest.Mock).mockReturnValue({
+    isAuthenticated: true,
+    session: { id: "alice", role: "admin" },
+  });
+  const failedJob = {
+    id: "job-bot-1",
+    status: "failed",
+    requestedTitle: "Midnight City",
+    errorMessage:
+      "Deezer download failed (bot-challenge): The source provider returned a bot challenge. Check the downloader's runtime and sign-in configuration.",
+  };
+  const retriedJob = { id: "job-bot-1", status: "queued", requestedTitle: "Midnight City" };
+  (getAcquisitions as jest.Mock).mockResolvedValueOnce([failedJob]).mockResolvedValue([retriedJob]);
+  (getAdminPlugins as jest.Mock).mockResolvedValue([
+    {
+      id: "spotdl-downloader",
+      enabled: false,
+      permissions: ["library.acquire", "network.request"],
+      config: { youtubeCookies: false },
+    },
+  ]);
+  (updateAdminPlugin as jest.Mock).mockResolvedValue({
+    id: "spotdl-downloader",
+    enabled: true,
+    permissions: ["library.acquire", "network.request"],
+    config: { youtubeCookies: true },
+  });
+  (retryAcquisition as jest.Mock).mockResolvedValueOnce({ job: retriedJob });
+  mount();
+
+  const fixBtn = await screen.findByRole("button", { name: "Fix YouTube sign-in" });
+  fireEvent.click(fixBtn);
+
+  const textarea = await screen.findByLabelText("YouTube cookies (Netscape format)");
+  fireEvent.change(textarea, { target: { value: '[{"name":"SID"}]' } });
+  fireEvent.click(screen.getByRole("button", { name: "Save & retry download" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/not JSON/i);
+  expect(updateAdminPlugin).not.toHaveBeenCalled();
+
+  const netscapeRow = ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\tabc123";
+  fireEvent.change(textarea, { target: { value: netscapeRow } });
+  fireEvent.click(screen.getByRole("button", { name: "Save & retry download" }));
+
+  await waitFor(() =>
+    expect(updateAdminPlugin).toHaveBeenCalledWith("spotdl-downloader", {
+      enabled: true,
+      config: { youtubeCookies: `# Netscape HTTP Cookie File\n${netscapeRow}` },
+      permissions: ["library.acquire", "network.request"],
+    }),
+  );
+  await waitFor(() => expect(retryAcquisition).toHaveBeenCalledWith("job-bot-1"));
+  expect(await screen.findByText("YouTube sign-in cookies saved and download retried.")).toBeInTheDocument();
+});
+
+test("shows admin-contact guidance on bot-challenge errors for non-admin users and lets admins clear/test cookies", async () => {
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  const failedJob = {
+    id: "job-bot-2",
+    status: "failed",
+    requestedTitle: "Outro",
+    errorMessage: "Deezer download failed (bot-challenge): YouTube requested sign-in verification.",
+  };
+  (useAuth as jest.Mock).mockReturnValue({
+    isAuthenticated: true,
+    session: { id: "bob", role: "user" },
+  });
+  (getAcquisitions as jest.Mock).mockResolvedValue([failedJob]);
+  const nonAdminView = mount();
+  expect(
+    await screen.findByText(/Ask a server administrator to update YouTube sign-in cookies/i),
+  ).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Fix YouTube sign-in" })).not.toBeInTheDocument();
+  nonAdminView.unmount();
+
+  (useAuth as jest.Mock).mockReturnValue({
+    isAuthenticated: true,
+    session: { id: "alice", role: "admin" },
+  });
+  (getAdminPlugins as jest.Mock).mockResolvedValue([
+    {
+      id: "spotdl-downloader",
+      enabled: true,
+      permissions: ["library.acquire", "network.request"],
+      config: { youtubeCookies: true },
+    },
+  ]);
+  (testAdminPlugin as jest.Mock).mockResolvedValue({
+    ok: true,
+    message: "Downloader runtime is ready and YouTube cookies are configured.",
+  });
+  (updateAdminPlugin as jest.Mock).mockResolvedValue({
+    id: "spotdl-downloader",
+    enabled: true,
+    permissions: ["library.acquire", "network.request"],
+    config: { youtubeCookies: false },
+  });
+  mount();
+
+  fireEvent.click(await screen.findByRole("button", { name: "YouTube sign-in" }));
+  fireEvent.click(screen.getByRole("tab", { name: /PC terminal command/i }));
+  fireEvent.click(screen.getByRole("button", { name: "Chrome" }));
+  expect(
+    screen.getByText(/yt-dlp --cookies-from-browser chrome --cookies youtube-cookies\.txt/),
+  ).toBeInTheDocument();
+  await screen.findByRole("button", { name: "Clear saved cookies" });
+  fireEvent.click(screen.getByRole("button", { name: "Test downloader" }));
+  expect(await screen.findByText(/Downloader runtime is ready/)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Clear saved cookies" }));
+  await waitFor(() =>
+    expect(updateAdminPlugin).toHaveBeenCalledWith("spotdl-downloader", {
+      enabled: true,
+      config: { youtubeCookies: "" },
+      permissions: ["library.acquire", "network.request"],
+    }),
+  );
+  expect(await screen.findByText("Saved YouTube cookies cleared.")).toBeInTheDocument();
 });

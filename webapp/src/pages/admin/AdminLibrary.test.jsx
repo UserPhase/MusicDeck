@@ -1,11 +1,13 @@
 import { layoutParent } from "../../test-utils/domLayout";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import AdminLibrary from "./AdminLibrary";
-import { getLibraryStatistics } from "../../api/musicdeck";
+import AdminLibraryDuplicates from "./AdminLibraryDuplicates";
+import { getLibraryHealth, getLibraryStatistics } from "../../api/musicdeck";
 
 jest.mock("../../api/musicdeck", () => ({
+  getLibraryHealth: jest.fn(),
   getLibraryStatistics: jest.fn(),
 }));
 
@@ -47,4 +49,23 @@ test("shows library statistics failures instead of silently hiding them", async 
   } finally {
     log.mockRestore();
   }
+});
+
+test("shows duplicate-track findings by default and lets admins see all issues", async () => {
+  getLibraryHealth.mockResolvedValue({
+    issues: [
+      { type: "duplicate-track", itemId: "track-1", title: "Repeated track", detail: "Duplicate recording" },
+      { type: "missing-artwork", itemId: "album-1", title: "Album without artwork", detail: "Missing cover" },
+    ],
+  });
+  render(<MemoryRouter><AdminLibraryDuplicates /></MemoryRouter>);
+
+  expect(await screen.findByText("Repeated track")).toBeInTheDocument();
+  expect(screen.queryByText("No duplicate tracks detected.")).not.toBeInTheDocument();
+  expect(screen.queryByText("Album without artwork")).not.toBeInTheDocument();
+  const filter = screen.getByRole("checkbox", { name: "Show only duplicates" });
+  expect(filter).toBeChecked();
+
+  fireEvent.click(filter);
+  expect(screen.getByText("Album without artwork")).toBeInTheDocument();
 });

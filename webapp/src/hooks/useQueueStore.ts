@@ -658,6 +658,7 @@ export function queueReducer<T extends QueueTrackLike>(
 
 export interface UseQueueStoreOptions<T extends QueueTrackLike> {
   nativeOwner?: string | null;
+  incompleteCollectionGeneration?: number | null;
   nativeContext?: Omit<NativeQueueContext, "shuffleSeed">;
   /** Maps a queue entry to an engine track; `key` must be `entry.entryId`. */
   toPlayable: (entry: QueueEntry<T>) => PlayableTrack;
@@ -842,14 +843,16 @@ export function useQueueStore<T extends QueueTrackLike>(
   const { loadRequest, entries } = state;
   const nativeOwner = options.nativeOwner ?? null;
   const nativeContext = options.nativeContext;
+  const nativeRepeat = state.repeatAll && options.incompleteCollectionGeneration === state.generation
+    ? "off" : repeatModeOf(state);
   useEffect(() => {
     if (!engine?.nativeOutput) return;
     const tracks = nativeOwner ? entries.flatMap(entry => unplayableRef.current?.(entry) ? [] : [playableFor(entry, toPlayableRef.current)]) : [];
-    engine.nativeOutput.setQueue(tracks, nativeOwner, repeatModeOf(state), currentEntryOf(state)?.entryId ?? null,
+    engine.nativeOutput.setQueue(tracks, nativeOwner, nativeRepeat, currentEntryOf(state)?.entryId ?? null,
       nativeContext && { ...nativeContext, shuffleSeed: state.shuffleSeed });
     // Queue revisions do not include clock or playback status updates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine, entries, nativeOwner, nativeContext, state.currentIndex, state.repeatOne, state.repeatAll, state.shuffleSeed]);
+  }, [engine, entries, nativeOwner, nativeContext, state.currentIndex, nativeRepeat, state.shuffleSeed]);
   useEffect(() => {
     if (!engine || !loadRequest || loadRequest.sequence === handledLoadRef.current ||
         loadRequest.sequence === cancelledLoadRef.current) return;

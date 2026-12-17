@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 
 import { getPlaylists } from "../../api/playlists";
 import { usePlayer } from "../../context/PlayerContext";
+import { useAuth } from "../../context/AuthContext";
 import { useAlbumArtwork } from "../../hooks/useAlbumArtwork";
 import PlaylistCover from "../PlaylistCover";
 import { CollectionOfflineBadge, TrackOfflineBadge } from "../OfflineAvailabilityBadge";
@@ -48,13 +49,16 @@ function WidgetSidebar() {
     setActiveSidebar,
   } = usePlayer();
   const [playlists, setPlaylists] = useState([]);
+  const accountId = useAuth()?.session?.id;
 
   useEffect(() => {
-    let isActive = true;
-    const load = () => {
-      getPlaylists()
-        .then((data) => { if (isActive) setPlaylists(Array.isArray(data) ? data : []); })
-        .catch(() => { if (isActive) setPlaylists([]); });
+    let isActive = true, sequence = 0;
+    setPlaylists([]);
+    const load = (invalidation) => {
+      const request = ++sequence;
+      getPlaylists(undefined, { accountId, invalidation })
+        .then((data) => { if (isActive && request === sequence) setPlaylists(Array.isArray(data) ? data : []); })
+        .catch(() => { if (isActive && request === sequence) setPlaylists([]); });
     };
     load();
     window.addEventListener("playlistsChanged", load);
@@ -62,7 +66,7 @@ function WidgetSidebar() {
       isActive = false;
       window.removeEventListener("playlistsChanged", load);
     };
-  }, []);
+  }, [accountId]);
 
   const upNext = queueIndex >= 0 ? queue.slice(queueIndex + 1, queueIndex + 4) : [];
   const recent = recentlyPlayed.filter((song) => song?.id !== currentSong?.id).slice(0, 5);

@@ -14,14 +14,16 @@
 //! automatically produces a new cache-busting URL (`/api/artwork/mdplart_...`).
 
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use image::imageops::{FilterType, overlay};
-use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
+use image::{ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
@@ -46,6 +48,8 @@ pub const MAX_TILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum number of rendered collages retained in the in-memory FIFO cache.
 pub const MAX_CACHED_COLLAGES: usize = 64;
+const MAX_CACHED_ARTWORK_BYTES: usize = 32 * 1024 * 1024;
+const ARTWORK_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Default full-size square edge dimension (`600` px) for rendered collages.
 pub const COLLAGE_SIZE: u32 = 600;
@@ -86,19 +90,31 @@ pub(crate) async fn describe_on_conn(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let (signature, mode) = if let Some(updated_at) = custom_updated_at {
-        (signature_of(&["custom", &updated_at]), PlaylistArtworkMode::Custom)
+    let refs = if custom_updated_at.is_some() {
+        Vec::new()
     } else {
-        let refs = sqlx::query_scalar::<_, String>(
+        sqlx::query_scalar::<_, String>(
             "SELECT COALESCE(library_track_id, connection_id || ':' || provider_track_id)
-             FROM playlist_items WHERE playlist_id = ? ORDER BY position LIMIT ?",
+             FROM playlist_items WHERE playlist_id = ? ORDER BY position, id LIMIT ?",
         )
         .bind(playlist_id)
         .bind(COLLAGE_TILE_COUNT as i64)
         .fetch_all(conn)
-        .await?;
+        .await?
+    };
+    Ok(describe_from_refs(playlist_id, custom_updated_at.as_deref(), &refs))
+}
+
+pub(super) fn describe_from_refs(
+    playlist_id: &str,
+    custom_updated_at: Option<&str>,
+    refs: &[String],
+) -> PlaylistArtworkDescriptor {
+    let (signature, mode) = if let Some(updated_at) = custom_updated_at {
+        (signature_of(&["custom", updated_at]), PlaylistArtworkMode::Custom)
+    } else {
         if refs.is_empty() {
-            return Ok(PlaylistArtworkDescriptor::default());
+            return PlaylistArtworkDescriptor::default();
         }
         let mut parts = vec!["collage-v2"];
         parts.extend(refs.iter().map(String::as_str));
@@ -106,11 +122,11 @@ pub(crate) async fn describe_on_conn(
     };
 
     let artwork_id = build_playlist_artwork_id(playlist_id, &signature);
-    Ok(PlaylistArtworkDescriptor {
+    PlaylistArtworkDescriptor {
         artwork_url: Some(format!("/api/artwork/{}", urlencoding::encode(&artwork_id))),
         artwork_id: Some(artwork_id),
         artwork_mode: Some(mode),
-    })
+    }
 }
 
 /// Rendered binary artwork payload ready for HTTP delivery.
@@ -375,17 +391,72 @@ pub fn compose_svg_2x2_collage(data_url_tiles: &[String], size: u32) -> Rendered
 #[derive(Debug, Clone)]
 pub struct PlaylistArtworkService {
     db: DbPool,
-    collage_cache: Arc<Mutex<VecDeque<(String, RenderedArtwork)>>>,
+    cache: PlaylistArtworkCache,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlaylistArtworkCache {
+    entries: Arc<Mutex<VecDeque<CachedArtwork>>>,
+    renders: Arc<[tokio::sync::Mutex<()>; 16]>,
+}
+
+#[derive(Debug)]
+struct CachedArtwork {
+    id: String,
+    size: Option<u32>,
+    expires: Instant,
+    rendered: RenderedArtwork,
+}
+
+impl PlaylistArtworkCache {
+    fn get(&self, id: &str, size: Option<u32>) -> Option<RenderedArtwork> {
+        let mut entries = self.entries.lock().ok()?;
+        let now = Instant::now();
+        entries.retain(|entry| entry.expires > now);
+        let index = entries.iter().position(|entry| entry.id == id && entry.size == size)?;
+        let hit = entries.remove(index)?;
+        let rendered = hit.rendered.clone();
+        entries.push_back(hit);
+        Some(rendered)
+    }
+
+    fn insert(&self, id: String, size: Option<u32>, rendered: &RenderedArtwork, ttl: Duration) {
+        let Ok(mut entries) = self.entries.lock() else { return };
+        let now = Instant::now();
+        entries.retain(|entry| entry.expires > now && (entry.id != id || entry.size != size));
+        let mut bytes = entries.iter().map(|entry| entry.rendered.body.len()).sum::<usize>();
+        while entries.len() >= MAX_CACHED_COLLAGES || bytes + rendered.body.len() > MAX_CACHED_ARTWORK_BYTES {
+            let Some(entry) = entries.pop_front() else { return };
+            bytes -= entry.rendered.body.len();
+        }
+        entries.push_back(CachedArtwork { id, size, expires: now + ttl, rendered: rendered.clone() });
+    }
 }
 
 impl PlaylistArtworkService {
     /// Creates a new [`PlaylistArtworkService`] backed by `db`.
     #[must_use]
     pub fn new(db: DbPool) -> Self {
-        Self {
-            db,
-            collage_cache: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_COLLAGES))),
-        }
+        Self { db, cache: PlaylistArtworkCache::default() }
+    }
+
+    pub(crate) fn set_cache(&mut self, cache: PlaylistArtworkCache) {
+        self.cache = cache;
+    }
+
+    pub(super) fn cached_variant(&self, id: &str, size: Option<u32>) -> Option<RenderedArtwork> {
+        self.cache.get(id, size)
+    }
+
+    pub(super) async fn lock_variant(&self, id: &str, size: Option<u32>) -> tokio::sync::MutexGuard<'_, ()> {
+        let mut hash = DefaultHasher::new();
+        (id, size).hash(&mut hash);
+        let index = (hash.finish() % self.cache.renders.len() as u64) as usize;
+        self.cache.renders[index].lock().await
+    }
+
+    pub(super) fn cache_variant(&self, id: String, size: Option<u32>, rendered: &RenderedArtwork, complete: bool) {
+        self.cache.insert(id, size, rendered, if complete { ARTWORK_CACHE_TTL } else { Duration::from_secs(10) });
     }
 
     /// Reads custom uploaded artwork for `playlist_id` from `playlist_artwork`.
@@ -393,11 +464,19 @@ impl PlaylistArtworkService {
         &self,
         playlist_id: &str,
     ) -> Result<Option<CustomPlaylistArtwork>, DbError> {
+        let mut conn = self.db.inner().acquire().await?;
+        Self::get_custom_on_conn(&mut conn, playlist_id).await
+    }
+
+    pub(super) async fn get_custom_on_conn(
+        conn: &mut SqliteConnection,
+        playlist_id: &str,
+    ) -> Result<Option<CustomPlaylistArtwork>, DbError> {
         let row = sqlx::query(
             "SELECT content_type, data, updated_at FROM playlist_artwork WHERE playlist_id = ?;",
         )
         .bind(playlist_id)
-        .fetch_optional(self.db.inner())
+        .fetch_optional(conn)
         .await?;
 
         let Some(row) = row else {
@@ -418,7 +497,7 @@ impl PlaylistArtworkService {
         data: &[u8],
         content_type: &str,
     ) -> Result<(), DbError> {
-        let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         sqlx::query(
             r"
             INSERT INTO playlist_artwork (playlist_id, content_type, data, updated_at)
@@ -453,38 +532,80 @@ impl PlaylistArtworkService {
         describe_on_conn(&mut conn, playlist_id).await
     }
 
-    /// Retrieves a cached collage or stores a newly rendered collage in the bounded 64-slot cache.
-    #[must_use]
-    pub fn get_or_cache_svg_collage(
-        &self,
-        artwork_ids: &[String],
-        data_url_tiles: &[String],
-        size: Option<u32>,
-    ) -> RenderedArtwork {
-        let edge = resolve_artwork_size(size);
-        let key = format!(
-            "{edge}|{}",
-            artwork_ids
-                .iter()
-                .take(COLLAGE_TILE_COUNT)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("|")
-        );
+}
 
-        if let Ok(guard) = self.collage_cache.lock()
-            && let Some((_, cached)) = guard.iter().find(|(k, _)| k == &key)
-        {
-            return cached.clone();
-        }
+pub(super) async fn render_custom_cover(custom: CustomPlaylistArtwork, size: Option<u32>) -> RenderedArtwork {
+    let Some(edge) = size else {
+        return RenderedArtwork {
+            etag: format!("\"plcustom-{}\"", custom.updated_at),
+            body: custom.data,
+            content_type: custom.content_type,
+        };
+    };
+    let resized = if custom.content_type == "image/gif" {
+        gif_thumbnail(&custom.data, edge).await
+    } else {
+        tokio::task::spawn_blocking(move || resize_custom_cover(custom, edge))
+            .await
+            .ok()
+            .flatten()
+    };
+    // Older uploads can contain unreadable bytes. A sized request always
+    // receives a bounded variant, while the original is still retrievable.
+    resized.unwrap_or_else(|| compose_svg_2x2_collage(&[], edge))
+}
 
-        let rendered = compose_svg_2x2_collage(data_url_tiles, edge);
-        if let Ok(mut guard) = self.collage_cache.lock() {
-            if guard.len() >= MAX_CACHED_COLLAGES {
-                guard.pop_front();
-            }
-            guard.push_back((key, rendered.clone()));
-        }
-        rendered
+fn resize_custom_cover(custom: CustomPlaylistArtwork, edge: u32) -> Option<RenderedArtwork> {
+    let mut reader = ImageReader::new(Cursor::new(&custom.data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    if image.width() <= edge && image.height() <= edge {
+        return Some(RenderedArtwork {
+            etag: compute_etag(&custom.data),
+            body: custom.data,
+            content_type: custom.content_type,
+        });
     }
+    let mut png = Cursor::new(Vec::new());
+    image.thumbnail(edge, edge).write_to(&mut png, ImageFormat::Png).ok()?;
+    let body = png.into_inner();
+    Some(RenderedArtwork { etag: compute_etag(&body), body, content_type: "image/png".into() })
+}
+
+async fn gif_thumbnail(input: &[u8], edge: u32) -> Option<RenderedArtwork> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dimensions = input.get(6..10)?;
+    let width = u16::from_le_bytes([dimensions[0], dimensions[1]]);
+    let height = u16::from_le_bytes([dimensions[2], dimensions[3]]);
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let scale = format!("scale=w=min(iw\\,{edge}):h=min(ih\\,{edge}):force_original_aspect_ratio=decrease");
+    let mut child = tokio::process::Command::new(crate::audio::toolchain::ffmpeg_command())
+        .args(["-hide_banner", "-loglevel", "error", "-max_alloc", "67108864", "-threads", "1",
+            "-f", "gif", "-i", "pipe:0", "-frames:v", "1", "-vf", &scale, "-threads", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true)
+        .spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?.take(MAX_TILE_BYTES as u64 + 1);
+    let mut body = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (write, read) = tokio::join!(async move { stdin.write_all(input).await }, stdout.read_to_end(&mut body));
+        read.ok()?;
+        if body.is_empty() || body.len() > MAX_TILE_BYTES || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        // ffmpeg may stop reading after producing the first frame.
+        if let Err(error) = write && error.kind() != std::io::ErrorKind::BrokenPipe {
+            return None;
+        }
+        Some(RenderedArtwork { etag: compute_etag(&body), body, content_type: "image/png".into() })
+    }).await.ok().flatten()
 }

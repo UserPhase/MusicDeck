@@ -10,7 +10,9 @@ use std::time::Duration;
 use crate::error::ApiJson;
 use axum::Json;
 use axum::Router;
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{
+    CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade, close_code,
+};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, HeaderValue};
@@ -21,7 +23,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::auth::{AuthenticatedUser, SessionUser};
+use crate::auth::{AuthenticatedUser, SessionStreamGuard, SessionUser};
 use crate::catalog::{CatalogService, LibraryService, SourceResolver};
 use crate::error::{ApiErrorBody, ApiErrorEnvelope};
 use crate::playlists::collaboration::{
@@ -1018,105 +1020,282 @@ async fn party_websocket_upgrade_handler(
         return map_collab_error(err);
     }
 
+    let Some(store) = state.session_store().cloned() else {
+        return crate::error::ServerError::ServiceUnavailable(String::from(
+            "Session store unavailable",
+        ))
+        .into_response();
+    };
+    let guard = SessionStreamGuard::new(store, auth.session_id.clone(), false);
     ws.max_message_size(64 * 1024).on_upgrade(move |socket| {
-        handle_party_websocket(socket, collab, playlist_id, auth.user, auth.session_id)
+        handle_party_websocket(socket, collab, playlist_id, guard, auth.session_id)
     })
+}
+
+async fn current_party_user(
+    guard: &SessionStreamGuard,
+    collab: &PlaylistCollaborationService,
+    playlist_id: &str,
+) -> Option<SessionUser> {
+    let user = guard.current_user().await?;
+    collab
+        .require_capability(playlist_id, &user, "canEditTracks")
+        .await
+        .ok()?;
+    Some(user)
+}
+
+async fn send_party_message(socket: &mut WebSocket, message: WsMessage) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), socket.send(message))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+async fn close_revoked_party_socket(socket: &mut WebSocket) {
+    send_party_message(
+        socket,
+        WsMessage::Close(Some(CloseFrame {
+            code: close_code::POLICY,
+            reason: "Party access revoked".into(),
+        })),
+    )
+    .await;
 }
 
 async fn handle_party_websocket(
     mut socket: WebSocket,
     collab: PlaylistCollaborationService,
     playlist_id: String,
-    user: SessionUser,
+    guard: SessionStreamGuard,
     session_id: String,
 ) {
+    let mut watch = guard.watch();
+    if current_party_user(&guard, &collab, &playlist_id).await.is_none() {
+        close_revoked_party_socket(&mut socket).await;
+        return;
+    }
     let mut rx = collab.hub().subscribe(&playlist_id);
 
-    loop {
+    let revoked = loop {
         tokio::select! {
+            () = watch.changed() => {
+                if current_party_user(&guard, &collab, &playlist_id).await.is_none() {
+                    break true;
+                }
+            }
             inbound = socket.recv() => {
                 let Some(Ok(msg)) = inbound else {
-                    break;
+                    break false;
                 };
                 let WsMessage::Text(text) = msg else {
                     if matches!(msg, WsMessage::Close(_)) {
-                        break;
+                        break false;
                     }
                     continue;
                 };
 
-                let Ok(frame) = serde_json::from_str::<PartyWsClientFrame>(&text) else {
-                    let err_frame = PartyWsServerFrame::Error {
+                let Some(user) = current_party_user(&guard, &collab, &playlist_id).await else {
+                    break true;
+                };
+                let reply = match serde_json::from_str::<PartyWsClientFrame>(&text) {
+                    Err(_) => Some(PartyWsServerFrame::Error {
                         code: String::from("INVALID_FRAME"),
                         message: String::from("Malformed party WebSocket frame"),
-                    };
-                    if let Ok(serialized) = serde_json::to_string(&err_frame) {
-                        let _ = socket.send(WsMessage::Text(serialized)).await;
-                    }
-                    continue;
-                };
-
-                match frame {
-                    PartyWsClientFrame::JoinSession { device_id }
-                    | PartyWsClientFrame::SyncState { device_id } => {
-                        if let Ok(party_state) = collab
-                            .party_state(&playlist_id, &user, &session_id, &device_id)
-                            .await
-                        {
-                            let reply = PartyWsServerFrame::SyncState {
+                    }),
+                    Ok(PartyWsClientFrame::JoinSession { device_id } | PartyWsClientFrame::SyncState { device_id }) => {
+                        collab.party_state(&playlist_id, &user, &session_id, &device_id)
+                            .await.ok().map(|state| PartyWsServerFrame::SyncState {
                                 playlist_id: playlist_id.clone(),
-                                state: party_state,
-                            };
-                            if let Ok(serialized) = serde_json::to_string(&reply)
-                                && socket.send(WsMessage::Text(serialized)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                                state,
+                            })
                     }
-                    PartyWsClientFrame::QueueAdd {
+                    Ok(PartyWsClientFrame::QueueAdd {
                         track_id,
                         idempotency_key,
-                    } => {
-                        if let Err(err) = collab
-                            .request_track(&playlist_id, &user, &track_id, &idempotency_key)
-                            .await
-                        {
-                            let err_frame = PartyWsServerFrame::Error {
+                    }) => {
+                        collab.request_track(&playlist_id, &user, &track_id, &idempotency_key)
+                            .await.err().map(|err| PartyWsServerFrame::Error {
                                 code: String::from("PARTY_REQUEST_REJECTED"),
                                 message: err.to_string(),
-                            };
-                            if let Ok(serialized) = serde_json::to_string(&err_frame) {
-                                let _ = socket.send(WsMessage::Text(serialized)).await;
-                            }
-                        }
+                            })
                     }
-                    PartyWsClientFrame::TrackVote { request_id, upvote } => {
+                    Ok(PartyWsClientFrame::TrackVote { request_id, upvote }) => {
                         collab.hub().publish(
                             &playlist_id,
                             PartyWsServerFrame::TrackVoted {
                                 playlist_id: playlist_id.clone(),
                                 request_id,
-                                voter_user_id: user.id.clone(),
+                                voter_user_id: user.id,
                                 upvote,
                             },
                         );
+                        None
+                    }
+                };
+                if let Some(reply) = reply
+                    && let Ok(serialized) = serde_json::to_string(&reply)
+                {
+                    if current_party_user(&guard, &collab, &playlist_id).await.is_none() {
+                        break true;
+                    }
+                    if !send_party_message(&mut socket, WsMessage::Text(serialized)).await {
+                        break false;
                     }
                 }
             }
             broadcast_res = rx.recv() => {
                 match broadcast_res {
                     Ok(server_frame) => {
+                        if current_party_user(&guard, &collab, &playlist_id).await.is_none() {
+                            break true;
+                        }
                         if let Ok(serialized) = serde_json::to_string(&server_frame)
-                            && socket.send(WsMessage::Text(serialized)).await.is_err()
+                            && !send_party_message(&mut socket, WsMessage::Text(serialized)).await
                         {
-                            break;
+                            break false;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
                 }
             }
         }
+    };
+    if revoked {
+        close_revoked_party_socket(&mut socket).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::auth::SESSION_COOKIE;
+    use crate::config::AppConfig;
+    use crate::db::{DbPool, run_migrations};
+
+    async fn send_vote(socket: &mut reqwest::Upgraded) {
+        let payload = br#"{"type":"track_vote","request_id":"request-1","upvote":true}"#;
+        let mask = [1, 2, 3, 4];
+        let mut frame = vec![0x81, 0x80 | u8::try_from(payload.len()).unwrap()];
+        frame.extend(mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(i, byte)| byte ^ mask[i % 4]),
+        );
+        socket.write_all(&frame).await.unwrap();
+    }
+
+    async fn receive_frame(socket: &mut reqwest::Upgraded) -> (u8, Vec<u8>) {
+        let timeout = Duration::from_millis(crate::auth::STREAM_AUTH_CHECK_MS)
+            + Duration::from_secs(3);
+        tokio::time::timeout(timeout, async {
+            let opcode = socket.read_u8().await.unwrap();
+            let len = match socket.read_u8().await.unwrap() {
+                len @ 0..=125 => usize::from(len),
+                126 => usize::from(socket.read_u16().await.unwrap()),
+                len => panic!("unexpected party frame length: {len}"),
+            };
+            let mut payload = vec![0; len];
+            socket.read_exact(&mut payload).await.unwrap();
+            (opcode, payload)
+        })
+        .await
+        .expect("party WebSocket stalled")
+    }
+
+    #[tokio::test]
+    async fn party_socket_revokes_outbound_inbound_and_idle_access() {
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO roles VALUES ('user','Listener');
+             INSERT INTO users (id,username,password_hash,display_name,role,created_at,updated_at)
+             VALUES ('host','host','unused','Host','user','now','now'),
+                    ('guest','guest','unused','Guest','user','now','now');
+             INSERT INTO playlists (id,owner_user_id,name,sharing_mode,created_at,updated_at)
+             VALUES ('party','host','Party','COLLABORATIVE','now','now');",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let state = AppState::with_database_dispatch(AppConfig::default(), pool.clone(), false)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = playlist_collaboration_routes().with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sessions = state.session_store().unwrap();
+        let client = reqwest::Client::new();
+
+        for action in ["broadcast", "vote", "idle removal", "logout"] {
+            sqlx::query("INSERT INTO playlist_permissions VALUES ('party','guest','COLLABORATOR','host','now')")
+                .execute(pool.inner())
+                .await
+                .unwrap();
+            let session = sessions.create_session("guest", false).await.unwrap();
+            let response = client
+                .get(format!("http://{addr}/api/v1/playlists/party/party/ws"))
+                .header("Cookie", format!("{SESSION_COOKIE}={}", session.id))
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            let mut socket = response.upgrade().await.unwrap();
+            let mut room = state.party_hub().subscribe("party");
+
+            send_vote(&mut socket).await;
+            let (opcode, message) = receive_frame(&mut socket).await;
+            assert_eq!(opcode, 0x81);
+            let vote: serde_json::Value = serde_json::from_slice(&message).unwrap();
+            assert_eq!(vote["type"], "track_voted");
+            assert_eq!(vote["voter_user_id"], "guest");
+            assert!(matches!(
+                room.try_recv(),
+                Ok(PartyWsServerFrame::TrackVoted { .. })
+            ));
+
+            if action == "logout" {
+                sessions.delete_session(Some(&session.id)).await.unwrap();
+            } else {
+                sqlx::query("DELETE FROM playlist_permissions WHERE playlist_id='party' AND user_id='guest'")
+                    .execute(pool.inner())
+                    .await
+                    .unwrap();
+            }
+            if action == "vote" {
+                send_vote(&mut socket).await;
+            }
+            if action == "broadcast" {
+                let event = PartyWsServerFrame::PartyUpdated {
+                    playlist_id: "party".into(),
+                    action: "heartbeat".into(),
+                    request_id: None,
+                };
+                state.party_hub().publish("party", event);
+                assert!(matches!(
+                    room.try_recv(),
+                    Ok(PartyWsServerFrame::PartyUpdated { .. })
+                ));
+            }
+
+            let (opcode, message) = receive_frame(&mut socket).await;
+            assert_eq!(opcode, 0x88, "expected policy close after {action}");
+            assert_eq!(&message[..2], &close_code::POLICY.to_be_bytes());
+            assert!(matches!(
+                room.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        }
+        server.abort();
+        state.tasks().close();
     }
 }

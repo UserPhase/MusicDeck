@@ -31,6 +31,7 @@ use axum::routing::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::auth::authorization::extract_bearer_token;
 use crate::auth::{
     AuthenticatedUser, OptionalUser, RequireAdmin, Session, append_set_cookie, build_session_sse_stream,
     create_session_on_conn,
@@ -622,13 +623,24 @@ async fn commit_verified_login(
 }
 
 /// `POST /api/auth/logout`
-async fn auth_logout_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(sid) = extract_session_cookie(&headers) {
-        let deletion = match state.session_store() {
-            Some(sessions) => sessions.delete_session(Some(&sid)).await,
-            None => return logout_unavailable(),
+async fn auth_logout_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    user: Result<OptionalUser, ServerError>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    if cookie_sid.is_some() || extract_bearer_token(&headers).is_some() {
+        let Some(sessions) = state.session_store() else {
+            return logout_unavailable();
         };
-        if let Err(error) = deletion {
+        let sid = match user {
+            Ok(OptionalUser(user)) => user.map(|auth| auth.session_id).or(cookie_sid),
+            Err(error) => {
+                tracing::warn!(%error, "Could not resolve session during logout");
+                return logout_unavailable();
+            }
+        };
+        if let Err(error) = sessions.delete_session(sid.as_deref()).await {
             tracing::warn!(%error, "Could not delete session during logout");
             return logout_unavailable();
         }

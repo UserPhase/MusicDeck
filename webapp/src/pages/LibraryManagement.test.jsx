@@ -5,11 +5,13 @@ import LibraryHealth from "./LibraryHealth";
 import Albums from "./Albums";
 import Artists from "./Artists";
 import Tracks from "./Tracks";
+import { artistOverviewQueryClient } from "../api/artistOverviewQuery";
 import { getPlaylists } from "../api/playlists";
+import { useAuth } from "../context/AuthContext";
 import {
   getTrackPage,
   getAlbumPage,
-  getArtists,
+  getArtistPage,
   getLibraryHealth,
   getLibraryStatistics,
 } from "../api/musicdeck";
@@ -18,7 +20,7 @@ jest.mock("../api/musicdeck", () => ({
   trackLibraryFilters: jest.requireActual("../api/musicdeck").trackLibraryFilters,
   getTrackPage: jest.fn(),
   getAlbumPage: jest.fn(),
-  getArtists: jest.fn(),
+  getArtistPage: jest.fn(),
   getArtistPortrait: async () => null,
   getMusicBrainzArtistPortrait: async () => null,
   getCoverUrl: jest.fn((id) => (id ? `/artwork/${id}` : null)),
@@ -27,6 +29,7 @@ jest.mock("../api/musicdeck", () => ({
 }));
 
 const mockPlayLibraryTracks = jest.fn();
+jest.mock("../context/AuthContext", () => ({ useAuth: jest.fn() }));
 
 jest.mock("../api/playlists", () => ({
   getPlaylists: jest.fn(async () => []),
@@ -43,6 +46,8 @@ jest.mock("../context/PlayerContext", () => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  artistOverviewQueryClient.clear();
+  useAuth.mockReturnValue(null);
   getPlaylists.mockResolvedValue([]);
 });
 
@@ -129,7 +134,8 @@ test("requests 100 tracks and keeps a whole-library search when sorting and star
   await waitFor(() => expect(shuffle).toBeEnabled());
   fireEvent.click(shuffle);
   expect(mockPlayLibraryTracks).toHaveBeenCalledWith({
-    trackId: null, shuffle: true, query: { query: "1204", sort: "duration-desc", favoritesOnly: false, unplayedOnly: false },
+    trackId: null, revision: "matches", shuffle: true,
+    query: { query: "1204", sort: "duration-desc", favoritesOnly: false, unplayedOnly: false },
   }, expect.any(AbortSignal), undefined);
 });
 
@@ -154,18 +160,50 @@ test("sorts and searches album pages without loading track collector data", asyn
   expect(getAlbumPage).toHaveBeenLastCalledWith(expect.objectContaining({ query: "distant", sort: "newest", limit: 100 }));
 });
 
-test("mounts the first 100 artist cards while searching every result", async () => {
-  getArtists.mockResolvedValue(Array.from({ length: 1205 }, (_, index) => ({
-    id: `artist-${index}`, name: `Artist ${index}`,
-  })));
+test("requests artists in bounded pages and searches the whole catalog by sort", async () => {
+  getArtistPage.mockImplementation(async ({ offset, limit, query, sort }) => ({
+    total: query ? 1 : 1205,
+    revision: `${sort}:${query}`,
+    items: query ? [{ id: "artist-1204", name: "Artist 1204" }] : Array.from({ length: limit }, (_, index) => ({
+      id: `artist-${offset + index}`, name: `Artist ${offset + index}`,
+    })),
+  }));
   render(<MemoryRouter><Artists /></MemoryRouter>);
   await screen.findByText("1205 artists");
   expect(screen.getAllByRole("link")).toHaveLength(100);
+  expect(getArtistPage).toHaveBeenCalledTimes(1);
+  expect(getArtistPage).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, limit: 100, sort: "az" }));
   fireEvent.click(screen.getByRole("button", { name: "Show more artists" }));
+  await screen.findByRole("link", { name: "Artist 199" });
   expect(screen.getAllByRole("link")).toHaveLength(200);
+  expect(getArtistPage).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100, limit: 100 }));
+  fireEvent.click(screen.getByRole("button", { name: "Sort artists" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "Most albums" }));
+  await screen.findByText("1205 artists");
+  expect(getArtistPage).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, limit: 100, sort: "most" }));
   fireEvent.click(screen.getByRole("button", { name: "Search artists" }));
   fireEvent.change(screen.getByRole("searchbox", { name: "Search artists" }), { target: { value: "1204" } });
+  expect(await screen.findByRole("link", { name: "Artist 1204" })).toHaveAttribute("href", "/artist/artist-1204");
   expect(screen.getAllByRole("link")).toHaveLength(1);
-  expect(screen.getByRole("link", { name: "Artist 1204" })).toHaveAttribute("href", "/artist/artist-1204");
-  expect(getArtists).toHaveBeenCalledTimes(1);
+  expect(getArtistPage).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, limit: 100, query: "1204", sort: "most" }));
+});
+
+test("reuses fresh artist pages across remounts for the same account", async () => {
+  useAuth.mockReturnValue({ session: { id: "listener" } });
+  getArtistPage.mockResolvedValue({ items: [{ id: "one", name: "Artist One" }], total: 1, revision: "initial" });
+  const view = () => <MemoryRouter><Artists /></MemoryRouter>;
+  const { unmount } = render(view());
+  await screen.findByRole("link", { name: "Artist One" });
+  unmount();
+
+  const { rerender } = render(view());
+  expect(screen.getByRole("link", { name: "Artist One" })).toBeInTheDocument();
+  expect(getArtistPage).toHaveBeenCalledTimes(1);
+
+  useAuth.mockReturnValue({ session: { id: "another" } });
+  getArtistPage.mockResolvedValue({ items: [{ id: "two", name: "Artist Two" }], total: 1, revision: "other" });
+  rerender(view());
+  expect(screen.queryByRole("link", { name: "Artist One" })).not.toBeInTheDocument();
+  await screen.findByRole("link", { name: "Artist Two" });
+  expect(getArtistPage).toHaveBeenCalledTimes(2);
 });

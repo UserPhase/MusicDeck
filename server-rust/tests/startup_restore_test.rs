@@ -73,24 +73,28 @@ impl Fixture {
     }
 
     fn server(&self, port: u16) -> tokio::process::Command {
-        let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_musicdeck-server"));
-        server
-            .current_dir(self.root.path())
-            .env_clear()
-            .env("MUSICDECK_BIND_ADDR", format!("127.0.0.1:{port}"))
-            .env("MUSICDECK_DB_PATH", &self.paths.database)
-            .env("MUSICDECK_ENV", "production")
-            .env("MUSICDECK_SESSION_SECRET", "startup-fixture-session-secret")
-            .env("MUSICDECK_PUBLIC_URL", format!("http://127.0.0.1:{port}"))
-            .env("MUSICDECK_SECURE_COOKIES", "false")
-            .kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            server.env("SystemRoot", system_root);
-        }
-        server
+        server_command(self.root.path(), &self.paths.database, port)
     }
+}
+
+fn server_command(root: &Path, database: &Path, port: u16) -> tokio::process::Command {
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_musicdeck-server"));
+    server
+        .current_dir(root)
+        .env_clear()
+        .env("MUSICDECK_BIND_ADDR", format!("127.0.0.1:{port}"))
+        .env("MUSICDECK_DB_PATH", database)
+        .env("MUSICDECK_ENV", "production")
+        .env("MUSICDECK_SESSION_SECRET", "startup-fixture-session-secret")
+        .env("MUSICDECK_PUBLIC_URL", format!("http://127.0.0.1:{port}"))
+        .env("MUSICDECK_SECURE_COOKIES", "false")
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        server.env("SystemRoot", system_root);
+    }
+    server
 }
 
 fn free_port() -> u16 {
@@ -99,6 +103,63 @@ fn free_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+#[tokio::test]
+async fn startup_stays_degraded_across_restarts_until_an_administrator_is_seeded() {
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("bootstrap.sqlite");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (password, expected_admins) in [("", 0), ("", 0), ("fixture-admin-password", 1)] {
+        let port = free_port();
+        let mut child = server_command(root.path(), &database, port)
+            .env("MUSICDECK_MUSIC_ROOT", root.path())
+            .env("MUSICDECK_ADMIN_PASSWORD", password)
+            .env("NAVIDROME_URL", "http://127.0.0.1:9")
+            .env("NAVIDROME_USERNAME", "library")
+            .env("NAVIDROME_PASSWORD", "fixture-provider-password")
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(line) = stdout.next_line().await.unwrap() {
+                if line.contains("MusicDeck Server listening and ready to accept connections") {
+                    return;
+                }
+            }
+            panic!("Server exited before opening its health endpoint");
+        })
+        .await
+        .expect("server startup timed out");
+
+        let health: serde_json::Value = client
+            .get(format!("http://127.0.0.1:{port}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["database"]["connected"], true);
+        assert_eq!(health["setupRequired"], expected_admins == 0);
+        let expected_health = if expected_admins == 0 {
+            "degraded"
+        } else {
+            "healthy"
+        };
+        assert_eq!(health["status"], expected_health);
+        child.kill().await.unwrap();
+
+        let db = DbPool::connect(&database).await.unwrap();
+        let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+            .fetch_one(db.inner())
+            .await
+            .unwrap();
+        assert_eq!(admins, expected_admins);
+        db.close().await;
+    }
 }
 
 #[tokio::test]

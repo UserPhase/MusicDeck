@@ -12,8 +12,11 @@ use serde_json::{Map, Value, json};
 use sqlx::Row;
 use url::Url;
 
+use crate::catalog::merge::TrackRecordingMatcher;
+use crate::catalog::{CatalogEntityType, UnifiedCatalogItem};
 use crate::db::{DbError, DbPool, create_id};
 use crate::external::adapters::ExternalError;
+use crate::providers::IdentityHints;
 
 /// Deezer editorial chart endpoint (`limit=14`).
 pub const DEEZER_CHART_URL: &str = "https://api.deezer.com/chart?limit=14";
@@ -365,16 +368,67 @@ pub struct SavedDiscoveryRecord {
     pub error: Option<String>,
 }
 
+impl SavedDiscoveryRecord {
+    pub(crate) fn annotate_track_match(&mut self, matcher: &TrackRecordingMatcher) {
+        if self.item_type != "track" {
+            return;
+        }
+
+        let metadata_text = |key| {
+            self.metadata
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let candidate = UnifiedCatalogItem {
+            id: self.external_id.clone(),
+            item_type: CatalogEntityType::Track,
+            provider: self.provider.clone(),
+            title: self.title.clone(),
+            artist: Some(self.artist.clone()),
+            artist_credits: self
+                .metadata
+                .get("artistCredits")
+                .and_then(|credits| Vec::deserialize(credits).ok()),
+            album: None,
+            duration_seconds: self
+                .metadata
+                .get("durationSeconds")
+                .and_then(Value::as_u64)
+                .and_then(|duration| u32::try_from(duration).ok()),
+            artwork: None,
+            identity_hints: Some(IdentityHints {
+                isrc: metadata_text("isrc"),
+                music_brainz_id: metadata_text("musicBrainzId"),
+                upc: None,
+            }),
+            identity: None,
+        };
+        self.in_library = Some(matcher.find(&candidate).is_some());
+    }
+}
+
+/// Validation and persistence errors from saving a discovery bookmark.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveDiscoveryError {
+    /// The bookmark input failed validation.
+    #[error("{0}")]
+    Invalid(&'static str),
+    /// SQLite could not save or retrieve the bookmark.
+    #[error(transparent)]
+    Database(#[from] DbError),
+}
+
 /// Validates and saves a discovery bookmark in `saved_discoveries`, returning `(created_new, record)`.
 pub async fn save_discovery(
     pool: &DbPool,
     user_id: &str,
     mut input: SaveDiscoveryInput,
-) -> Result<(bool, SavedDiscoveryRecord), String> {
+) -> Result<(bool, SavedDiscoveryRecord), SaveDiscoveryError> {
     if !matches!(input.provider.as_str(), "deezer" | "itunes")
         || !matches!(input.item_type.as_str(), "track" | "album")
     {
-        return Err(String::from("Invalid saved discovery"));
+        return Err(SaveDiscoveryError::Invalid("Invalid saved discovery"));
     }
 
     input.title = input.title.trim().to_owned();
@@ -384,12 +438,12 @@ pub async fn save_discovery(
         || input.artist.is_empty()
         || input.artist.chars().count() > 300
     {
-        return Err(String::from("Invalid saved discovery"));
+        return Err(SaveDiscoveryError::Invalid("Invalid saved discovery"));
     }
 
     if let Some(ref cov) = input.cover_url {
         if cov.len() > 2048 || !is_valid_discovery_cover_url(cov) {
-            return Err(String::from("Invalid saved discovery"));
+            return Err(SaveDiscoveryError::Invalid("Invalid saved discovery"));
         }
     }
 
@@ -397,7 +451,7 @@ pub async fn save_discovery(
     let raw_ext = input.external_id.trim();
     let canonical_ext = raw_ext.strip_prefix(&prefix).unwrap_or(raw_ext).trim();
     if canonical_ext.is_empty() || canonical_ext.len() > 200 {
-        return Err(String::from("External ID is required"));
+        return Err(SaveDiscoveryError::Invalid("External ID is required"));
     }
 
     let id = create_id("discovery");
@@ -424,7 +478,7 @@ pub async fn save_discovery(
     .bind(&now_iso)
     .execute(pool.inner())
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(DbError::from)?;
 
     let row = sqlx::query(
         r"
@@ -438,9 +492,9 @@ pub async fn save_discovery(
     .bind(canonical_ext)
     .fetch_one(pool.inner())
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(DbError::from)?;
 
-    let record = map_saved_row(&row).map_err(|e| e.to_string())?;
+    let record = map_saved_row(&row)?;
     Ok((insert_res.rows_affected() > 0, record))
 }
 

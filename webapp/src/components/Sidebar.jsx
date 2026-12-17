@@ -134,7 +134,8 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
   const smartPlaylists = useSmartPlaylists();
 
   const location = useLocation();
-  const owner = useAuth()?.session?.id ?? "anonymous";
+  const accountId = useAuth()?.session?.id;
+  const owner = accountId ?? "anonymous";
   const orderedNavigation = useSidebarOrder(navigationItems, "navigation", owner);
   const orderedSmart = useSidebarOrder(smartPlaylists.items, "smart-playlists", owner);
   const orderedAlbums = useSidebarOrder(likedAlbums.albums, "liked-albums", owner);
@@ -239,11 +240,11 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
    */
 
   const loadPlaylists = useCallback(
-    async () => {
+    async (invalidation) => {
       const request = playlistRequest.current + 1;
       playlistRequest.current = request;
       try {
-        const data = await getPlaylists();
+        const data = await getPlaylists(undefined, { accountId, invalidation });
         if (request === playlistRequest.current) setPlaylists(data || []);
       } catch (error) {
         if (request === playlistRequest.current) console.error("Could not load playlists:", error);
@@ -251,14 +252,13 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
         if (request === playlistRequest.current) setLoading(false);
       }
     },
-    []
+    [accountId]
   );
 
   useEffect(() => {
     if (modalStep !== "progress" || !importJob || (importJob.status === "queued" || importJob.status === "running") || handledImportRef.current === importJob.id) return;
     handledImportRef.current = importJob.id;
     if ((importJob.status === "completed" || importJob.status === "partial") && importJob.playlistId) {
-      loadPlaylists();
       window.dispatchEvent(new Event("playlistsChanged"));
       setModalStep(null);
       setImportNotice(importJob.status === "partial"
@@ -269,17 +269,19 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
       setImportNotice({ type: importJob.status === "cancelled" ? "success" : "error", text: importJob.error || "Could not import the Spotify playlist.", playlistId: importJob.playlistId, trackErrors: importJob.trackErrors, deezerRetryJobId: importJob.canRetryWithDeezer ? importJob.id : undefined });
       setModalStep(importJob.status === "cancelled" ? null : "import");
     }
-  }, [importJob, modalStep, loadPlaylists, navigate, setImportNotice]);
+  }, [importJob, modalStep, navigate, setImportNotice]);
 
   useEffect(() => {
 
+    setPlaylists([]);
+    setLoading(true);
     loadPlaylists();
 
 
     // Reload when a playlist is
     // created/deleted elsewhere
-    function handlePlaylistsChanged() {
-      loadPlaylists();
+    function handlePlaylistsChanged(event) {
+      loadPlaylists(event);
     }
 
 
@@ -343,8 +345,6 @@ function Sidebar({ id, paneLayout, onToggleRail, hidden, drawerRef, onDismiss, y
       const playlist = await createPlaylist(trimmedName, description.trim());
       if (playlist) {
         setPlaylists((current) => [...current, playlist]);
-      } else {
-        await loadPlaylists();
       }
       window.dispatchEvent(new Event("playlistsChanged"));
       setModalStep(null);

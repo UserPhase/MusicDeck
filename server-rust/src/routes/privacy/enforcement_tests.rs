@@ -13,7 +13,29 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 async fn fixture() -> (DbPool, AppState, String) {
-    let db = DbPool::connect_memory().await.unwrap();
+    let mut config = AppConfig::default();
+    config.database.database_path = ":memory:".into();
+    fixture_with_config(config).await
+}
+
+async fn configuration_fixture() -> (tempfile::TempDir, DbPool, AppState, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.database.database_path = temp
+        .path()
+        .join("musicdeck.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    config.music_root = temp.path().join("music").to_string_lossy().into_owned();
+    config.acquisition_tmp_dir = temp.path().join("staging").to_string_lossy().into_owned();
+    let (db, state, cookie) = fixture_with_config(config).await;
+    (temp, db, state, cookie)
+}
+
+async fn fixture_with_config(config: AppConfig) -> (DbPool, AppState, String) {
+    let db = DbPool::connect(std::path::Path::new(config.database_path()))
+        .await
+        .unwrap();
     run_migrations(&db, None).await.unwrap();
     sqlx::raw_sql(
         "INSERT INTO roles VALUES ('admin', 'Administrator');
@@ -23,8 +45,6 @@ async fn fixture() -> (DbPool, AppState, String) {
     .execute(db.inner())
     .await
     .unwrap();
-    let mut config = AppConfig::default();
-    config.database.database_path = ":memory:".into();
     let state = AppState::with_database(config, db.clone()).await.unwrap();
     let session = state
         .session_store()
@@ -165,7 +185,7 @@ fn configuration() -> Value {
 
 #[tokio::test]
 async fn failed_refresh_blocks_traffic_and_retry_rehydrates_shared_policy_and_providers() {
-    let (db, state, cookie) = fixture().await;
+    let (_temp, db, state, cookie) = configuration_fixture().await;
     let existing = state.privacy().clone();
     sqlx::query("INSERT INTO server_settings (key, value, updated_at) VALUES ('privacy.policy', 'invalid JSON', '2026-01-01')")
         .execute(db.inner()).await.unwrap();
@@ -227,7 +247,7 @@ async fn failed_refresh_blocks_traffic_and_retry_rehydrates_shared_policy_and_pr
 
 #[tokio::test]
 async fn configuration_database_failure_rolls_back_changes_and_never_reports_success() {
-    let (db, state, cookie) = fixture().await;
+    let (_temp, db, state, cookie) = configuration_fixture().await;
     sqlx::raw_sql("CREATE TRIGGER reject_backend BEFORE INSERT ON backend_connections BEGIN SELECT RAISE(ABORT, 'fixture'); END;")
         .execute(db.inner()).await.unwrap();
     let response = create_router(state.clone())

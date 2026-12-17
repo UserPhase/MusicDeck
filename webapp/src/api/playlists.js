@@ -43,8 +43,19 @@ export async function getPlaylistRecommendations(playlistId, source = "library",
  */
 
 
-export async function getPlaylists(signal) {
-  return fetchPlaylists(signal);
+const playlistIndexReads = new Map();
+
+export async function getPlaylists(signal, { accountId, invalidation } = {}) {
+  // An individual caller's abort must not cancel the sidebar or grid.
+  if (!accountId || signal) return fetchPlaylists(signal);
+  const pending = playlistIndexReads.get(accountId);
+  if (pending && (!invalidation || pending.invalidation === invalidation)) return pending.promise;
+  const read = { invalidation, promise: null };
+  read.promise = fetchPlaylists().finally(() => {
+    if (playlistIndexReads.get(accountId) === read) playlistIndexReads.delete(accountId);
+  });
+  playlistIndexReads.set(accountId, read);
+  return read.promise;
 }
 
 export async function getPinnedPlaylists(signal) {

@@ -18,10 +18,8 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { artistOverviewQueryClient } from "./api/artistOverviewQuery";
 import { refreshPlaylistsOnFocus } from "./services/playlists/playlistInvalidation";
 import DesktopPlaybackBridge from "./components/desktop/DesktopPlaybackBridge";
-import {
-  getUserSettings,
-  USER_SETTINGS_CHANGED_EVENT,
-} from "./api/musicdeck";
+import { USER_SETTINGS_CHANGED_EVENT } from "./api/musicdeck";
+import { getBootstrapPreferences } from "./services/bootstrapPreferences";
 import { normalizeTheme, readStoredTheme, THEME_SETTING_KEY, THEME_STORAGE_KEY } from "./utils/theme";
 import {
   LAYOUT_PRESET_SETTING_KEY,
@@ -135,6 +133,7 @@ function AdminLayout() {
 
 
 function AuthenticatedApp({ offlineOnly = false } = {}) {
+  const session = useAuth()?.session;
   const downloadSync = useAutoDownloadSync(!offlineOnly);
   useEffect(() => (offlineOnly ? undefined : refreshPlaylistsOnFocus()), [offlineOnly]);
   const location = useLocation();
@@ -174,9 +173,8 @@ function AuthenticatedApp({ offlineOnly = false } = {}) {
       }
     };
 
-    if (!offlineOnly) {
-      Promise.resolve()
-        .then(() => getUserSettings())
+    if (!offlineOnly && session) {
+      getBootstrapPreferences(session)
         .then((settings) => {
           if (cancelled) return;
           applyTheme(readSetting(settings, THEME_SETTING_KEY));
@@ -197,7 +195,7 @@ function AuthenticatedApp({ offlineOnly = false } = {}) {
       cancelled = true;
       window.removeEventListener(USER_SETTINGS_CHANGED_EVENT, handleUserSettingsChanged);
     };
-  }, [offlineOnly]);
+  }, [offlineOnly, session]);
 
   const toggleMute = useCallback(() => {
     if (volume > 0) {
@@ -260,8 +258,8 @@ function AuthenticatedApp({ offlineOnly = false } = {}) {
       {isDesktopRuntime() && <DesktopPlaybackBridge onMute={toggleMute} />}
       {!isAdminRoute && <AmbientBackground />}
       {!offlineOnly && <PartyHostBridge />}
-      <CustomCssStyle />
-      <CustomCssResetButton />
+      <CustomCssStyle session={session} />
+      <CustomCssResetButton session={session} />
       {downloadSync.error && <p className="downloads-notice" role="status">{downloadSync.error}</p>}
       <Routes>
         <Route path="/admin" element={<RequireAdmin />}>
@@ -370,7 +368,7 @@ function StandaloneDownloadsShell() {
 
 
 function AppContent() {
-  const { status, isLoading, isAuthenticated, isReconnecting, offlineOwner } = useAuth();
+  const { status, isLoading, isAuthenticated, isReconnecting, offlineOwner, signOut } = useAuth();
   const location = useLocation();
 
   useEffect(() => {
@@ -383,6 +381,25 @@ function AppContent() {
       <div className="app-boot-splash" role="status" aria-label="Loading MusicDeck">
         <BrandMark size={72} />
       </div>
+    );
+  }
+
+  if (status === "signing-out" || status === "logout-pending") {
+    const signingOut = status === "signing-out";
+    return (
+      <main className="login-page">
+        <BrandMark size={56} />
+        <form className="login-form" aria-labelledby="logout-title" onSubmit={event => {
+          event.preventDefault();
+          void signOut();
+        }}>
+          <h1 id="logout-title">Sign out</h1>
+          {signingOut
+            ? <p role="status">Ending your session…</p>
+            : <div className="login-error" role="alert">MusicDeck couldn’t confirm sign-out. Try again to end your session.</div>}
+          <button type="submit" disabled={signingOut}>Retry sign-out</button>
+        </form>
+      </main>
     );
   }
 

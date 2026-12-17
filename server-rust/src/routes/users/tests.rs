@@ -519,6 +519,86 @@ async fn logout_failure_retains_cookie_and_session_and_a_retry_revokes_them() {
 }
 
 #[tokio::test]
+async fn bearer_logout_retries_failed_revocation_for_session_ids_and_jwts() {
+    let (db, state, _) = auth_fixture().await;
+    let sessions = state.session_store().unwrap().clone();
+    let router = user_routes().with_state(state);
+
+    for signed in [false, true] {
+        let session = sessions.create_session("alice", true).await.unwrap();
+        let token = if signed {
+            sessions
+                .sign_jwt(&session, crate::auth::UserRole::User)
+                .unwrap()
+        } else {
+            session.id.clone()
+        };
+        let request = |method, path| {
+            HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut events = sessions.events().subscribe();
+        sqlx::query(
+            "CREATE TRIGGER refuse_logout BEFORE DELETE ON sessions
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+        )
+        .execute(db.inner())
+        .await
+        .unwrap();
+
+        let response = router
+            .clone()
+            .oneshot(request(axum::http::Method::POST, "/api/auth/logout"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert!(!response.headers().contains_key(axum::http::header::SET_COOKIE));
+        assert!(events.try_recv().is_err());
+        let profile = router
+            .clone()
+            .oneshot(request(axum::http::Method::GET, "/api/users/me"))
+            .await
+            .unwrap();
+        assert_eq!(profile.status(), StatusCode::OK);
+
+        sqlx::query("DROP TRIGGER refuse_logout")
+            .execute(db.inner())
+            .await
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(request(axum::http::Method::POST, "/api/auth/logout"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            crate::auth::SessionEvent::SessionRevoked { session_id: session.id }
+        );
+        let profile = router
+            .clone()
+            .oneshot(request(axum::http::Method::GET, "/api/users/me"))
+            .await
+            .unwrap();
+        assert_eq!(profile.status(), StatusCode::UNAUTHORIZED);
+
+        // A caller whose successful response was interrupted can repeat logout.
+        let response = router
+            .clone()
+            .oneshot(request(axum::http::Method::POST, "/api/auth/logout"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn refresh_only_emits_a_cookie_for_a_live_remembered_row_that_was_updated() {
     let (db, state, _) = auth_fixture().await;
     let sessions = state.session_store().unwrap().clone();

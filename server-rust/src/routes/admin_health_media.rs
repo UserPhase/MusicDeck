@@ -35,6 +35,7 @@ use crate::admin::{
 use crate::auth::RequireAdmin;
 use crate::catalog::CatalogService;
 use crate::error::ServerError;
+use crate::providers::ProviderError;
 
 use super::health::music_root_writable;
 
@@ -210,17 +211,31 @@ async fn post_library_health_scan_handler(
 async fn post_library_repair_artwork_handler(
     State(state): State<AppState>,
     _admin: RequireAdmin,
-) -> Response {
-    let (started, status) = state.library_health_scan().request_artwork_rescan();
-    (
+) -> Result<Response, ServerError> {
+    let status = state
+        .library_health_scan()
+        .request_artwork_rescan()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not request an artwork rescan");
+            match error {
+                ProviderError::Configuration(_) => ServerError::ServiceUnavailable(String::from(
+                    "No media server is available to rescan artwork",
+                )),
+                _ => ServerError::BadGateway(String::from(
+                    "The media server did not confirm the artwork rescan",
+                )),
+            }
+        })?;
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
-            "started": started,
-            "alreadyRunning": !started,
+            "started": true,
+            "alreadyRunning": false,
             "status": status,
         })),
     )
-        .into_response()
+        .into_response())
 }
 
 async fn post_library_prune_orphans_handler(
@@ -729,6 +744,7 @@ async fn get_downloader_diagnostics_handler(State(state): State<AppState>, _admi
             "audioConversion": conversion, "pythonDependencies": python_dependencies,
             "javascriptRuntime": javascript_runtime, "musicRootWritable": matches!(writable, Ok(true)),
             "navidromeConfigured": navidrome_configured,
+            "youtubeCookiesConfigured": adapter.youtube_cookie_file().is_some(),
         },
     })];
     Ok(Json(json!({ "downloaders": downloaders })).into_response())
@@ -837,5 +853,108 @@ mod storage_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod artwork_rescan_tests {
+    use super::*;
+    use crate::auth::SESSION_COOKIE;
+    use crate::config::{AppConfig, NavidromeConfig};
+    use crate::db::{DbPool, run_migrations};
+    use crate::providers::{NavidromeClient, RegisteredProvider};
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn artwork_repair_only_accepts_a_dispatched_media_server_rescan() {
+        let db = DbPool::connect_memory().await.unwrap();
+        run_migrations(&db, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO roles (name, description) VALUES ('admin', 'Administrator');
+             INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+             VALUES ('admin', 'admin', 'unused', 'Admin', 'admin', '2026-01-01', '2026-01-01')",
+        )
+        .execute(db.inner())
+        .await
+        .unwrap();
+        let state = AppState::with_database(AppConfig::default(), db)
+            .await
+            .unwrap();
+        state.providers().replace_all(vec![]);
+        let session = state
+            .session_store()
+            .unwrap()
+            .create_session("admin", true)
+            .await
+            .unwrap();
+        let repair = || async {
+            admin_health_and_media_routes()
+                .with_state(state.clone())
+                .oneshot(
+                    Request::post("/api/admin/library/health/repair/artwork")
+                        .header("cookie", format!("{SESSION_COOKIE}={}", session.id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(repair().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.library_health_scan().start().0);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while state.library_health_scan().status().state == LibraryHealthScanState::Running {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("health scan finished");
+        assert!(state.library_health_scan().status().report.is_some());
+
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = Router::new()
+            .route(
+                "/rest/startScan.view",
+                get(|State(dispatches): State<Arc<AtomicUsize>>| async move {
+                    if dispatches.fetch_add(1, Ordering::AcqRel) == 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(json!({ "subsonic-response": { "status": "ok" } })).into_response()
+                }),
+            )
+            .with_state(dispatches.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        state.providers().replace_all(vec![RegisteredProvider {
+            connection_id: "nav".into(),
+            provider_type: "navidrome".into(),
+            name: "Navidrome".into(),
+            enabled: true,
+            provider: Arc::new(
+                NavidromeClient::new(NavidromeConfig {
+                    url,
+                    username: "fixture".into(),
+                    password: "fixture".into(),
+                })
+                .unwrap(),
+            ),
+        }]);
+
+        assert_eq!(repair().await.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(dispatches.load(Ordering::Acquire), 1);
+        assert!(state.library_health_scan().status().stale_reason.is_none());
+        let response = repair().await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(dispatches.load(Ordering::Acquire), 2);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["started"], true);
+        assert!(payload["status"]["staleReason"].is_string());
+        server.abort();
     }
 }

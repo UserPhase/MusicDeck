@@ -38,8 +38,9 @@ use crate::catalog::track_dedup::TrackDedup;
 use crate::catalog::{CatalogService, LibraryService, SourceRef, SourceResolver};
 use crate::db::{DbError, DbPool, create_id};
 use crate::playlists::artwork::{
-    COLLAGE_TILE_COUNT, PlaylistArtworkDescriptor, PlaylistArtworkMode, PlaylistArtworkService,
-    RenderedArtwork, describe_on_conn, load_svg_tile, resolve_artwork_size,
+    COLLAGE_SIZE, COLLAGE_TILE_COUNT, PlaylistArtworkCache, PlaylistArtworkDescriptor,
+    PlaylistArtworkMode, PlaylistArtworkService, RenderedArtwork, compose_svg_2x2_collage,
+    describe_from_refs, describe_on_conn, load_svg_tile, render_custom_cover, resolve_artwork_size,
 };
 
 const PLAYLIST_LOOKUPS_PER_REQUEST: usize = 12;
@@ -48,6 +49,13 @@ static PLAYLIST_LOOKUP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::c
 pub(crate) struct PlaylistReadTiming {
     pub database: Duration,
     pub hydration: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlaylistWindow {
+    pub offset: u32,
+    pub limit: u32,
+    pub revision: Option<(i64, i64)>,
 }
 
 /// Sharing visibility mode on `playlists.sharing_mode` (Migration 45).
@@ -315,6 +323,11 @@ impl PlaylistService {
         &self.artwork
     }
 
+    pub(crate) fn with_artwork_cache(mut self, cache: PlaylistArtworkCache) -> Self {
+        self.artwork.set_cache(cache);
+        self
+    }
+
     /// Computes [`PlaylistPermissions`] for `user` on `playlist_id`.
     pub async fn permissions_for(
         &self,
@@ -345,23 +358,8 @@ impl PlaylistService {
         row: &RawPlaylistRow,
         user: &SessionUser,
     ) -> Result<PlaylistPermissions, PlaylistError> {
-        let is_owner = row.owner_user_id.as_deref() == Some(user.id.as_str());
-        let is_public_legacy = row.owner_user_id.is_none();
-
-        if is_owner || user.is_admin() {
-            return Ok(PlaylistPermissions {
-                can_read: true,
-                can_edit_tracks: true,
-                can_manage: true,
-            });
-        }
-
-        if is_public_legacy {
-            return Ok(PlaylistPermissions {
-                can_read: true,
-                can_edit_tracks: true,
-                can_manage: false,
-            });
+        if row.owner_user_id.is_none() || row.owner_user_id.as_deref() == Some(user.id.as_str()) || user.is_admin() {
+            return Ok(Self::permissions_for_role(row, user, None));
         }
 
         let explicit_role: Option<String> = sqlx::query(
@@ -373,8 +371,16 @@ impl PlaylistService {
         .await?
         .and_then(|r| r.try_get("role").ok());
 
-        let is_collaborator = explicit_role.as_deref() == Some("COLLABORATOR");
-        let is_viewer = is_collaborator || explicit_role.as_deref() == Some("VIEWER");
+        Ok(Self::permissions_for_role(row, user, explicit_role.as_deref()))
+    }
+
+    fn permissions_for_role(row: &RawPlaylistRow, user: &SessionUser, role: Option<&str>) -> PlaylistPermissions {
+        let can_manage = row.owner_user_id.as_deref() == Some(user.id.as_str()) || user.is_admin();
+        if can_manage || row.owner_user_id.is_none() {
+            return PlaylistPermissions { can_read: true, can_edit_tracks: true, can_manage };
+        }
+        let is_collaborator = role == Some("COLLABORATOR");
+        let is_viewer = is_collaborator || role == Some("VIEWER");
 
         let can_read = match row.sharing_mode {
             PlaylistVisibility::PublicServer => true,
@@ -385,29 +391,57 @@ impl PlaylistService {
         let can_edit_tracks =
             row.sharing_mode == PlaylistVisibility::Collaborative && is_collaborator;
 
-        Ok(PlaylistPermissions {
+        PlaylistPermissions {
             can_read,
             can_edit_tracks,
             can_manage: false,
-        })
+        }
     }
 
     /// Lists all non-deleted playlists readable by `user` ordered by `created_at ASC`.
     pub async fn list(&self, user: &SessionUser) -> Result<Vec<PlaylistRecord>, PlaylistError> {
         let rows = sqlx::query(
-            "SELECT * FROM playlists WHERE deleted_at IS NULL ORDER BY created_at ASC;",
+            r"
+            SELECT p.*, membership.role AS viewer_role, cover.updated_at AS custom_updated_at,
+                   (SELECT COUNT(*) FROM playlist_items WHERE playlist_id = p.id) AS item_count,
+                   CASE WHEN cover.updated_at IS NULL THEN (
+                       SELECT json_group_array(leading.ref) FROM (
+                           SELECT COALESCE(library_track_id, connection_id || ':' || provider_track_id) AS ref
+                           FROM playlist_items WHERE playlist_id = p.id ORDER BY position, id LIMIT ?
+                       ) AS leading
+                   ) END AS artwork_refs
+            FROM playlists p
+            LEFT JOIN playlist_permissions membership ON membership.playlist_id = p.id AND membership.user_id = ?
+            LEFT JOIN playlist_artwork cover ON cover.playlist_id = p.id
+            WHERE p.deleted_at IS NULL AND (
+                ? OR p.owner_user_id IS NULL OR p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
+                OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND membership.role IN ('VIEWER', 'COLLABORATOR'))
+            )
+            ORDER BY p.created_at ASC;
+            ",
         )
+        .bind(COLLAGE_TILE_COUNT as i64)
+        .bind(&user.id)
+        .bind(user.is_admin())
+        .bind(&user.id)
         .fetch_all(self.db.inner())
         .await?;
 
         let mut playlists = Vec::new();
         for raw in rows {
             let row = map_playlist_row(&raw)?;
-            let perms = self.permissions_for_row(&row, user).await?;
+            let role: Option<String> = raw.try_get("viewer_role")?;
+            let perms = Self::permissions_for_role(&row, user, role.as_deref());
             if !perms.can_read {
                 continue;
             }
-            playlists.push(self.build_record(row, None, None, Some(perms)).await?);
+            let custom: Option<String> = raw.try_get("custom_updated_at")?;
+            let refs: Option<String> = raw.try_get("artwork_refs")?;
+            let refs = refs.as_deref().map(serde_json::from_str::<Vec<String>>).transpose()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?.unwrap_or_default();
+            let artwork = describe_from_refs(&row.id, custom.as_deref(), &refs);
+            let count: i64 = raw.try_get("item_count")?;
+            playlists.push(Self::make_record(row, artwork, count as usize, None, None, Some(perms)));
         }
         Ok(playlists)
     }
@@ -465,7 +499,7 @@ impl PlaylistService {
         user: &SessionUser,
     ) -> Result<Option<PlaylistRecord>, PlaylistError> {
         Ok(self
-            .get_with_timing(playlist_id, user)
+            .get_with_timing(playlist_id, user, None)
             .await?
             .map(|(record, _)| record))
     }
@@ -474,6 +508,7 @@ impl PlaylistService {
         &self,
         playlist_id: &str,
         user: &SessionUser,
+        window: Option<PlaylistWindow>,
     ) -> Result<Option<(PlaylistRecord, PlaylistReadTiming)>, PlaylistError> {
         let started = Instant::now();
         let mut tx = self.db.inner().begin().await?;
@@ -485,8 +520,22 @@ impl PlaylistService {
             return Ok(None);
         }
 
-        let items = Self::read_item_rows(&mut *tx, playlist_id, -1).await?;
-        let sources = Self::read_item_sources(&mut tx, playlist_id).await?;
+        if let Some(expected) = window.and_then(|window| window.revision)
+            && expected != (row.edit_revision, row.sharing_revision)
+        {
+            return Err(PlaylistError::Conflict("The playlist changed while loading its tracks.".into()));
+        }
+        let (limit, offset) = window.map_or((-1, 0), |window| (i64::from(window.limit), i64::from(window.offset)));
+        let items = Self::read_item_rows(&mut *tx, playlist_id, limit, offset).await?;
+        let sources = Self::read_item_sources(&mut tx, playlist_id, limit, offset).await?;
+        let total = if window.is_some() {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?")
+                .bind(playlist_id)
+                .fetch_one(&mut *tx)
+                .await? as usize
+        } else {
+            items.len()
+        };
         let artwork = describe_on_conn(&mut tx, playlist_id).await?;
         tx.commit().await?;
         let database = started.elapsed();
@@ -502,7 +551,7 @@ impl PlaylistService {
             Self::make_record(
                 row,
                 artwork,
-                item_ids.len(),
+                total,
                 Some(tracks),
                 Some(item_ids),
                 Some(perms),
@@ -1264,35 +1313,57 @@ impl PlaylistService {
         user: &SessionUser,
         size: Option<u32>,
     ) -> Result<Option<RenderedArtwork>, PlaylistError> {
-        let Some(row) = self.fetch_playlist_row(playlist_id).await? else {
+        let mut tx = self.db.inner().begin().await?;
+        let Some(row) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
             return Ok(None);
         };
-        let perms = self.permissions_for_row(&row, user).await?;
+        let perms = Self::read_permissions(&mut *tx, &row, user).await?;
         if !perms.can_read {
             return Ok(None);
         }
 
-        if let Some(custom) = self.artwork.get_custom(playlist_id).await? {
-            let etag = format!("\"plcustom-{}\"", custom.updated_at);
-            return Ok(Some(RenderedArtwork {
-                body: custom.data,
-                content_type: custom.content_type,
-                etag,
-            }));
+        // Derive the cache key in the authorized SQLite snapshot. Opaque URLs
+        // from an older client can still resolve the current playlist cover.
+        let descriptor = describe_on_conn(&mut tx, playlist_id).await?;
+        let Some(id) = descriptor.artwork_id else { return Ok(None) };
+        let custom = descriptor.artwork_mode == Some(PlaylistArtworkMode::Custom);
+        let edge = if custom {
+            size.filter(|&px| px > 0).map(|px| px.min(COLLAGE_SIZE))
+        } else {
+            Some(resolve_artwork_size(size))
+        };
+        if let Some(hit) = self.artwork.cached_variant(&id, edge) {
+            tx.commit().await?;
+            return Ok(Some(hit));
+        }
+        if custom {
+            let upload = PlaylistArtworkService::get_custom_on_conn(&mut tx, playlist_id).await?;
+            tx.commit().await?;
+            let Some(upload) = upload else { return Ok(None) };
+            let _render = self.artwork.lock_variant(&id, edge).await;
+            if let Some(hit) = self.artwork.cached_variant(&id, edge) {
+                return Ok(Some(hit));
+            }
+            let rendered = render_custom_cover(upload, edge).await;
+            self.artwork.cache_variant(id, edge, &rendered, true);
+            return Ok(Some(rendered));
         }
 
-        let items = self
-            .fetch_item_rows(playlist_id, COLLAGE_TILE_COUNT as i64)
-            .await?;
+        let items = Self::read_item_rows(&mut *tx, playlist_id, COLLAGE_TILE_COUNT as i64, 0).await?;
+        tx.commit().await?;
         if items.is_empty() {
             return Ok(None);
         }
+        let _render = self.artwork.lock_variant(&id, edge).await;
+        if let Some(hit) = self.artwork.cached_variant(&id, edge) {
+            return Ok(Some(hit));
+        }
 
-        let edge = resolve_artwork_size(size);
+        let collage_edge = edge.unwrap_or(COLLAGE_SIZE);
         let tile_size = if items.len() == 1 {
-            edge
+            collage_edge
         } else {
-            edge.div_ceil(2)
+            collage_edge.div_ceil(2)
         };
         let tiles = join_all(
             items
@@ -1320,21 +1391,18 @@ impl PlaylistService {
                             && result.status.is_success()
                             && let Some(tile) = load_svg_tile(result.response).await
                         {
-                            let key = format!("{}:{artwork_id}", candidate.source.connection_id);
-                            return Some((key, tile));
+                            return Some(tile);
                         }
                     }
                     None
                 }),
         )
         .await;
-        let (artwork_ids, data_url_tiles): (Vec<_>, Vec<_>) = tiles.into_iter().flatten().unzip();
-
-        Ok(Some(self.artwork.get_or_cache_svg_collage(
-            &artwork_ids,
-            &data_url_tiles,
-            size,
-        )))
+        let tiles: Vec<_> = tiles.into_iter().flatten().collect();
+        let rendered = compose_svg_2x2_collage(&tiles, collage_edge);
+        let complete = tiles.len() == items.iter().filter(|item| item.external_track_json.is_none()).count();
+        self.artwork.cache_variant(id, edge, &rendered, complete);
+        Ok(Some(rendered))
     }
 
     async fn fetch_playlist_row(
@@ -1361,13 +1429,14 @@ impl PlaylistService {
         playlist_id: &str,
         limit: i64,
     ) -> Result<Vec<RawPlaylistItemRow>, PlaylistError> {
-        Self::read_item_rows(self.db.inner(), playlist_id, limit).await
+        Self::read_item_rows(self.db.inner(), playlist_id, limit, 0).await
     }
 
     async fn read_item_rows<'e>(
         executor: impl Executor<'e, Database = Sqlite>,
         playlist_id: &str,
         limit: i64,
+        offset: i64,
     ) -> Result<Vec<RawPlaylistItemRow>, PlaylistError> {
         let rows = sqlx::query(
             r"
@@ -1375,12 +1444,13 @@ impl PlaylistService {
             FROM playlist_items i
             LEFT JOIN users u ON u.id = i.added_by_user_id
             WHERE i.playlist_id = ?
-            ORDER BY i.position ASC
-            LIMIT ?;
+            ORDER BY i.position, i.id
+            LIMIT ? OFFSET ?;
             ",
         )
         .bind(playlist_id)
         .bind(limit)
+        .bind(offset)
         .fetch_all(executor)
         .await?;
 
@@ -1405,22 +1475,30 @@ impl PlaylistService {
     async fn read_item_sources(
         conn: &mut SqliteConnection,
         playlist_id: &str,
+        limit: i64,
+        offset: i64,
     ) -> Result<HashMap<String, Vec<PlaylistSource>>, PlaylistError> {
         let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             r"
+            WITH item_window AS (
+                SELECT library_track_id, external_track_json FROM playlist_items
+                WHERE playlist_id = ? ORDER BY position, id LIMIT ? OFFSET ?
+            )
             SELECT s.library_item_id, s.connection_id, s.provider_item_id,
                 (SELECT MAX(a.library_path) FROM acquisition_track_sources a
                  WHERE a.connection_id=s.connection_id AND a.provider_track_id=s.provider_item_id)
             FROM library_item_sources s
             WHERE s.library_item_id IN (
-                SELECT library_track_id FROM playlist_items
-                WHERE playlist_id = ? AND library_track_id IS NOT NULL
+                SELECT library_track_id FROM item_window
+                WHERE library_track_id IS NOT NULL
                   AND CASE WHEN json_valid(external_track_json) THEN json_type(external_track_json) <> 'object' ELSE 1 END
             )
             ORDER BY s.created_at ASC;
             ",
         )
         .bind(playlist_id)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(conn)
         .await?;
         let mut sources = HashMap::<String, Vec<PlaylistSource>>::new();
@@ -1538,39 +1616,6 @@ impl PlaylistService {
             }
         }
         None
-    }
-
-    async fn build_record(
-        &self,
-        row: RawPlaylistRow,
-        tracks: Option<Vec<PlaylistTrack>>,
-        item_ids: Option<Vec<String>>,
-        permissions: Option<PlaylistPermissions>,
-    ) -> Result<PlaylistRecord, PlaylistError> {
-        let art_desc = self.artwork.describe(&row.id).await?;
-
-        let song_count = if let Some(ref ids) = item_ids {
-            ids.len()
-        } else if let Some(ref t) = tracks {
-            t.len()
-        } else {
-            let count_row =
-                sqlx::query("SELECT COUNT(*) AS n FROM playlist_items WHERE playlist_id = ?;")
-                    .bind(&row.id)
-                    .fetch_one(self.db.inner())
-                    .await?;
-            let n: i64 = count_row.try_get("n")?;
-            usize::try_from(n).unwrap_or(0)
-        };
-
-        Ok(Self::make_record(
-            row,
-            art_desc,
-            song_count,
-            tracks,
-            item_ids,
-            permissions,
-        ))
     }
 
     fn make_record(

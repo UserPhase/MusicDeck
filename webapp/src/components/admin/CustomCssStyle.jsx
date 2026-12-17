@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
-import { getUserSettings, updateUserSettings } from "../../api/musicdeck";
+import { updateUserSettings } from "../../api/musicdeck";
+import { getBootstrapPreferences } from "../../services/bootstrapPreferences";
 
 
 export const CUSTOM_CSS_SETTING_KEY = "appearance.customCss";
@@ -80,15 +81,16 @@ export function sanitizeCustomCss(css) {
  * entirely outside of React's component tree so it survives navigation
  * between the MusicDeck shell and the Admin shell.
  */
-function CustomCssStyle() {
+function CustomCssStyle({ session }) {
   const [css, setCss] = useState("");
 
   useEffect(() => {
     let cancelled = false;
+    setCss("");
 
     async function load() {
       try {
-        const settings = await getUserSettings();
+        const settings = await getBootstrapPreferences(session);
         const entry = (settings || []).find(
           (item) => item.key === CUSTOM_CSS_SETTING_KEY
         );
@@ -113,7 +115,7 @@ function CustomCssStyle() {
       setCss(sanitizeCustomCss(event.detail?.css || ""));
     }
 
-    load();
+    if (session) load();
 
     window.addEventListener("musicdeck:custom-css", handleUpdate);
 
@@ -121,7 +123,7 @@ function CustomCssStyle() {
       cancelled = true;
       window.removeEventListener("musicdeck:custom-css", handleUpdate);
     };
-  }, []);
+  }, [session]);
 
   if (!css) {
     return null;
@@ -136,7 +138,7 @@ function CustomCssStyle() {
  * hides parts of the admin interface. It cannot be removed by custom CSS
  * because the sanitizer blocks rules targeting its class.
  */
-export function CustomCssResetButton() {
+export function CustomCssResetButton({ session }) {
   const [hasCustomCss, setHasCustomCss] = useState(false);
 
   useEffect(() => {
@@ -144,7 +146,7 @@ export function CustomCssResetButton() {
 
     async function load() {
       try {
-        const settings = await getUserSettings();
+        const settings = await getBootstrapPreferences(session);
         const entry = (settings || []).find(
           (item) => item.key === CUSTOM_CSS_SETTING_KEY
         );
@@ -162,14 +164,15 @@ export function CustomCssResetButton() {
       setHasCustomCss(Boolean(event.detail?.css));
     }
 
-    load();
+    if (session) load();
+    else setHasCustomCss(false);
     window.addEventListener("musicdeck:custom-css", handleUpdate);
 
     return () => {
       cancelled = true;
       window.removeEventListener("musicdeck:custom-css", handleUpdate);
     };
-  }, []);
+  }, [session]);
 
   if (!hasCustomCss) {
     return null;

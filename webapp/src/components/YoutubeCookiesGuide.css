@@ -1,0 +1,64 @@
+.youtube-cookies-guide {
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.youtube-cookies-guide code {
+  font-family: monospace;
+  color: var(--text);
+}
+
+.youtube-cookies-explainer,
+.youtube-cookies-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.youtube-cookies-tabs,
+.youtube-cookies-browsers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.youtube-cookies-tabs button,
+.youtube-cookies-browsers button,
+.youtube-cookies-cmd-row button {
+  padding: 6px 10px;
+  border: 1px solid var(--panel-border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.youtube-cookies-tabs button[aria-selected="true"],
+.youtube-cookies-browsers button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.youtube-cookies-terminal {
+  display: grid;
+  gap: 8px;
+}
+
+.youtube-cookies-cmd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-chrome, #111);
+}
+
+.youtube-cookies-cmd-row code {
+  flex: 1;
+  min-width: 200px;
+  font-size: 11px;
+  word-break: break-all;
+}

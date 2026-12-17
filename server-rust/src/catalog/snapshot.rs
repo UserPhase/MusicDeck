@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use super::{Available, CatalogListResult, CatalogService};
 use super::track_dedup::TrackDedup;
-use crate::providers::{Album, ProviderError, Track};
+use crate::providers::{Album, Artist, ProviderError, Track};
 
 const WINDOW_TTL: Duration = Duration::from_secs(30);
 
@@ -103,6 +103,7 @@ pub(crate) fn catalog_revision<'a>(
 pub(crate) struct CatalogSnapshots {
     tracks: Mutex<Option<Arc<CatalogSnapshot<Track>>>>,
     albums: Mutex<Option<Arc<CatalogSnapshot<Album>>>>,
+    artists: Mutex<Option<Arc<CatalogSnapshot<Artist>>>>,
 }
 
 impl CatalogSnapshots {
@@ -145,8 +146,22 @@ impl CatalogSnapshots {
         Ok(next)
     }
 
+    pub async fn artists(
+        &self,
+        catalog: &CatalogService,
+    ) -> Result<Arc<CatalogSnapshot<Artist>>, ProviderError> {
+        let mut cache = self.artists.lock().await;
+        if let Some(current) = cache.as_ref().filter(|value| value.expires_at > Instant::now()) {
+            return Ok(current.clone());
+        }
+        let next = Arc::new(CatalogSnapshot::new(catalog.list_artists().await?, |artist| &artist.id));
+        *cache = Some(next.clone());
+        Ok(next)
+    }
+
     pub async fn invalidate(&self) {
         *self.tracks.lock().await = None;
         *self.albums.lock().await = None;
+        *self.artists.lock().await = None;
     }
 }

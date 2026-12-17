@@ -7,6 +7,7 @@ import LibraryBrowseControls from "../components/LibraryBrowseControls";
 import LikedAlbumsSection from "../components/LikedAlbumsSection";
 import SmartPlaylistShelf from "../components/SmartPlaylistShelf";
 import { usePlayer } from "../context/PlayerContext";
+import { useAuth } from "../context/AuthContext";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { useSmartPlaylists } from "../hooks/useSmartPlaylists";
 import { normalizePlaylistSearch } from "../utils/playlistSearch";
@@ -82,13 +83,17 @@ export default function Playlists() {
   const mobile = useMobileLayout();
   const smart = useSmartPlaylists();
   const player = usePlayer();
+  const accountId = useAuth()?.session?.id;
 
   useEffect(() => {
     let mounted = true, sequence = 0;
-    async function loadPlaylists() {
+    setPlaylists([]);
+    setLoading(true);
+    setError(null);
+    async function loadPlaylists(invalidation) {
       const request = ++sequence;
       try {
-        const data = await getPlaylists();
+        const data = await getPlaylists(undefined, { accountId, invalidation });
         if (mounted && request === sequence) {
           setPlaylists(data);
           setError(null);
@@ -102,7 +107,7 @@ export default function Playlists() {
     void loadPlaylists();
     window.addEventListener("playlistsChanged", loadPlaylists);
     return () => { mounted = false; window.removeEventListener("playlistsChanged", loadPlaylists); };
-  }, []);
+  }, [accountId]);
 
   return <>
     {mobile ? <MobilePlaylists playlists={playlists} loading={loading} error={error} smart={smart} player={player} />

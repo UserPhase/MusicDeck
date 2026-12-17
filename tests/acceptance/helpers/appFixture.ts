@@ -33,7 +33,8 @@ export async function buildAcceptanceBrowser(directory: string) {
     } }],
   });
   await esbuild.build({ entryPoints: [path.join(root, "webapp/src/service-worker.ts")], outfile: path.join(directory, "service-worker.js"), bundle: true, platform: "browser", define: { "process.env.PUBLIC_URL": '""', "self.__WB_MANIFEST": JSON.stringify(["index.html", "app.js", "app.css"].map(url => ({ url, revision: "acceptance" }))) } });
-  await fs.writeFile(path.join(directory, "index.html"), '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MusicDeck Acceptance</title><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script defer src="/app.js"></script></body></html>');
+  // Match the production shell marker checked when the worker precaches index.html.
+  await fs.writeFile(path.join(directory, "index.html"), '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="musicdeck-shell" content="1"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MusicDeck Acceptance</title><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script defer src="/app.js"></script></body></html>');
   await fs.writeFile(path.join(directory, "asset-manifest.json"), JSON.stringify({ files: { main: "/app.js", css: "/app.css" }, entrypoints: ["app.js", "app.css"] }));
 }
 

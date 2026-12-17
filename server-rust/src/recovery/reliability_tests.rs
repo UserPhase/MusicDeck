@@ -1,12 +1,15 @@
+use super::schedule::run_due_daily_backup;
 use super::*;
 use crate::auth::SESSION_COOKIE;
 use crate::config::durable_json;
 use crate::db::{DbPool, run_migrations};
 use crate::{AppConfig, AppState, create_router};
 use axum::body::Body;
+use chrono::{DateTime, Utc};
 use http::{Method, Request, StatusCode};
 use serde_json::json;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 struct Fixture {
@@ -159,6 +162,133 @@ async fn failed_admin_write_or_commit_preserves_configuration_on_disk_and_in_sql
 }
 
 #[tokio::test]
+async fn configuration_save_requires_a_safety_archive_of_the_previous_configuration() {
+    let fixture = Fixture::new().await;
+    let router = create_router(fixture.state.clone());
+    let original = tokio::fs::read(&fixture.paths.configuration).await.unwrap();
+    let replacement = fixture._temp.path().join("new-music");
+    let request = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/admin/system/configuration")
+            .header("cookie", &fixture.cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"musicRoot": replacement}).to_string()))
+            .unwrap()
+    };
+
+    tokio::fs::write(&fixture.paths.backups, b"blocks backup directory")
+        .await
+        .unwrap();
+    let failed = router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(fixture.state.runtime_ready());
+    assert!(!fixture.state.restore_state().is_busy());
+    assert!(!replacement.exists());
+    assert_eq!(
+        tokio::fs::read(&fixture.paths.configuration).await.unwrap(),
+        original
+    );
+    let completed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM server_settings WHERE key = 'setup.completedAt')",
+    )
+    .fetch_one(fixture.db.inner())
+    .await
+    .unwrap();
+    assert!(!completed);
+
+    tokio::fs::remove_file(&fixture.paths.backups)
+        .await
+        .unwrap();
+    assert_eq!(
+        router.oneshot(request()).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        std::path::Path::new(&fixture.state.config().music_root),
+        replacement
+    );
+    let service = fixture.state.recovery_service();
+    let backups = service.list_backups().await;
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0].kind, "safety");
+    let bytes = tokio::fs::read(service.backup_path(&backups[0].id).await.unwrap())
+        .await
+        .unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    let archived_config = archive
+        .entries()
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.path().unwrap().as_ref() == std::path::Path::new("config.json"))
+        .unwrap();
+    let archived: serde_json::Value = serde_json::from_reader(archived_config).unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(archived, original);
+    fixture.state.tasks().close();
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn daily_backup_checks_persisted_policy_and_ignores_safety_archives() {
+    let fixture = Fixture::new().await;
+    let service = fixture.state.recovery_service();
+    run_due_daily_backup(&fixture.state, Utc::now())
+        .await
+        .unwrap();
+    assert!(service.list_backups().await.is_empty());
+
+    sqlx::query(
+        "INSERT INTO server_settings (key, value, updated_at) VALUES (?, 'true', '2026-01-01')",
+    )
+    .bind(DAILY_BACKUP_SETTING)
+    .execute(fixture.db.inner())
+    .await
+    .unwrap();
+    service.capture_archive("safety").await.unwrap();
+    let shutdown = CancellationToken::new();
+    let runner = tokio::spawn(run_daily_backups(fixture.state.clone(), shutdown.clone()));
+    let backups = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let backups = service.list_backups().await;
+            if backups.iter().any(|backup| backup.kind == "system") {
+                break backups;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scheduler must create a system archive on startup when one is due");
+    shutdown.cancel();
+    runner.await.unwrap();
+    let first = backups
+        .iter()
+        .find(|backup| backup.kind == "system")
+        .unwrap();
+    assert_eq!(backups.len(), 2);
+
+    let restarted = AppState::with_database_dispatch(
+        (*fixture.state.config()).clone(),
+        fixture.db.clone(),
+        false,
+    )
+    .await
+    .unwrap();
+    let created = DateTime::parse_from_rfc3339(&first.created_at)
+        .unwrap()
+        .with_timezone(&Utc);
+    let due = created + chrono::Duration::hours(24);
+    run_due_daily_backup(&restarted, due - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(service.list_backups().await.len(), 2);
+    run_due_daily_backup(&restarted, due).await.unwrap();
+    assert_eq!(service.list_backups().await.len(), 3);
+    fixture.state.tasks().close();
+    fixture.db.close().await;
+}
+
+#[tokio::test]
 async fn backup_policy_returns_an_http_error_when_sqlite_rejects_the_save() {
     let fixture = Fixture::new().await;
     sqlx::query(
@@ -198,6 +328,24 @@ async fn overlapping_restore_and_backup_requests_return_409_without_waiting_for_
             .oneshot(fixture.request("/api/v1/admin/system/restore", bytes.clone())),
     );
     fixture.wait_for_reserved_restore().await;
+    sqlx::query(
+        "INSERT INTO server_settings (key, value, updated_at) VALUES (?, 'true', '2026-01-01')",
+    )
+    .bind(DAILY_BACKUP_SETTING)
+    .execute(fixture.db.inner())
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        run_due_daily_backup(&fixture.state, Utc::now() + chrono::Duration::hours(24)),
+    )
+    .await
+    .expect("scheduled backup should skip an admitted restore")
+    .unwrap();
+    assert_eq!(
+        fixture.state.recovery_service().list_backups().await.len(),
+        1
+    );
     for path in [
         "/api/v1/admin/system/restore",
         "/api/v1/admin/system/backups",

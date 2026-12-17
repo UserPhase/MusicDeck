@@ -44,6 +44,57 @@ test("commits the complete blob and checksum manifest, then removes the queue jo
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+test("reuses verified browser audio on replay and verifies again after a manifest change", async () => {
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload(track);
+  await instance.drain();
+  const verify = jest.spyOn(instance, "readVerifiedTrack");
+  expect(await instance.localPlaybackUrl("one")).toBe("blob:offline-audio");
+  expect(await instance.localPlaybackUrl("one")).toBe("blob:offline-audio");
+  expect(verify).toHaveBeenCalledTimes(1);
+  const key = downloadKey("alice", "one");
+  const manifest = await readDownload("manifest", key);
+  await downloadTransaction(["manifest"], "readwrite", tx => {
+    tx.objectStore("manifest").put({ ...manifest, downloaded_at: "2026-01-01T00:00:00Z" });
+  });
+  await instance.localPlaybackUrl("one");
+  expect(verify).toHaveBeenCalledTimes(2);
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:offline-audio");
+  await instance.verifyIntegrity();
+  expect(verify).toHaveBeenCalledTimes(3);
+});
+
+test("desktop replay reuses verified bytes and detects a changed native file", async () => {
+  let version = "first";
+  let bytes;
+  const invoke = jest.fn(async (command, args) => {
+    if (command === "desktop_offline_location") return { supported: true, directory: "library" };
+    if (command === "desktop_write_offline_file") {
+      bytes = args.slice().buffer;
+      return { folderId: "library", fileId: "one" };
+    }
+    if (command === "desktop_offline_file_version") return version;
+    if (command === "desktop_read_offline_file") return bytes;
+  });
+  window.__MUSICDECK_DESKTOP__ = true;
+  window.__TAURI__ = { core: { invoke } };
+  const instance = engine();
+  await instance.activate("alice");
+  await instance.enqueueDownload(track);
+  await instance.drain();
+  const reads = () => invoke.mock.calls.filter(([command]) => command === "desktop_read_offline_file");
+  expect(await instance.localPlaybackUrl("one")).toBe("blob:offline-audio");
+  expect(await instance.localPlaybackUrl("one")).toBe("blob:offline-audio");
+  expect(reads()).toHaveLength(1);
+
+  version = "modified";
+  bytes = await new Blob(["wrong"]).arrayBuffer();
+  expect(await instance.localPlaybackUrl("one")).toBeNull();
+  expect(reads()).toHaveLength(2);
+  expect(instance.getSnapshot().tracks[0].status).toBe("corrupt");
+});
+
 test("stores album lookup artwork with an Android download after its primary cover fails", async () => {
   jest.spyOn(navigator, "userAgent", "get").mockReturnValue("MusicDeckAndroid");
   fetch.mockResolvedValueOnce(response())

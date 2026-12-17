@@ -8,8 +8,11 @@ pub mod backup_restore;
 pub mod data_export;
 pub mod state;
 mod rollback;
+mod schedule;
 #[cfg(test)]
 mod reliability_tests;
+pub(crate) use schedule::DAILY_BACKUP_SETTING;
+pub use schedule::run_daily_backups;
 pub use state::{RestoreGuard, RestoreState};
 
 pub use backup_restore::{
@@ -30,8 +33,10 @@ pub use data_export::{
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use axum::body::Body;
+    use axum::response::IntoResponse;
     use http::{Method, Request, StatusCode, header};
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
@@ -173,12 +178,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_completion_persists_configuration_and_restore_route_installs_backup() {
+    async fn setup_rejects_failed_provider_checks_then_persists_valid_setup_and_restores_backup() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let db_file = temp_dir.path().join("musicdeck.sqlite");
         let db_path_str = db_file.to_string_lossy().into_owned();
         let music_dir = temp_dir.path().join("music-lib");
         let tmp_acq_dir = temp_dir.path().join("acq-tmp");
+        let accepts_credentials = Arc::new(AtomicBool::new(false));
+        let provider = axum::Router::new().route(
+            "/rest/ping.view",
+            axum::routing::get({
+                let accepts_credentials = accepts_credentials.clone();
+                move || async move {
+                    if accepts_credentials.load(Ordering::Acquire) {
+                        axum::Json(json!({"subsonic-response": {"status": "ok"}})).into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let navidrome_url = format!("http://{}", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move { axum::serve(listener, provider).await });
 
         let pool = DbPool::connect_file(&db_path_str, false)
             .await
@@ -215,12 +237,25 @@ mod tests {
         let cookie_header = format!("{SESSION_COOKIE}={}", session.id);
 
         let router = create_router(state.clone());
+        let incomplete = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/system/setup/complete")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(incomplete.status(), StatusCode::CONFLICT);
 
         // 1. Submit setup completion configuration payload
         let setup_payload = json!({
             "backend": "navidrome",
             "navidrome": {
-                "url": "http://navidrome.internal:4533",
+                "url": navidrome_url,
                 "username": "nd_service",
                 "password": "nd_super_secret_password"
             },
@@ -233,17 +268,57 @@ mod tests {
             }
         });
 
-        let setup_req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/admin/system/setup/complete")
-            .header(header::COOKIE, &cookie_header)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(setup_payload.to_string()))
+        let setup_req = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/system/setup/complete")
+                .header(header::COOKIE, &cookie_header)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(setup_payload.to_string()))
+                .unwrap()
+        };
+
+        let rejected = router.clone().oneshot(setup_req()).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let body = rejected.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "SETUP_INCOMPLETE");
+        assert_eq!(body["report"]["ready"], false);
+        assert!(
+            body["report"]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| { check["id"] == "backend-connection" && check["status"] == "fail" })
+        );
+        assert!(state.runtime_ready());
+        assert!(state.config().setup_required);
+        assert!(!temp_dir.path().join("config.json").exists());
+        let published: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM server_settings WHERE key LIKE 'setup.%')",
+        )
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+        assert!(!published);
+        let configured_provider: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM backend_connections WHERE id = 'backend-primary')",
+        )
+        .fetch_one(pool.inner())
+        .await
+        .unwrap();
+        assert!(!configured_provider);
+        let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = 'admin1'")
+            .fetch_one(pool.inner())
+            .await
             .unwrap();
+        assert_eq!(username, "admin");
+
+        accepts_credentials.store(true, Ordering::Release);
 
         let setup_resp = router
             .clone()
-            .oneshot(setup_req)
+            .oneshot(setup_req())
             .await
             .expect("setup response");
         assert_eq!(setup_resp.status(), StatusCode::OK);
@@ -251,9 +326,10 @@ mod tests {
         let setup_body: Value = serde_json::from_slice(&setup_bytes).expect("parse setup json");
         assert_eq!(setup_body["completed"], json!(true));
         assert_eq!(setup_body["setupRequired"], json!(false));
+        assert_eq!(setup_body["report"]["ready"], true);
         assert_eq!(
             setup_body["configuration"]["navidrome"]["url"],
-            json!("http://navidrome.internal:4533")
+            json!(navidrome_url)
         );
         assert_eq!(
             setup_body["configuration"]["navidrome"]["username"],
@@ -266,10 +342,7 @@ mod tests {
 
         // Verify runtime state transitioned setup_required -> false and saved fields
         assert!(!state.config().setup_required);
-        assert_eq!(
-            state.config().navidrome.url,
-            "http://navidrome.internal:4533"
-        );
+        assert_eq!(state.config().navidrome.url, navidrome_url);
         assert_eq!(state.config().navidrome.username, "nd_service");
         assert_eq!(
             state.config().navidrome.password,
@@ -285,7 +358,7 @@ mod tests {
         let mut fresh_cfg = AppConfig::default();
         fresh_cfg.database.database_path = db_path_str.clone();
         let reloaded = apply_system_configuration(fresh_cfg).expect("reload config.json");
-        assert_eq!(reloaded.navidrome.url, "http://navidrome.internal:4533");
+        assert_eq!(reloaded.navidrome.url, navidrome_url);
         assert_eq!(reloaded.navidrome.username, "nd_service");
         assert_eq!(reloaded.navidrome.password, "nd_super_secret_password");
 
@@ -409,10 +482,7 @@ mod tests {
 
         // Verify config.json and runtime state were restored from the backup
         assert!(temp_dir.path().join("config.json").exists());
-        assert_eq!(
-            state.config().navidrome.url,
-            "http://navidrome.internal:4533"
-        );
+        assert_eq!(state.config().navidrome.url, navidrome_url);
         assert!(shared_privacy.snapshot().local_only);
         assert!(!shared_privacy.snapshot().effective.external);
         assert_eq!(
@@ -421,7 +491,7 @@ mod tests {
         );
         assert!(
             shared_privacy
-                .is_library_url(&url::Url::parse("http://navidrome.internal:4533/rest").unwrap())
+                .is_library_url(&url::Url::parse(&format!("{navidrome_url}/rest")).unwrap())
         );
         assert!(
             !shared_privacy
@@ -436,6 +506,7 @@ mod tests {
                 .all(|status| !status.available)
         );
 
+        mock.abort();
         pool.close().await;
     }
 

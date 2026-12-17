@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use crate::catalog::{AvailabilityState, Available, CatalogService, derive_canonical_identity};
-use crate::db::DbPool;
+use crate::db::{DbError, DbPool};
 use crate::providers::{Album, Track};
 use crate::search::to_track_search_result;
 
@@ -516,16 +516,16 @@ impl LibraryInsightsService {
         user_id: &str,
         name: &str,
         filters: Vec<LibraryFilter>,
-    ) -> SavedLibraryFilter {
+    ) -> Result<SavedLibraryFilter, DbError> {
         let id = format!("filter_{}", nanoid!(16));
         let now = Utc::now().to_rfc3339();
-        let filters_json =
-            serde_json::to_string(&filters).unwrap_or_else(|_| String::from("[]"));
+        let filters_json = serde_json::to_string(&filters).unwrap_or_else(|_| String::from("[]"));
 
-        let _ = sqlx::query(
+        let id = sqlx::query_scalar(
             r"
             INSERT INTO saved_filters (id, user_id, name, filters_json, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?)
+            RETURNING id
             ",
         )
         .bind(&id)
@@ -534,35 +534,31 @@ impl LibraryInsightsService {
         .bind(filters_json)
         .bind(&now)
         .bind(&now)
-        .execute(self.db.inner())
-        .await;
+        .fetch_one(self.db.inner())
+        .await?;
 
-        SavedLibraryFilter {
+        Ok(SavedLibraryFilter {
             id,
             name: name.to_owned(),
             filters,
-        }
+        })
     }
 
     /// Lists saved filter sets for `user_id`.
-    pub async fn list_filters(&self, user_id: &str) -> Vec<SavedLibraryFilter> {
-        let rows = sqlx::query(
+    pub async fn list_filters(&self, user_id: &str) -> Result<Vec<SavedLibraryFilter>, DbError> {
+        let rows = sqlx::query_as::<_, (String, String, String)>(
             "SELECT id, name, filters_json FROM saved_filters WHERE user_id = ? ORDER BY updated_at DESC",
         )
         .bind(user_id)
         .fetch_all(self.db.inner())
-        .await
-        .unwrap_or_default();
+        .await?;
 
-        rows.into_iter()
-            .filter_map(|r| {
-                let id: String = r.try_get("id").ok()?;
-                let name: String = r.try_get("name").ok()?;
-                let raw: String = r.try_get("filters_json").unwrap_or_default();
-                let filters =
-                    serde_json::from_str::<Vec<LibraryFilter>>(&raw).unwrap_or_default();
-                Some(SavedLibraryFilter { id, name, filters })
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, raw)| {
+                let filters = serde_json::from_str::<Vec<LibraryFilter>>(&raw).unwrap_or_default();
+                SavedLibraryFilter { id, name, filters }
             })
-            .collect()
+            .collect())
     }
 }

@@ -352,6 +352,7 @@ pub mod state {
         /// Dynamic registry of enabled upstream media providers (`Navidrome`, `Jellyfin`).
         pub providers: BackendRegistry,
         catalog_snapshots: Arc<crate::catalog::snapshot::CatalogSnapshots>,
+        playlist_artwork_cache: crate::playlists::artwork::PlaylistArtworkCache,
         /// Zero-copy binary stream header and throughput inspector.
         pub inspector: AudioMetadataInspector,
         /// Real-time WebSocket broadcast hub for live collaborative playlist party sessions.
@@ -635,6 +636,7 @@ pub mod state {
                     sessions: None,
                     providers,
                     catalog_snapshots: Default::default(),
+                    playlist_artwork_cache: Default::default(),
                     inspector: AudioMetadataInspector::new(),
                     party_hub: PartyBroadcastHub::new(),
                     remote_hub: RemoteControlHub::new(),
@@ -841,6 +843,10 @@ pub mod state {
 
         pub(crate) fn catalog_snapshots(&self) -> &crate::catalog::snapshot::CatalogSnapshots {
             &self.inner.catalog_snapshots
+        }
+
+        pub(crate) fn playlist_artwork_cache(&self) -> &crate::playlists::artwork::PlaylistArtworkCache {
+            &self.inner.playlist_artwork_cache
         }
 
         /// Returns a reference to the [`AudioMetadataInspector`].

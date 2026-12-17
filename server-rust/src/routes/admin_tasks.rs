@@ -15,7 +15,6 @@
 //! - `GET /api/v1/admin/tasks/events` & `GET /api/v1/admin/tasks/stream` (SSE)
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::time::Duration;
 
 use crate::error::ApiJson;
@@ -27,11 +26,9 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
-use crate::auth::RequireAdmin;
+use crate::auth::{RequireAdmin, SessionStreamGuard, events::guarded_event_stream};
 use crate::error::ServerError;
 use crate::tasks::{Task, TaskError, TaskEvent, TaskType};
 
@@ -281,8 +278,13 @@ async fn delete_schedule_handler(
 
 async fn stream_task_events_handler(
     State(state): State<AppState>,
-    _admin: RequireAdmin,
+    admin: RequireAdmin,
 ) -> Result<Response, ServerError> {
+    let store = state
+        .session_store()
+        .cloned()
+        .ok_or_else(|| ServerError::ServiceUnavailable("Session store unavailable".into()))?;
+    let guard = SessionStreamGuard::new(store, admin.session_id, true);
     let initial_tasks: Vec<Value> = state
         .tasks()
         .list(Some(100), true)
@@ -294,20 +296,16 @@ async fn stream_task_events_handler(
     let schedules = state.tasks().list_schedules().await;
     let metrics = state.tasks().metrics();
 
-    let snapshot_event = Event::default()
-        .event("tasks.snapshot")
-        .data(
-            json!({
-                "tasks": initial_tasks,
-                "schedules": schedules,
-                "metrics": metrics,
-            })
-            .to_string(),
-        );
+    let snapshot_event = Event::default().event("tasks.snapshot").data(
+        json!({
+            "tasks": initial_tasks,
+            "schedules": schedules,
+            "metrics": metrics,
+        })
+        .to_string(),
+    );
 
-    let rx = state.tasks().subscribe();
-    let live_stream = BroadcastStream::new(rx).filter_map(|res| {
-        let ev = res.ok()?;
+    let stream = guarded_event_stream(guard, snapshot_event, state.tasks().subscribe(), |_, ev| {
         let sse = match ev {
             TaskEvent::State(task) => Event::default()
                 .event("task.state")
@@ -319,12 +317,103 @@ async fn stream_task_events_handler(
                 .event("history.cleared")
                 .data(json!({ "ids": ids }).to_string()),
         };
-        Some(Ok::<Event, Infallible>(sse))
+        Some(sse)
     });
 
-    let combined = tokio_stream::once(Ok::<Event, Infallible>(snapshot_event)).chain(live_stream);
-
-    Ok(Sse::new(combined)
+    Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(25)))
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use crate::auth::{SESSION_COOKIE, events::SessionEvent};
+    use crate::config::AppConfig;
+    use crate::db::{DbPool, run_migrations};
+
+    async fn next_event(body: &mut Body) -> Option<String> {
+        tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("admin task event stream stalled")
+            .map(|frame| String::from_utf8(frame.unwrap().into_data().unwrap().to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn task_feeds_close_after_demotion_or_session_revocation() {
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO roles VALUES ('admin','Admin'), ('user','Listener');
+             INSERT INTO users (id,username,password_hash,display_name,role,created_at,updated_at)
+             VALUES ('alice','alice','unused','Alice','admin','now','now'),
+                    ('bob','bob','unused','Bob','admin','now','now');",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let state = AppState::with_database_dispatch(AppConfig::default(), pool.clone(), false)
+            .await
+            .unwrap();
+        state.tasks().initialize_tables().await;
+        let sessions = state.session_store().unwrap();
+        let alice = sessions.create_session("alice", false).await.unwrap();
+        let bob = sessions.create_session("bob", false).await.unwrap();
+        let router = admin_tasks_routes().with_state(state.clone());
+        let connect = |path: &str, session_id: &str| {
+            router.clone().oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let alice_response = connect("/api/v1/admin/tasks/events", &alice.id)
+            .await
+            .unwrap();
+        let pending_snapshot = connect("/api/v1/admin/tasks/events", &alice.id)
+            .await
+            .unwrap();
+        let bob_response = connect("/api/v1/admin/tasks/stream", &bob.id)
+            .await
+            .unwrap();
+        assert_eq!(alice_response.status(), StatusCode::OK);
+        assert_eq!(pending_snapshot.status(), StatusCode::OK);
+        assert_eq!(bob_response.status(), StatusCode::OK);
+        let (mut alice_feed, mut bob_feed) = (alice_response.into_body(), bob_response.into_body());
+        for feed in [&mut alice_feed, &mut bob_feed] {
+            assert!(
+                next_event(feed)
+                    .await
+                    .unwrap()
+                    .contains("event: tasks.snapshot")
+            );
+        }
+
+        sqlx::query("UPDATE users SET role = 'user' WHERE id = 'alice'")
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        sessions.events().publish(SessionEvent::UserUpdated {
+            user_id: "alice".into(),
+        });
+        state.tasks().clear_history().await;
+        assert!(next_event(&mut alice_feed).await.is_none());
+        assert!(next_event(&mut pending_snapshot.into_body()).await.is_none());
+        assert!(
+            next_event(&mut bob_feed)
+                .await
+                .unwrap()
+                .contains("event: history.cleared")
+        );
+
+        sessions.delete_session(Some(&bob.id)).await.unwrap();
+        assert!(next_event(&mut bob_feed).await.is_none());
+        state.tasks().close();
+    }
 }

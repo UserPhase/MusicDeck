@@ -4,7 +4,9 @@ import {
   getAlbumPage,
   getTrackPage,
   getTrackCollection,
+  getTrackCollectionPages,
   getArtist,
+  getArtistPage,
   getArtistOverview,
   getArtistPortrait,
   getCoverUrl,
@@ -41,6 +43,18 @@ import {
 
 beforeEach(() => {
   global.fetch = jest.fn();
+});
+
+test("artist browsing sends an authenticated bounded request with the current filter and order", async () => {
+  const { signal } = new AbortController();
+  global.fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({
+    artists: [{ id: "artist-1", name: "Ártist", albumCount: 2 }], total: 101, revision: "window",
+  }) });
+  await expect(getArtistPage({ offset: 100, limit: 100, query: "Ártist", sort: "most", signal })).resolves.toEqual({
+    items: [expect.objectContaining({ id: "artist-1", name: "Ártist", albumCount: 2 })], total: 101, revision: "window",
+  });
+  expect(global.fetch).toHaveBeenCalledWith("/api/artists?offset=100&limit=100&sort=most&q=%C3%81rtist",
+    expect.objectContaining({ credentials: "include", signal }));
 });
 
 test("Discover accepts the three media shelves and rejects the general recommendations payload", async () => {
@@ -214,6 +228,32 @@ test("enumerates a filtered playback queue in order across 500-track batches and
   ]);
   changed = true;
   await expect(getTrackCollection(query, signal)).rejects.toThrow("library changed");
+});
+
+test("validates the visible library revision at the selected offset before requesting the queue tail", async () => {
+  global.fetch = jest.fn(async () => ({
+    ok: true, status: 200, json: async () => ({ total: 501, revision: "new", tracks: [{ id: "last", name: "Last" }] }),
+  }));
+  const pages = getTrackCollectionPages({}, new AbortController().signal, { start: 500, revision: "old" });
+  await expect(pages.next()).rejects.toThrow("library changed");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledWith("/api/tracks?offset=500&limit=500", expect.objectContaining({ cache: "no-store" }));
+});
+
+test("playlist detail supports revision-bound windows and keeps the full-detail request shape", async () => {
+  const playlist = { id: "p/1", songCount: 6, itemIds: ["two", "three"], editRevision: 4, sharingRevision: 2,
+    tracks: [{ id: "song", playlistItemId: "three" }] };
+  global.fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ playlist, window: { offset: 2, nextOffset: 4 } }) })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ playlist }) });
+  const signal = new AbortController().signal;
+  expect(await getPlaylist("p/1", signal, { cache: "no-store",
+    window: { offset: 2, limit: 2, editRevision: 4, sharingRevision: 2 } })).toMatchObject({
+    window: { offset: 2, nextOffset: 4 }, itemIds: ["two", "three"], entry: [{ playlistItemId: "three" }],
+  });
+  expect(fetch).toHaveBeenLastCalledWith("/api/playlists/p%2F1?offset=2&limit=2&editRevision=4&sharingRevision=2",
+    expect.objectContaining({ signal, cache: "no-store" }));
+  expect(await getPlaylist("p/1", signal)).not.toHaveProperty("window");
+  expect(fetch).toHaveBeenLastCalledWith("/api/playlists/p%2F1", expect.objectContaining({ signal }));
 });
 
 test("silence scan uses selected parameters and saved analysis requests the matching profile", async () => {

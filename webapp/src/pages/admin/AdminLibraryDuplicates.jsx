@@ -11,9 +11,7 @@ function AdminLibraryDuplicates() {
 
   const issues = useMemo(() => {
     const all = data.health?.issues || [];
-    return all.filter((issue) =>
-      onlyDuplicates ? issue.type === "duplicate" : true
-    );
+    return all.filter((issue) => !onlyDuplicates || issue.type === "duplicate-track");
   }, [data.health, onlyDuplicates]);
 
   if (loading) {

@@ -213,3 +213,45 @@ mod tests {
         pool.close().await;
     }
 }
+pub(crate) const PROVIDER_REQUEST_CONCURRENCY: usize = 4;
+
+pub(crate) fn ordered_provider_requests<T, F>(
+    requests: impl IntoIterator<Item = T>,
+    fetch: impl FnMut(T) -> F,
+) -> impl futures_util::Stream<Item = F::Output>
+where
+    F: std::future::Future,
+{
+    use futures_util::{StreamExt, stream};
+    // Keep provider priority for merging and identity writes, even when a
+    // lower-priority connection responds first.
+    stream::iter(requests).map(fetch).buffered(PROVIDER_REQUEST_CONCURRENCY)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn provider_requests_overlap_with_a_cap_and_keep_input_priority() {
+    use futures_util::StreamExt;
+    use tokio::sync::{mpsc, oneshot};
+
+    let (release, waits): (Vec<_>, Vec<_>) = (0..8).map(|_| oneshot::channel::<()>()).unzip();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        ordered_provider_requests(waits.into_iter().enumerate(), |(index, wait)| {
+            let started = started.clone();
+            async move {
+                started.send(index).unwrap();
+                wait.await.unwrap();
+                index
+            }
+        }).collect::<Vec<_>>().await
+    });
+    for expected in 0..PROVIDER_REQUEST_CONCURRENCY {
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), starts.recv()).await.unwrap(), Some(expected));
+    }
+    assert!(starts.try_recv().is_err());
+    for signal in release.into_iter().rev() {
+        signal.send(()).unwrap();
+    }
+    assert_eq!(task.await.unwrap(), (0..8).collect::<Vec<_>>());
+}

@@ -5,11 +5,13 @@ import {
   startSpotifyPlaylistImport,
   getSpotifyPlaylistImport,
   getPlaylistRecommendations,
+  getPlaylists,
 } from "./playlists";
 
 import {
   addSongToPlaylist as addSongToPlaylistApi,
   removeSongFromPlaylist as removeSongFromPlaylistApi,
+  getPlaylists as fetchPlaylists,
 } from "./musicdeck";
 
 
@@ -28,6 +30,24 @@ jest.mock("./musicdeck", () => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+});
+
+test("shares an account's in-flight playlist index and replaces it on mutation", async () => {
+  const accountId = "alice";
+  const older = [];
+  let release;
+  fetchPlaylists.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+    .mockResolvedValueOnce(["updated"]).mockResolvedValueOnce(["other account"]);
+  const sidebar = getPlaylists(undefined, { accountId });
+  const grid = getPlaylists(undefined, { accountId });
+  expect(fetchPlaylists).toHaveBeenCalledTimes(1);
+  const invalidation = new Event("playlistsChanged");
+  await expect(Promise.all([getPlaylists(undefined, { accountId, invalidation }),
+    getPlaylists(undefined, { accountId, invalidation })])).resolves.toEqual([["updated"], ["updated"]]);
+  expect(fetchPlaylists).toHaveBeenCalledTimes(2);
+  await expect(getPlaylists(undefined, { accountId: "bob" })).resolves.toEqual(["other account"]);
+  release(older);
+  await expect(Promise.all([sidebar, grid])).resolves.toEqual([older, older]);
 });
 
 test("aborts a stalled Spotify import status request after ten seconds", async () => {

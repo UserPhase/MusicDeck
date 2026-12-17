@@ -3,7 +3,7 @@ import { downloadKey, downloadTransaction, listDownloads, readDownload } from ".
 import { isAndroidTauriRuntime, isDesktopRuntime } from "../desktop/desktopRuntime";
 import { androidTrackArtworkUrls, downloadOfflineArtwork } from "./offlineArtwork";
 import {
-  desktopOfflineLocation, readDesktopOfflineFile, removeDesktopOfflineFile, writeDesktopOfflineFile,
+  desktopOfflineFileVersion, desktopOfflineLocation, readDesktopOfflineFile, removeDesktopOfflineFile, writeDesktopOfflineFile,
   type DesktopOfflineFile,
 } from "./desktopOfflineFiles";
 import {
@@ -39,6 +39,10 @@ export interface OfflineManifest {
   status: "verified" | "corrupt" | "missing";
 }
 interface MediaRecord { key: string; owner: string; blob?: Blob; desktopFile?: DesktopOfflineFile; artwork?: Blob }
+type VerifiedTrack = OfflineManifest & { blob: Blob; trackId: string; size: number; artwork?: Blob;
+  desktopFile?: DesktopOfflineFile; desktopVersion?: string | null };
+type VerifiedUrl = { url: string; checksum: string; downloadedAt: string; size: number;
+  desktopFile?: DesktopOfflineFile; desktopVersion?: string | null };
 interface PendingDesktopRemoval { key: string; owner: string; removeDesktopFile: DesktopOfflineFile }
 export interface DownloadJob {
   key: string;
@@ -156,6 +160,7 @@ export class OfflineDownloadEngine {
   private owner: string | null = null;
   private networkEnabled = false;
   private epoch = 0;
+  private activationReady = true;
   private running: Promise<void> | null = null;
   private wakeRequested = false;
   private snapshot = EMPTY;
@@ -165,7 +170,7 @@ export class OfflineDownloadEngine {
   private controllers = new Map<string, AbortController>();
   private abortReasons = new Map<string, "cancelled" | "timeout" | "resume-stall">();
   private activeTransfers = new Map<string, { lastProgressAt: number; stallTimer: ReturnType<typeof setTimeout> | null }>();
-  private urls = new Map<string, { url: string; checksum: string }>();
+  private urls = new Map<string, VerifiedUrl>();
   private channel: BroadcastChannel | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private automaticAllowed: () => boolean = () => permitsAutomaticDownload();
@@ -288,12 +293,14 @@ export class OfflineDownloadEngine {
   }
 
   private async releasePendingDelays(owner: string, reclaimOrphanedLeases: boolean): Promise<boolean> {
+    const epoch = this.epoch;
     return downloadTransaction<boolean>(["queue"], "readwrite", (tx, done) => {
       const store = tx.objectStore("queue");
       const request = store.index("owner").openCursor(owner);
       let updated = false;
       done(false);
       request.onsuccess = () => {
+        if (epoch !== this.epoch || owner !== this.owner || isOffline()) return;
         const cursor = request.result;
         if (!cursor) { done(updated); return; }
         const job: DownloadJob = cursor.value;
@@ -338,7 +345,8 @@ export class OfflineDownloadEngine {
 
   async activate(owner: string | null, networkEnabled = true, broadcastIdentity = true): Promise<void> {
     if (this.owner === owner && this.networkEnabled === networkEnabled) return;
-    this.epoch++;
+    const epoch = ++this.epoch;
+    this.activationReady = false;
     for (const key of Array.from(this.controllers.keys())) {
       this.clearStallTimer(key);
       this.abortController(key, "cancelled");
@@ -362,10 +370,13 @@ export class OfflineDownloadEngine {
       };
     }
     if (broadcastIdentity && (networkEnabled || owner === null)) this.channel?.postMessage({ type: "owner-change", owner });
-    if (owner && networkEnabled && isAndroidTauriRuntime()) {
+    if (owner && networkEnabled && isAndroidTauriRuntime() && !isOffline()) {
       await this.releasePendingDelays(owner, true).catch(() => false);
     }
+    if (epoch !== this.epoch) return;
     await this.refresh();
+    if (epoch !== this.epoch) return;
+    this.activationReady = true;
     if (owner && isDesktopRuntime()) void finishDesktopRemovals(owner).catch(() => undefined);
     if (networkEnabled) this.kick();
   }
@@ -381,15 +392,15 @@ export class OfflineDownloadEngine {
     this.listeners.forEach((listener) => listener());
   }
   async refresh(): Promise<void> {
-    const owner = this.owner, refresh = ++this.refreshId;
+    const owner = this.owner, epoch = this.epoch, refresh = ++this.refreshId;
     if (!owner) { this.publish(EMPTY); return; }
     try {
       const [tracks, jobs, collections] = await Promise.all([
         listDownloads<OfflineManifest>("manifest", owner), listDownloads<DownloadJob>("queue", owner),
         listDownloads<OfflineCollection>("collections", owner),
       ]);
-      if (owner === this.owner && refresh === this.refreshId) this.publish({ tracks, jobs, collections, error: null });
-    } catch (error) { if (owner === this.owner && refresh === this.refreshId) this.publish({ ...this.snapshot, error: messageOf(error) }); }
+      if (epoch === this.epoch && refresh === this.refreshId) this.publish({ tracks, jobs, collections, error: null });
+    } catch (error) { if (epoch === this.epoch && refresh === this.refreshId) this.publish({ ...this.snapshot, error: messageOf(error) }); }
   }
   private async changed(trackId?: string, purged = false, removedTrackIds?: readonly string[]): Promise<void> {
     await this.refresh();
@@ -605,8 +616,8 @@ export class OfflineDownloadEngine {
     }
   }
 
-  async readVerifiedTrack(trackId: string): Promise<(OfflineManifest & { blob: Blob; trackId: string; size: number; artwork?: Blob }) | null> {
-    const owner = this.owner; if (!owner) return null;
+  async readVerifiedTrack(trackId: string): Promise<VerifiedTrack | null> {
+    const owner = this.owner, epoch = this.epoch; if (!owner) return null;
     const key = downloadKey(owner, trackId);
     const { manifest, media } = await downloadTransaction<{ manifest?: OfflineManifest; media?: MediaRecord }>(["manifest", "media"], "readonly", (tx, done) => {
       const result: { manifest?: OfflineManifest; media?: MediaRecord } = {};
@@ -616,8 +627,14 @@ export class OfflineDownloadEngine {
     });
     if (!manifest) return null;
     let blob = media?.blob;
-    if (media?.desktopFile) {
-      try { blob = await readDesktopOfflineFile(media.desktopFile, manifest.content_type) ?? undefined; }
+    const desktopFile = media?.desktopFile;
+    let desktopVersion: string | null = null;
+    if (desktopFile) {
+      try {
+        desktopVersion = await desktopOfflineFileVersion(desktopFile).catch(() => null);
+        blob = await readDesktopOfflineFile(desktopFile, manifest.content_type) ?? undefined;
+        if (desktopVersion && await desktopOfflineFileVersion(desktopFile).catch(() => null) !== desktopVersion) return null;
+      }
       catch { return null; } // The selected drive can be temporarily unavailable.
     }
     let status: OfflineManifest["status"] = "verified";
@@ -627,18 +644,22 @@ export class OfflineDownloadEngine {
         if (blob.size !== manifest.file_size || !blob.size || await checksumBlob(blob) !== manifest.checksum) status = "corrupt";
       } catch { status = "corrupt"; }
     }
-    if (owner !== this.owner) return null;
+    if (epoch !== this.epoch) return null;
     const latest = await readDownload<OfflineManifest>("manifest", key);
-    if (!latest || latest.checksum !== manifest.checksum || latest.downloaded_at !== manifest.downloaded_at) return null;
+    if (epoch !== this.epoch || !latest || latest.checksum !== manifest.checksum || latest.downloaded_at !== manifest.downloaded_at) return null;
     if (status !== manifest.status) {
       await downloadTransaction<void>(["manifest"], "readwrite", (tx) => {
         const store = tx.objectStore("manifest"), request = store.get(key);
-        request.onsuccess = () => { if (request.result?.checksum === manifest.checksum) store.put({ ...request.result, status }); };
+        request.onsuccess = () => {
+          if (epoch === this.epoch && request.result?.checksum === manifest.checksum &&
+              request.result.downloaded_at === manifest.downloaded_at) store.put({ ...request.result, status });
+        };
       });
+      if (epoch !== this.epoch) return null;
       await this.changed();
     }
-    if (status !== "verified" || !blob) return null;
-    return { ...manifest, status, blob, trackId, size: manifest.file_size, artwork: media?.artwork };
+    if (epoch !== this.epoch || status !== "verified" || !blob) return null;
+    return { ...manifest, status, blob, trackId, size: manifest.file_size, artwork: media?.artwork, desktopFile, desktopVersion };
   }
   async verifyIntegrity(): Promise<{ verified: number; damaged: number }> {
     const owner = this.requireOwner();
@@ -649,6 +670,20 @@ export class OfflineDownloadEngine {
       if (await this.readVerifiedTrack(track.track_id)) verified++; else damaged++;
     }
     await this.changed(); return { verified, damaged };
+  }
+
+  async readPlaybackArtwork(owner: string, trackId: string): Promise<Blob | undefined> {
+    if (owner !== this.owner) return undefined;
+    const epoch = this.epoch;
+    const media = await readDownload<MediaRecord>("media", downloadKey(owner, trackId));
+    return epoch === this.epoch ? media?.artwork : undefined;
+  }
+
+  async readVerifiedManifest(trackId: string): Promise<OfflineManifest | null> {
+    const owner = this.owner, epoch = this.epoch;
+    if (!owner) return null;
+    const manifest = await readDownload<OfflineManifest>("manifest", downloadKey(owner, trackId));
+    return epoch === this.epoch && manifest?.owner === owner && manifest.status === "verified" ? manifest : null;
   }
   private getVerifiedIndex(): TrackEquivalenceIndex<OfflineManifest> {
     if (this.verifiedIndexSnapshot !== this.snapshot) {
@@ -690,11 +725,34 @@ export class OfflineDownloadEngine {
     const resolvedId = this.resolveOfflineTrackId(trackOrId) ?? directId;
     if (!resolvedId) return null;
     const key = downloadKey(this.owner, resolvedId);
-    const record = await this.readVerifiedTrack(resolvedId);
-    if (!record) return null;
+    const epoch = this.epoch;
     let cached = this.urls.get(key);
-    if (cached && cached.checksum !== record.checksum) { URL.revokeObjectURL(cached.url); this.urls.delete(key); cached = undefined; }
-    if (!cached) { cached = { url: URL.createObjectURL(record.blob), checksum: record.checksum }; this.urls.set(key, cached); }
+    if (cached) {
+      const { desktopFile, desktopVersion } = cached;
+      const versionMatches = !desktopFile || Boolean(desktopVersion &&
+        await desktopOfflineFileVersion(desktopFile).catch(() => null) === desktopVersion);
+      const manifest = await readDownload<OfflineManifest>("manifest", key);
+      if (epoch !== this.epoch) return null;
+      if (versionMatches && this.urls.get(key) === cached && manifest?.status === "verified" &&
+          manifest.checksum === cached.checksum && manifest.file_size === cached.size &&
+          manifest.downloaded_at === cached.downloadedAt) return cached.url;
+      if (this.urls.get(key) === cached) {
+        URL.revokeObjectURL(cached.url);
+        this.urls.delete(key);
+      }
+    }
+    const record = await this.readVerifiedTrack(resolvedId);
+    if (!record || epoch !== this.epoch) return null;
+    cached = this.urls.get(key);
+    if (cached && (cached.checksum !== record.checksum || cached.downloadedAt !== record.downloaded_at ||
+        cached.desktopVersion !== record.desktopVersion)) {
+      URL.revokeObjectURL(cached.url); this.urls.delete(key); cached = undefined;
+    }
+    if (!cached) {
+      cached = { url: URL.createObjectURL(record.blob), checksum: record.checksum, downloadedAt: record.downloaded_at,
+        size: record.size, desktopFile: record.desktopFile, desktopVersion: record.desktopVersion };
+      this.urls.set(key, cached);
+    }
     return cached.url;
   }
   cachedPlaybackUrl(trackOrId: string | TrackLike): string | null {
@@ -705,13 +763,15 @@ export class OfflineDownloadEngine {
     const resolvedId = this.resolveOfflineTrackId(trackOrId) ?? directId;
     if (!resolvedId) return null;
     const key = downloadKey(this.owner, resolvedId), cached = this.urls.get(key);
-    return cached && this.snapshot.tracks.some((track) => track.key === key && track.status === "verified" && track.checksum === cached.checksum) ? cached.url : null;
+    return cached && !cached.desktopFile && this.snapshot.tracks.some((track) => track.key === key &&
+      track.status === "verified" && track.checksum === cached.checksum && track.downloaded_at === cached.downloadedAt &&
+      track.file_size === cached.size) ? cached.url : null;
   }
 
   /** One processor per instance; durable leases serialize processors across tabs and workers. */
   kick = (): void => {
     if (this.running) { this.wakeRequested = true; return; }
-    if (!this.owner || !this.networkEnabled || navigator.onLine === false) return;
+    if (!this.owner || !this.activationReady || !this.networkEnabled || navigator.onLine === false) return;
     this.running = this.processQueue().catch((error) => this.publish({ ...this.snapshot, error: messageOf(error) })).finally(() => {
       this.running = null;
       if (this.wakeRequested) { this.wakeRequested = false; this.kick(); }

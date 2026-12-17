@@ -12,7 +12,7 @@
 //!   requests (used by `GET /api/auth/session`).
 
 use axum::extract::FromRequestParts;
-use http::header::AUTHORIZATION;
+use http::{HeaderMap, header::AUTHORIZATION};
 use http::request::Parts;
 
 use crate::auth::sessions::{ SESSION_COOKIE, SessionUser, extract_session_cookie};
@@ -43,6 +43,15 @@ pub struct RequireAdmin {
 #[derive(Debug, Clone, Default)]
 pub struct OptionalUser(pub Option<AuthenticatedUser>);
 
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))?
+        .trim();
+    (!token.is_empty()).then_some(token)
+}
+
 async fn resolve_from_parts(
     parts: &Parts,
     state: &AppState,
@@ -65,32 +74,22 @@ async fn resolve_from_parts(
     }
 
     // 2. Fallback to `Authorization: Bearer <token>` (JWT claims or direct session token).
-    if let Some(auth_header) = parts
-        .headers
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        && let Some(raw_token) = auth_header
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_header.strip_prefix("bearer "))
-    {
-        let token = raw_token.trim();
-        if !token.is_empty() {
-            let candidate_sid = if let Ok(claims) = store.verify_jwt(token) {
-                claims.sid
-            } else {
-                token.to_owned()
-            };
+    if let Some(token) = extract_bearer_token(&parts.headers) {
+        let candidate_sid = if let Ok(claims) = store.verify_jwt(token) {
+            claims.sid
+        } else {
+            token.to_owned()
+        };
 
-            if let Some(user) = store
-                .get_session_user_by_id(&candidate_sid)
-                .await
-                .map_err(|err| ServerError::Internal(err.to_string()))?
-            {
-                return Ok(Some(AuthenticatedUser {
-                    user,
-                    session_id: candidate_sid,
-                }));
-            }
+        if let Some(user) = store
+            .get_session_user_by_id(&candidate_sid)
+            .await
+            .map_err(|err| ServerError::Internal(err.to_string()))?
+        {
+            return Ok(Some(AuthenticatedUser {
+                user,
+                session_id: candidate_sid,
+            }));
         }
     }
 

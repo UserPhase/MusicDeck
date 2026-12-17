@@ -119,6 +119,13 @@ async function attachJson(info: TestInfo, name: string, value: unknown) {
   await info.attach(name, { path: file, contentType: "application/json" });
 }
 
+async function expectOfflineShellReady(page: Page) {
+  await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller?.state), {
+    message: "The MusicDeck service worker should control the page before an offline reload",
+    timeout: 15_000,
+  }).toBe("activated");
+}
+
 test.describe("MusicDeck acceptance: complete user journeys", () => {
   test("Rust server serves an authenticated library and audio range", async ({ system, request }) => {
     const { app, nav } = system;
@@ -316,9 +323,9 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       await page.setViewportSize({ width: 1024, height: 900 });
       await expectShelfRow(discoverShelf);
       await expect.poll(() => discoverShelf.evaluate(row => row.scrollWidth > row.clientWidth)).toBe(true);
-      expect(await page.getByRole("main").evaluate(main => main.scrollWidth)).toBe(
-        await page.getByRole("main").evaluate(main => main.clientWidth),
-      );
+      await expect.poll(() => page.getByRole("main").evaluate(main => main.scrollWidth - main.clientWidth), {
+        message: "The resized main pane should have no horizontal overflow",
+      }).toBe(0);
     });
 
     test("Scenario 4: Secondary Provider Failure & Graceful Degradation", async ({ page, system }) => {
@@ -361,14 +368,30 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     await page.evaluate(() => {
       const events: unknown[] = [];
       (window as any).__recoveryEvents = events;
-      window.__acceptance.engine!.on("bufferStall", event => events.push({ type: "stall", ...event }));
-      window.__acceptance.engine!.on("streamRecovered", event => events.push({ type: "recovered", ...event }));
+      const engine = window.__acceptance.engine!;
+      engine.on("bufferStall", event => events.push({ type: "stall", ...event }));
+      engine.on("streamRecovered", event => events.push({ type: "recovered", ...event }));
+      engine.on("recoveryFailed", event => events.push({ type: "failed", ...event }));
+      for (const deck of document.querySelectorAll<HTMLAudioElement>("[data-audio-decks] audio")) {
+        for (const type of ["seeking", "waiting", "stalled", "pause", "error"]) {
+          deck.addEventListener(type, () => events.push({
+            type: `media:${type}`, position: deck.currentTime, ready: deck.readyState, error: deck.error?.code,
+          }));
+        }
+      }
     });
     await context.setOffline(true);
     nav.disconnectStreams();
     // Seek beyond the received 10 s buffer to make the loss observable immediately.
     await page.evaluate(() => window.__acceptance.engine!.seek(30));
-    await expect.poll(() => page.evaluate(() => document.querySelector<HTMLAudioElement>("[data-audio-decks] audio[src^='blob:']")?.src ?? ""), { timeout: 30_000 }).toMatch(/^blob:/);
+    try {
+      await expect.poll(() => page.evaluate(() => document.querySelector<HTMLAudioElement>("[data-audio-decks] audio[src^='blob:']")?.src ?? ""), { timeout: 30_000 }).toMatch(/^blob:/);
+    } catch (error) {
+      await attachJson(info, "offline-recovery-failure", await page.evaluate(() => ({
+        player: window.__acceptance.engine?.getSnapshot(), events: (window as any).__recoveryEvents,
+      })));
+      throw error;
+    }
     await expect.poll(() => page.evaluate(() => window.__acceptance.player.currentTime), { timeout: 30_000 }).toBeGreaterThan(30.25);
     expect(await page.evaluate(() => navigator.onLine)).toBe(false);
     const events = await page.evaluate(() => (window as any).__recoveryEvents as Array<{ type: string; attempts?: number; position: number; restartedFromBeginning?: boolean }>);
@@ -380,7 +403,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     await context.setOffline(false);
     nav.setStreamMode("normal");
     await page.goto(`${app.url}/downloads`);
-    await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+    await expectOfflineShellReady(page);
     await expect(page.getByRole("heading", { name: "Downloads", exact: true })).toBeVisible();
     await context.setOffline(true);
     await page.reload();
@@ -692,7 +715,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       await page.getByRole("button", { name: /Show full queue/ }).click();
       expect(await page.locator('.queue-sidebar-track[role="listitem"]').count()).toBeLessThan(60);
       await page.screenshot({ path: info.outputPath("queue-manager-desktop.png") });
-      await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+      await expectOfflineShellReady(page);
       await desktop.context.setOffline(true); await page.reload();
       await page.waitForFunction(() => window.__acceptance?.player.queue.length === 5000);
       expect(await page.evaluate(() => ({ index: window.__acceptance.player.queueIndex, position: window.__acceptance.player.currentTime, playing: window.__acceptance.player.isPlaying }))).toEqual({ index: expected.index, position: expected.position, playing: false });
@@ -778,6 +801,9 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       await page.getByRole("button", { name: "Search this playlist", exact: true }).click();
       await page.getByRole("searchbox", { name: "Search this playlist" }).fill(tracks[1].title);
       await page.getByRole("heading", { name: "Daily Rotation", exact: true }).locator("..").getByText("PLAYLIST", { exact: true }).click();
+      await expect(page.getByRole("searchbox", { name: "Search this playlist" })).toHaveValue(tracks[1].title);
+      await expect(grid.locator('.track[role="row"]')).toHaveCount(1);
+      await page.getByRole("searchbox", { name: "Search this playlist" }).press("Escape");
       await expect(page.getByRole("searchbox", { name: "Search this playlist" })).toHaveCount(0);
       await expect(grid.locator('.track[role="row"]')).toHaveCount(3);
     });
@@ -885,9 +911,9 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     expect(candidates.tracks.some(track => track.id === tracks[2].id)).toBe(false);
     await page.locator("main").evaluate(element => element.scrollTo(0, 0));
     await page.screenshot({ path: info.outputPath("taste-profile-desktop.png"), animations: "disabled" });
-    const tasteView = page.getByRole("region", { name: "Taste and feedback manager" });
+    const tasteView = page.locator(".taste-profile-page");
     const horizontalOverflow = () => tasteView.evaluate(element => element.scrollWidth - element.clientWidth);
-    await expect(tasteView.getByText(longArtistCredit, { exact: true })).toBeVisible();
+    await expect(tasteView.getByRole("region", { name: "Excluded from Taste" }).getByText(longArtistCredit, { exact: true })).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
     // The shell switches to its mobile layout through a JS media query, so wait
     // for that re-render before measuring; otherwise a slow runner measures the
@@ -1202,15 +1228,18 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
         await expect(page.getByRole("table", { name: "Tracks", exact: true })).toBeVisible();
         await expect.poll(() => page.evaluate(() => ({ window: window.scrollY, containers: [...document.querySelectorAll<HTMLElement>(".app-main,.main-content,main")].map(el => el.scrollTop) }))).toEqual(scrollBefore);
         const titles = page.locator('.track[role="row"] .track-title-text');
-        const visibleTitle = await titles.evaluateAll(elements => elements.findIndex(element => {
+        const expectedMediaTitle = await titles.evaluateAll(elements => elements.find(element => {
           const bounds = element.getBoundingClientRect();
           return bounds.top > 160 && bounds.bottom < Math.min(550, innerHeight - 160);
-        }));
-        expect(visibleTitle).toBeGreaterThanOrEqual(0);
-        await tap(titles.nth(visibleTitle));
+        })?.textContent?.trim() ?? "");
+        expect(expectedMediaTitle, "A track title is inside the mobile viewport").not.toBe("");
+        // A virtual row index can refer to a different track after scrolling settles.
+        const trackTitle = titles.and(page.getByText(expectedMediaTitle, { exact: true }));
+        await tap(trackTitle);
         await expect.poll(() => page.evaluate(() => window.__acceptance.player.isPlaying)).toBe(true);
         const miniPlayer = page.getByRole("contentinfo", { name: "Mini player" });
         const openPlayer = miniPlayer.getByRole("button", { name: /^Open Now Playing/ });
+        await expect(openPlayer).toHaveAccessibleName(`Open Now Playing: ${expectedMediaTitle}`);
         await tap(openPlayer);
         const nowPlaying = page.getByRole("dialog", { name: "Now Playing", exact: true });
         await expect(nowPlaying.getByRole("button", { name: "Close Now Playing" })).toBeFocused();
@@ -1226,6 +1255,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
         await page.keyboard.press("Escape");
         await expect(openPlayer).toBeFocused();
         await expect(miniPlayer.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+        await expect.poll(() => page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe(expectedMediaTitle);
         const before = await page.evaluate(() => window.__acceptance.player.currentTime);
         // Browser tab backgrounding exercises visibility/media-session integration;
         // it cannot certify iOS/Android OS process suspension or lock-screen hardware.
@@ -1237,7 +1267,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
         await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
         await expect.poll(() => page.evaluate(() => window.__acceptance.player.currentTime)).toBeGreaterThan(before + 0.5);
         expect(await page.evaluate(() => navigator.mediaSession.playbackState)).toBe("playing");
-        expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBeTruthy();
+        expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe(expectedMediaTitle);
         await attachJson(info, "background-media-session", await page.evaluate(() => ({ visibility: document.visibilityState, playbackState: navigator.mediaSession.playbackState, title: navigator.mediaSession.metadata?.title, position: window.__acceptance.player.currentTime })));
         await foreground.close(); await page.bringToFront();
         await page.screenshot({ path: info.outputPath("mobile-selection-390.png") });

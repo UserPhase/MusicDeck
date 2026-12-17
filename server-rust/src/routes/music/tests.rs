@@ -1004,6 +1004,274 @@ fn set_catalog_fixture(
 }
 
 #[tokio::test]
+async fn favorite_tracks_report_provider_outages_and_recover_without_losing_favorites() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (db, state, session) = playback_state(true).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+         VALUES ('other', 'other', 'unused', 'Other', 'user', '2026-01-01', '2026-01-01')",
+    )
+    .execute(db.inner())
+    .await
+    .unwrap();
+    let other_session = state
+        .session_store()
+        .unwrap()
+        .create_session("other", true)
+        .await
+        .unwrap();
+
+    let offline = Arc::new(AtomicBool::new(true));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", upstream_listener.local_addr().unwrap());
+    let upstream = Router::new()
+        .route(
+            "/rest/getSong.view",
+            get(|State(offline): State<Arc<AtomicBool>>| async move {
+                if offline.load(Ordering::Acquire) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Json(json!({ "subsonic-response": {
+                "status": "ok",
+                "song": { "id": "nav-song", "title": "Nav Track", "artist": "Fixture Artist" },
+            } }))
+                .into_response()
+            }),
+        )
+        .with_state(offline.clone());
+    let server =
+        tokio::spawn(async move { axum::serve(upstream_listener, upstream).await.unwrap() });
+
+    let healthy_track = catalog_test_track("healthy-song", "Healthy Track");
+    state.providers().replace_all(vec![
+        RegisteredProvider {
+            connection_id: "nav".into(),
+            provider_type: "navidrome".into(),
+            name: "Navidrome".into(),
+            enabled: true,
+            provider: Arc::new(
+                NavidromeClient::new(NavidromeConfig {
+                    url,
+                    username: "fixture".into(),
+                    password: "fixture".into(),
+                })
+                .unwrap(),
+            ),
+        },
+        media_fixture::catalog_provider(
+            "healthy",
+            Arc::new(std::sync::RwLock::new(media_fixture::CatalogFixture {
+                tracks: vec![healthy_track.clone()],
+                albums: vec![],
+            })),
+        ),
+    ]);
+    let (catalog, _, _) = build_catalog_and_resolver(&state).unwrap();
+    let nav_id = catalog
+        .stamp_track(catalog_test_track("nav-song", "Nav Track"), "nav")
+        .await
+        .unwrap()
+        .item
+        .id;
+    let healthy_id = catalog
+        .stamp_track(healthy_track, "healthy")
+        .await
+        .unwrap()
+        .item
+        .id;
+    set_track_favorite(&db, "listener", &nav_id, true)
+        .await
+        .unwrap();
+
+    let favorites = "/api/favorites/tracks";
+    let (status, response) =
+        json_response(request(&state, &session, "GET", favorites, None).await).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    assert_eq!(
+        list_favorite_track_ids(&db, "listener").await.unwrap(),
+        [nav_id.clone()]
+    );
+    assert_eq!(
+        json_response(request(&state, &other_session.id, "GET", favorites, None).await).await,
+        (StatusCode::OK, json!({ "tracks": [] })),
+    );
+
+    set_track_favorite(&db, "listener", &healthy_id, true)
+        .await
+        .unwrap();
+    let (status, partial) =
+        json_response(request(&state, &session, "GET", favorites, None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(partial["degraded"], true);
+    assert_eq!(partial["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["tracks"][0]["id"], healthy_id);
+
+    offline.store(false, Ordering::Release);
+    let (status, recovered) =
+        json_response(request(&state, &session, "GET", favorites, None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(recovered.get("degraded").is_none());
+    let ids = recovered["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| track["id"].as_str().unwrap())
+        .collect::<HashSet<_>>();
+    assert_eq!(ids, HashSet::from([nav_id.as_str(), healthy_id.as_str()]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn saved_discoveries_use_library_recording_matches() {
+    let (_, state, session) = playback_state(true).await;
+    set_catalog_fixture(
+        &state,
+        vec![catalog_test_track("studio-song", "Fixture Song")],
+        vec![],
+    );
+    let (status, matches) = json_response(request(
+        &state, &session, "POST", "/api/library/matches", Some(&json!({
+            "items": [
+                { "id": "external_deezer_track_123", "type": "track", "title": "Fixture Song",
+                  "artist": "Fixture Artist", "durationSeconds": 180 },
+                { "id": "external_deezer_track_456", "type": "track", "title": "Fixture Song (Live)",
+                  "artist": "Fixture Artist", "durationSeconds": 180 }
+            ]
+        })),
+    ).await).await;
+    assert_eq!(status, StatusCode::OK, "{matches}");
+    assert_eq!(matches["matches"][0]["inLibrary"], true);
+    assert_eq!(matches["matches"][1]["inLibrary"], false);
+
+    for (id, title) in [("123", "Fixture Song"), ("456", "Fixture Song (Live)")] {
+        let response = request(
+            &state,
+            &session,
+            "POST",
+            "/api/v1/discoveries/save",
+            Some(&json!({
+                "provider": "deezer", "external_id": id, "type": "track", "title": title,
+                "artist": "Fixture Artist", "metadata": { "durationSeconds": 180 }
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let (status, body) =
+        json_response(request(&state, &session, "GET", "/api/v1/discoveries/saved", None).await)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["discoveries"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, expected) in [("123", true), ("456", false)] {
+        let row = rows.iter().find(|row| row["external_id"] == id).unwrap();
+        assert_eq!(row["inLibrary"], expected);
+        assert_eq!(row["status"], "IDLE");
+    }
+}
+
+fn assert_sanitized_storage_error(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["code"], "INTERNAL_SERVER_ERROR");
+    assert_eq!(
+        body["error"]["message"],
+        "An unexpected internal server error occurred"
+    );
+}
+
+#[tokio::test]
+async fn bookmark_write_failure_is_sanitized_and_retriable() {
+    let (db, state, session) = playback_state(true).await;
+    let path = "/api/v1/discoveries/save";
+    let input = json!({
+        "provider": "deezer", "external_id": "123", "type": "track",
+        "title": "Fixture Song", "artist": "Fixture Artist"
+    });
+    sqlx::query(
+        "CREATE TRIGGER reject_bookmark BEFORE INSERT ON saved_discoveries
+                 BEGIN SELECT RAISE(ABORT, 'fixture bookmark storage detail'); END",
+    )
+    .execute(db.inner())
+    .await
+    .unwrap();
+    let (status, body) =
+        json_response(request(&state, &session, "POST", path, Some(&input)).await).await;
+    assert_sanitized_storage_error(status, &body);
+    assert!(body.get("discovery").is_none());
+    sqlx::query("DROP TRIGGER reject_bookmark")
+        .execute(db.inner())
+        .await
+        .unwrap();
+
+    let (status, created) =
+        json_response(request(&state, &session, "POST", path, Some(&input)).await).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mut invalid = input;
+    invalid["title"] = json!("");
+    let (status, body) =
+        json_response(request(&state, &session, "POST", path, Some(&invalid)).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "VALIDATION_ERROR");
+}
+
+#[tokio::test]
+async fn saved_filter_write_failure_returns_error_without_generated_id() {
+    let (db, state, session) = playback_state(true).await;
+    let path = "/api/library/saved-filters";
+    let input = json!({ "name": "Fixture filter", "filters": [] });
+    sqlx::query(
+        "CREATE TRIGGER reject_filter BEFORE INSERT ON saved_filters
+                 BEGIN SELECT RAISE(ABORT, 'fixture filter storage detail'); END",
+    )
+    .execute(db.inner())
+    .await
+    .unwrap();
+    let (status, body) =
+        json_response(request(&state, &session, "POST", path, Some(&input)).await).await;
+    assert_sanitized_storage_error(status, &body);
+    assert!(body.get("filter").is_none());
+    let (status, body) = json_response(request(&state, &session, "GET", path, None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["filters"], json!([]));
+
+    sqlx::query("DROP TRIGGER reject_filter")
+        .execute(db.inner())
+        .await
+        .unwrap();
+    let (status, created) =
+        json_response(request(&state, &session, "POST", path, Some(&input)).await).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created["filter"]["id"].is_string());
+}
+
+#[tokio::test]
+async fn saved_filter_read_failure_returns_error_instead_of_empty_list() {
+    let (db, state, session) = playback_state(true).await;
+    let path = "/api/library/saved-filters";
+    let input = json!({ "name": "Fixture filter", "filters": [] });
+    let (status, created) =
+        json_response(request(&state, &session, "POST", path, Some(&input)).await).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    sqlx::query("ALTER TABLE saved_filters RENAME TO unavailable_filters")
+        .execute(db.inner())
+        .await
+        .unwrap();
+    let (status, body) = json_response(request(&state, &session, "GET", path, None).await).await;
+    assert_sanitized_storage_error(status, &body);
+    assert!(body.get("filters").is_none());
+
+    sqlx::query("ALTER TABLE unavailable_filters RENAME TO saved_filters")
+        .execute(db.inner())
+        .await
+        .unwrap();
+    let (status, body) = json_response(request(&state, &session, "GET", path, None).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["filters"], json!([created["filter"]]));
+}
+
+#[tokio::test]
 async fn playlist_recommendations_use_the_playlist_seeds_and_permissions() {
     let (db, state, session) = playback_state(true).await;
     let mut seed = catalog_test_track("seed", "Seed");
@@ -1618,6 +1886,65 @@ async fn library_track_filters_apply_before_paging_and_revisions_are_user_scoped
 }
 
 #[tokio::test]
+async fn artist_browse_pages_search_and_sort_a_shared_catalog_window() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_, state, session) = playback_state(true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = NavidromeClient::new(NavidromeConfig {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        username: "fixture".into(),
+        password: "fixture".into(),
+    }).unwrap();
+    state.providers().replace_all(vec![RegisteredProvider {
+        connection_id: "navidrome".into(),
+        provider_type: "navidrome".into(),
+        name: "Fixture".into(),
+        enabled: true,
+        provider: Arc::new(provider),
+    }]);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fixture_reads = reads.clone();
+    let upstream = tokio::spawn(async move {
+        let router = Router::new().route("/rest/getArtists.view", get(move || {
+            let reads = fixture_reads.clone();
+            async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"subsonic-response": {"status": "ok", "artists": {"index": [{"artist": [
+                    {"id": "10", "name": "Artíst 10", "albumCount": 3},
+                    {"id": "2", "name": "Artist 2", "albumCount": 2},
+                    {"id": "other", "name": "Other", "albumCount": 8}
+                ]}]}}}))
+            }
+        }));
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    for (offset, name) in [(0, "Artist 2"), (1, "Artíst 10")] {
+        let path = format!("/api/artists?offset={offset}&limit=1&q=artist&sort=az");
+        let (status, page) = json_response(request(&state, &session, "GET", &path, None).await).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["artists"].as_array().unwrap().len(), 1);
+        assert_eq!(page["artists"][0]["name"], name);
+        assert!(page["revision"].is_string());
+    }
+    let (status, most) = json_response(request(&state, &session, "GET", "/api/artists?limit=1&sort=most", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(most["total"], 3);
+    assert_eq!(most["artists"][0]["name"], "Other");
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    let (status, full) = json_response(request(&state, &session, "GET", "/api/artists", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full.as_object().unwrap().len(), 2);
+    assert_eq!(full["artists"].as_array().unwrap().len(), 3);
+    assert_eq!(full["artists"][0]["name"], "Artíst 10");
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn album_window_follows_navidrome_and_jellyfin_provider_pagination() {
     let (_, state, session) = playback_state(true).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1971,23 +2298,33 @@ async fn similar_mix_save_rolls_back_partial_writes_and_reads_back_in_order() {
 }
 
 #[tokio::test]
-async fn library_search_returns_tracks_from_navidrome_and_jellyfin() {
+async fn library_search_preserves_results_and_reports_partial_provider_outage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let (db, state, session) = playback_state(true).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let navidrome_unavailable = Arc::new(AtomicBool::new(false));
+    let navidrome_status = navidrome_unavailable.clone();
     let router = Router::new()
         .route(
             "/rest/search3.view",
-            get(|Query(params): Query<HashMap<String, String>>| async move {
-                assert_eq!(params["query"], "Fixture Track");
-                assert_eq!(params["artistCount"], "20");
-                assert_eq!(params["albumCount"], "20");
-                assert_ne!(params["songCount"], "0");
-                Json(json!({
-                    "subsonic-response": { "status": "ok", "searchResult3": {
-                        "song": [{ "id": "navidrome-track", "title": "Fixture Track" }]
-                    }}
-                }))
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let unavailable = navidrome_status.load(Ordering::Acquire);
+                async move {
+                    if unavailable {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    assert_eq!(params["query"], "Fixture Track");
+                    assert_eq!(params["artistCount"], "20");
+                    assert_eq!(params["albumCount"], "20");
+                    assert_ne!(params["songCount"], "0");
+                    Ok(Json(json!({
+                        "subsonic-response": { "status": "ok", "searchResult3": {
+                            "song": [{ "id": "navidrome-track", "title": "Fixture Track" }]
+                        }}
+                    })))
+                }
             }),
         )
         .route(
@@ -2029,6 +2366,14 @@ async fn library_search_returns_tracks_from_navidrome_and_jellyfin() {
             ),
         ),
     ];
+    let path = "/api/search?q=Fixture%20Track&types=track&mode=library&phase=local";
+    let search = || async {
+        let (status, body) =
+            json_response(request(&state, &session, "GET", path, None).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let mut registered = Vec::new();
     for (kind, provider) in providers {
         sqlx::query(
             "INSERT INTO backend_connections (id, type, name, config_json, enabled, created_at, updated_at)
@@ -2039,24 +2384,37 @@ async fn library_search_returns_tracks_from_navidrome_and_jellyfin() {
         .execute(db.inner())
         .await
         .unwrap();
-        state.providers().replace_all(vec![RegisteredProvider {
+        let provider = RegisteredProvider {
             connection_id: kind.into(),
             provider_type: kind.into(),
             name: "Fixture".into(),
             enabled: true,
             provider,
-        }]);
+        };
+        state.providers().replace_all(vec![provider.clone()]);
+        registered.push(provider);
 
-        let path = "/api/search?q=Fixture%20Track&types=track&mode=library&phase=local";
-        let (status, body) =
-            json_response(request(&state, &session, "GET", path, None).await).await;
-        assert_eq!(status, StatusCode::OK);
+        let body = search().await;
         assert_eq!(body["degraded"], false, "{kind}: {body}");
         assert_eq!(
             body["tracks"][0]["title"], "Fixture Track",
             "{kind}: {body}"
         );
     }
+
+    state.providers().replace_all(registered);
+    navidrome_unavailable.store(true, Ordering::Release);
+    let partial = search().await;
+    assert_eq!(partial["degraded"], true, "{partial}");
+    assert_eq!(partial["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["tracks"][0]["title"], "Fixture Track");
+    assert_eq!(
+        partial["results"]["track"][0]["availability"]["connectionId"],
+        "jellyfin"
+    );
+
+    navidrome_unavailable.store(false, Ordering::Release);
+    assert_eq!(search().await["degraded"], false);
     upstream.abort();
 }
 

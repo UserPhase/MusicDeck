@@ -11,7 +11,6 @@
 //! - `GET /api/v1/playlists/import-spotify/:job_id`
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::time::Duration;
 
 use crate::error::ApiJson;
@@ -23,15 +22,13 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
 use crate::acquisition::{
     AcquisitionCreateOptions, AcquisitionJobError, AcquisitionJobStatus, ImportJob,
     PlaylistImportTimeout, parse_spotify_playlist_url,
 };
-use crate::auth::AuthenticatedUser;
+use crate::auth::{AuthenticatedUser, SessionStreamGuard, events::guarded_event_stream};
 use crate::error::ServerError;
 
 #[derive(Debug, Deserialize)]
@@ -231,28 +228,31 @@ async fn stream_acquisition_events_handler(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
 ) -> Response {
-    let is_admin = auth.user.is_admin();
-    let user_id = auth.user.id.clone();
+    let Some(store) = state.session_store().cloned() else {
+        return ServerError::ServiceUnavailable("Session store unavailable".into()).into_response();
+    };
+    let guard = SessionStreamGuard::new(store, auth.session_id, false);
 
     let connected_event = Event::default()
         .event("connected")
         .data(json!({ "connected": true }).to_string());
 
-    let rx = state.acquisitions().subscribe();
-    let live_stream = BroadcastStream::new(rx).filter_map(move |res| {
-        let ev = res.ok()?;
-        if !is_admin && ev.job.user_id != user_id {
-            return None;
-        }
-        let sse = Event::default()
-            .event(ev.event)
-            .data(serde_json::to_string(&ev.job).unwrap_or_else(|_| String::from("{}")));
-        Some(Ok::<Event, Infallible>(sse))
-    });
+    let stream = guarded_event_stream(
+        guard,
+        connected_event,
+        state.acquisitions().subscribe(),
+        |user, ev| {
+            if !user.is_admin() && ev.job.user_id != user.id {
+                return None;
+            }
+            let sse = Event::default()
+                .event(ev.event)
+                .data(serde_json::to_string(&ev.job).unwrap_or_else(|_| String::from("{}")));
+            Some(sse)
+        },
+    );
 
-    let combined = tokio_stream::once(Ok::<Event, Infallible>(connected_event)).chain(live_stream);
-
-    Sse::new(combined)
+    Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(25)))
         .into_response()
 }
@@ -382,6 +382,7 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
+    use http_body_util::BodyExt;
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -391,6 +392,121 @@ mod tests {
     use crate::tasks::{TaskDefinition, TaskError, TaskRunContext, TaskType};
 
     struct FakeDownloader;
+
+    async fn next_event(body: &mut Body) -> Option<String> {
+        let timeout = Duration::from_millis(crate::auth::STREAM_AUTH_CHECK_MS)
+            + Duration::from_secs(3);
+        tokio::time::timeout(timeout, body.frame())
+            .await
+            .expect("acquisition event stream stalled")
+            .map(|frame| String::from_utf8(frame.unwrap().into_data().unwrap().to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn acquisition_feed_narrows_after_demotion_and_closes_on_logout_or_expiry() {
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO roles VALUES ('admin','Admin'), ('user','Listener');
+             INSERT INTO users (id,username,password_hash,display_name,role,created_at,updated_at)
+             VALUES ('alice','alice','unused','Alice','admin','now','now'),
+                    ('bob','bob','unused','Bob','admin','now','now');",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let state = AppState::with_database_dispatch(AppConfig::default(), pool.clone(), false)
+            .await
+            .unwrap();
+        state.tasks().initialize_tables().await;
+        let sessions = state.session_store().unwrap();
+        let alice = sessions.create_session("alice", false).await.unwrap();
+        let bob = sessions.create_session("bob", false).await.unwrap();
+        let router = acquisition_routes().with_state(state.clone());
+        let connect = |session_id: &str| {
+            router.clone().oneshot(
+                Request::get("/api/acquisitions/events")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let response = connect(&alice.id).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut feed = response.into_body();
+        assert!(
+            next_event(&mut feed)
+                .await
+                .unwrap()
+                .contains("event: connected")
+        );
+
+        let start =
+            |session_id: &str, suffix: &str| {
+                router.clone().oneshot(
+                Request::post("/api/acquisitions")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session_id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({
+                        "spotifyTrackUrl": format!("https://open.spotify.com/track/{suffix}")
+                    }).to_string()))
+                    .unwrap(),
+            )
+            };
+        assert_eq!(
+            start(&bob.id, "before123").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(
+            next_event(&mut feed)
+                .await
+                .unwrap()
+                .contains(r#""userId":"bob""#)
+        );
+
+        sqlx::query(
+            "UPDATE users SET role = 'user', external_playback_enabled = 1 WHERE id = 'alice'",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        sessions
+            .events()
+            .publish(crate::auth::events::SessionEvent::UserUpdated {
+                user_id: "alice".into(),
+            });
+        assert_eq!(
+            start(&bob.id, "hidden456").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            start(&alice.id, "own789").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(
+            next_event(&mut feed)
+                .await
+                .unwrap()
+                .contains(r#""userId":"alice""#)
+        );
+
+        sessions.delete_session(Some(&alice.id)).await.unwrap();
+        assert!(next_event(&mut feed).await.is_none());
+
+        let expiring = sessions.create_session("alice", false).await.unwrap();
+        let response = connect(&expiring.id).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut idle_feed = response.into_body();
+        assert!(next_event(&mut idle_feed).await.unwrap().contains("event: connected"));
+        // Expiry need not publish a session event or coincide with a job update.
+        sqlx::query("UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+            .bind(&expiring.id)
+            .execute(pool.inner())
+            .await
+            .unwrap();
+        assert!(next_event(&mut idle_feed).await.is_none());
+        state.tasks().close();
+    }
 
     #[tokio::test]
     async fn shared_capacity_and_playlist_cancellation_are_enforced_over_http() {

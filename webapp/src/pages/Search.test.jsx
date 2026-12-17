@@ -3,13 +3,13 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter } from "react-router-dom";
 
 import Search from "./Search";
-import { searchNavidrome, startRadio } from "../api/musicdeck";
+import { getCoverUrl, searchNavidrome, startRadio } from "../api/musicdeck";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 
 jest.mock("../hooks/useMediaQuery", () => ({ useMediaQuery: jest.fn(() => false) }));
 
 jest.mock("../api/musicdeck", () => ({
-  getCoverUrl: (id) => (id ? `/api/artwork/${id.startsWith("extart_") ? "external/" : ""}${id}` : null),
+  getCoverUrl: jest.fn(),
   getArtistPortrait: async () => null,
   getMusicBrainzArtistPortrait: async () => null,
   getUserSettings: jest.fn(async () => []),
@@ -47,12 +47,28 @@ function renderSearch(query = "love") {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  getCoverUrl.mockImplementation((id, size) => {
+    if (!id) return null;
+    if (id.startsWith("extart_")) return `/api/artwork/external/${id}`;
+    return `/api/artwork/${id}${size ? `?size=${size}` : ""}`;
+  });
 });
 
 test("uses shared empty state for an empty query", () => {
   renderSearch("");
 
   expect(screen.getByText(/search for an artist, album or song/i)).toHaveClass("library-empty");
+});
+
+test("requests a sized album cover in desktop search", async () => {
+  searchNavidrome.mockResolvedValue({ results: { album: [{ id: "album-1", title: "Discovery", coverArt: "album-cover" }] } });
+  renderSearch();
+
+  const cover = await screen.findByRole("img", { name: "Discovery cover" });
+  expect(getCoverUrl).toHaveBeenCalledWith("album-cover", 300);
+  expect(cover).toHaveAttribute("src", "/api/artwork/album-cover?size=300");
+  expect(cover).toHaveAttribute("loading", "lazy");
+  expect(cover).toHaveAttribute("decoding", "async");
 });
 
 test("submits and clears queries from the mobile search page", async () => {

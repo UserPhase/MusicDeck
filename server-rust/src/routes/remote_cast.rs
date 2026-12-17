@@ -4,12 +4,13 @@
 //! and `server/src/routes/cast.ts`.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::error::ApiJson;
-use axum::{Extension, Json};
 use axum::Router;
+use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::header::{
@@ -19,21 +20,28 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Json};
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::Deserialize;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::auth::{AuthenticatedUser, extract_session_cookie};
-use crate::cast::{CastError, CastTicketRequest};
+use crate::auth::events::SessionStreamWatch;
+use crate::auth::{AuthenticatedUser, SessionStreamGuard, extract_session_cookie};
+use crate::cast::{CastError, CastLease, CastReceiverConnectionGuard, CastTicketRequest};
 use crate::catalog::{LibraryItemType, LibraryService, SourceResolver};
 use crate::config::AppConfig;
 use crate::error::{ApiErrorBody, ApiErrorEnvelope, ServerError};
 use crate::remote::{
-    REGISTRATION_TIMEOUT_MS, REMOTE_WS_PATH, RemoteClientMessage, RemoteControlHub, RemoteSocketState,
+    REGISTRATION_TIMEOUT_MS, REMOTE_WS_PATH, RemoteClientMessage, RemoteControlHub,
+    RemoteSocketState,
 };
-use crate::services::privacy::{PrivacyCategory, PrivacyError};
+use crate::services::privacy::{PrivacyBlockCode, PrivacyCategory, PrivacyError};
 use crate::state::AppState;
 use crate::streaming::{proxy_upstream_stream, send_error_response};
+use crate::tasks::manager::MediaStreamGuard;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -485,11 +493,13 @@ async fn create_cast_ticket_handler(
     auth: AuthenticatedUser,
     payload_res: Result<ApiJson<CastTicketRequest>, crate::error::ApiJsonRejection>,
 ) -> Response {
-    if let Err(PrivacyError::Blocked(code)) =
-        state.privacy().assert_external_allowed(PrivacyCategory::External)
-    {
-        return send_error_response(StatusCode::FORBIDDEN, code.message(), code.as_str());
-    }
+    let privacy_permit = match state.privacy().outbound_permit(PrivacyCategory::External) {
+        Ok(permit) => permit,
+        Err(PrivacyError::Blocked(code)) => {
+            return cast_privacy_response(code, false);
+        }
+        Err(error) => return ServerError::Internal(error.to_string()).into_response(),
+    };
 
     let ApiJson(req_body) = match payload_res {
         Ok(body) => body,
@@ -529,6 +539,7 @@ async fn create_cast_ticket_handler(
         &req_body,
         source_meta.as_ref(),
         now_ms,
+        &privacy_permit,
     ) {
         Ok(ticket) => {
             let mut res = Json(ticket).into_response();
@@ -538,6 +549,7 @@ async fn create_cast_ticket_handler(
             );
             res
         }
+        Err(_) if privacy_permit.is_cancelled() => cast_revoked_response(&state, false),
         Err(err) => map_cast_error(err, false),
     }
 }
@@ -569,19 +581,127 @@ async fn cast_stream_options_handler() -> Response {
     res
 }
 
+fn cast_privacy_response(code: PrivacyBlockCode, include_cast_cors: bool) -> Response {
+    let mut res = send_error_response(StatusCode::FORBIDDEN, code.message(), code.as_str());
+    if include_cast_cors {
+        apply_cast_cors_headers(res.headers_mut());
+    }
+    res
+}
+
+fn cast_revoked_response(state: &AppState, include_cast_cors: bool) -> Response {
+    if let Err(PrivacyError::Blocked(code)) = state
+        .privacy()
+        .assert_external_allowed(PrivacyCategory::External)
+    {
+        return cast_privacy_response(code, include_cast_cors);
+    }
+
+    map_cast_error(
+        CastError::Unauthorized(String::from("Cast stream ticket expired or revoked")),
+        include_cast_cors,
+    )
+}
+
+struct CastStreamAuthorization {
+    session: SessionStreamGuard,
+    watch: SessionStreamWatch,
+    user_id: String,
+    revocation: CancellationToken,
+    deadline: Instant,
+}
+
+impl CastStreamAuthorization {
+    fn new(session: SessionStreamGuard, lease: &CastLease, now_ms: i64) -> Self {
+        let watch = session.watch();
+        let remaining_ms =
+            u64::try_from(lease.expires_at_ms.saturating_sub(now_ms)).unwrap_or_default();
+        Self {
+            session,
+            watch,
+            user_id: lease.user_id.clone(),
+            revocation: lease.revocation.clone(),
+            deadline: Instant::now() + Duration::from_millis(remaining_ms),
+        }
+    }
+
+    async fn revalidate(&self) -> bool {
+        let active = tokio::select! {
+            biased;
+            () = wait_for_cast_revocation(&self.revocation, self.deadline) => false,
+            user = self.session.current_user() => user.is_some_and(|user| user.id == self.user_id),
+        };
+        if !active {
+            self.revocation.cancel();
+        }
+        active
+    }
+
+    async fn allow<F: Future>(&mut self, work: F) -> Option<F::Output> {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_for_cast_revocation(&self.revocation, self.deadline) => return None,
+                () = self.watch.changed() => {
+                    if !self.revalidate().await {
+                        return None;
+                    }
+                }
+                result = &mut work => return Some(result),
+            }
+        }
+    }
+}
+
+async fn wait_for_cast_revocation(revocation: &CancellationToken, deadline: Instant) {
+    tokio::select! {
+        () = revocation.cancelled() => {}
+        () = tokio::time::sleep_until(deadline) => revocation.cancel(),
+    }
+}
+
+fn guard_cast_response(
+    response: Response,
+    authorization: CastStreamAuthorization,
+    receiver: CastReceiverConnectionGuard,
+    media: MediaStreamGuard,
+) -> Response {
+    response.map(|body| {
+        Body::from_stream(futures_util::stream::unfold(
+            Some((body.into_data_stream(), authorization, receiver, media)),
+            |state| async move {
+                let (mut body, mut authorization, receiver, media) = state?;
+                match authorization.allow(body.next()).await {
+                    Some(Some(Ok(bytes))) => {
+                        Some((Ok(bytes), Some((body, authorization, receiver, media))))
+                    }
+                    Some(Some(Err(error))) => Some((Err(error), None)),
+                    Some(None) => None,
+                    None => Some((
+                        Err(axum::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "Cast stream authorization revoked",
+                        ))),
+                        None,
+                    )),
+                }
+            },
+        ))
+    })
+}
+
 /// `GET /api/v1/cast/stream?token=<hex>`
 async fn cast_stream_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(PrivacyError::Blocked(code)) =
-        state.privacy().assert_external_allowed(PrivacyCategory::External)
+    if let Err(PrivacyError::Blocked(code)) = state
+        .privacy()
+        .assert_external_allowed(PrivacyCategory::External)
     {
-        state.cast_gateway().revoke_all();
-        let mut res = send_error_response(StatusCode::FORBIDDEN, code.message(), code.as_str());
-        apply_cast_cors_headers(res.headers_mut());
-        return res;
+        return cast_privacy_response(code, true);
     }
 
     let Some(token) = params.get("token").filter(| _| params.len() == 1) else {
@@ -592,31 +712,18 @@ async fn cast_stream_handler(
     };
 
     let now_ms = Utc::now().timestamp_millis();
-    let (lease, _conn_guard) = match state.cast_gateway().acquire_receiver_stream(token, now_ms) {
+    let (lease, conn_guard) = match state.cast_gateway().acquire_receiver_stream(token, now_ms) {
         Ok(pair) => pair,
         Err(err) => return map_cast_error(err, true),
     };
 
-    // Revalidate that the issuing user session is still active in SQLite
-    let session_still_valid = if let Some(store) = state.session_store() {
-        store
-            .get_session_user_by_id(&lease.session_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|u| u.id == lease.user_id)
-    } else {
-        false
+    let Some(store) = state.session_store().cloned() else {
+        return cast_revoked_response(&state, true);
     };
-
-    if !session_still_valid {
-        let _ = state
-            .cast_gateway()
-            .revoke_ticket(token, &lease.session_id);
-        return map_cast_error(
-            CastError::Unauthorized(String::from("Cast stream ticket expired or revoked")),
-            true,
-        );
+    let session = SessionStreamGuard::new(store, lease.session_id.clone(), false);
+    let mut authorization = CastStreamAuthorization::new(session, &lease, now_ms);
+    if !authorization.revalidate().await {
+        return cast_revoked_response(&state, true);
     }
 
     let Some(db) = state.db().cloned() else {
@@ -640,22 +747,30 @@ async fn cast_stream_handler(
         preferred_source: None,
         max_bit_rate: lease.max_bit_rate,
     };
-    match resolver
-        .fetch_pinned_stream(
-            &stream_key,
-            range_hdr,
-            headers
-                .get(axum::http::header::IF_RANGE)
-                .and_then(|value| value.to_str().ok()),
+    let media_guard = state.tasks().acquire_media_stream();
+    match authorization
+        .allow(
+            resolver.fetch_pinned_stream(
+                &stream_key,
+                range_hdr,
+                headers
+                    .get(axum::http::header::IF_RANGE)
+                    .and_then(|value| value.to_str().ok()),
+            ),
         )
         .await
     {
-        Ok(stream_result) => {
+        Some(Ok(stream_result)) => {
+            // The upstream lookup may have outlasted the session without a
+            // session event. Recheck before committing the receiver's headers.
+            if !authorization.revalidate().await {
+                return cast_revoked_response(&state, true);
+            }
             let mut res = proxy_upstream_stream(stream_result, None);
             apply_cast_cors_headers(res.headers_mut());
-            res
+            guard_cast_response(res, authorization, conn_guard, media_guard)
         }
-        Err(_) => {
+        Some(Err(_)) => {
             let mut res = send_error_response(
                 StatusCode::BAD_GATEWAY,
                 "Cast media stream failed",
@@ -664,6 +779,7 @@ async fn cast_stream_handler(
             apply_cast_cors_headers(res.headers_mut());
             res
         }
+        None => cast_revoked_response(&state, true),
     }
 }
 
@@ -676,7 +792,315 @@ fn current_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use crate::auth::{SESSION_COOKIE, SessionStore};
+    use crate::cast::{CAST_LEASE_TTL_MS, MAX_RECEIVER_CONNECTIONS_PER_LEASE};
+    use crate::catalog::SourceRef;
+    use crate::db::{DbPool, run_migrations};
+    use crate::providers::media_fixture;
     use crate::remote::MAX_CLIENTS_PER_USER;
+    use crate::services::privacy::PrivacySettings;
+
+    async fn cast_test_state() -> AppState {
+        let pool = DbPool::connect_memory().await.unwrap();
+        run_migrations(&pool, None).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO roles VALUES ('user','Listener');
+             INSERT INTO users (id,username,password_hash,display_name,role,created_at,updated_at)
+             VALUES ('listener','listener','unused','Listener','user','now','now');",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        AppState::with_database_dispatch(AppConfig::default(), pool, false)
+            .await
+            .unwrap()
+    }
+
+    fn issue_cast_ticket(state: &AppState, session_id: &str, now_ms: i64) -> String {
+        let permit = state
+            .privacy()
+            .outbound_permit(PrivacyCategory::External)
+            .unwrap();
+        state
+            .cast_gateway()
+            .create_ticket(
+                session_id,
+                "listener",
+                "http://localhost:4534",
+                &CastTicketRequest {
+                    track_id: "md_fixture".into(),
+                    max_bit_rate: Some(128),
+                },
+                None,
+                now_ms,
+                &permit,
+            )
+            .unwrap()
+            .token
+    }
+
+    fn test_cast_response(
+        state: &AppState,
+        sessions: &SessionStore,
+        token: &str,
+        source: Body,
+    ) -> Response {
+        let now_ms = Utc::now().timestamp_millis();
+        let (lease, receiver) = state
+            .cast_gateway()
+            .acquire_receiver_stream(token, now_ms)
+            .unwrap();
+        let session = SessionStreamGuard::new(sessions.clone(), lease.session_id.clone(), false);
+        guard_cast_response(
+            (
+                StatusCode::PARTIAL_CONTENT,
+                [("content-range", "bytes 0-5/6")],
+                source,
+            )
+                .into_response(),
+            CastStreamAuthorization::new(session, &lease, now_ms),
+            receiver,
+            state.tasks().acquire_media_stream(),
+        )
+    }
+
+    #[tokio::test]
+    async fn active_cast_body_stops_on_privacy_session_ticket_and_expiry_changes() {
+        let state = cast_test_state().await;
+        let sessions = state.session_store().unwrap();
+        for action in ["privacy", "logout", "ticket", "expiry"] {
+            let session = sessions.create_session("listener", false).await.unwrap();
+            let now_ms = Utc::now().timestamp_millis();
+            let issued_at = if action == "expiry" {
+                now_ms - CAST_LEASE_TTL_MS + 1_000
+            } else {
+                now_ms
+            };
+            let token = issue_cast_ticket(&state, &session.id, issued_at);
+            let (send, receive) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+            let source = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receive));
+            let mut body = test_cast_response(&state, sessions, &token, source).into_body();
+            send.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
+            assert_eq!(
+                body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                "first"
+            );
+
+            match action {
+                "privacy" => {
+                    state
+                        .privacy()
+                        .update(PrivacySettings {
+                            local_only: true,
+                            ..PrivacySettings::default()
+                        })
+                        .await
+                        .unwrap();
+                    state
+                        .privacy()
+                        .update(PrivacySettings::default())
+                        .await
+                        .unwrap();
+                }
+                "logout" => sessions.delete_session(Some(&session.id)).await.unwrap(),
+                "ticket" => state
+                    .cast_gateway()
+                    .revoke_ticket(&token, &session.id)
+                    .unwrap(),
+                "expiry" => {}
+                _ => unreachable!(),
+            }
+
+            let error = tokio::time::timeout(Duration::from_secs(3), body.frame())
+                .await
+                .expect("revocation must interrupt a pending upstream body")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cast stream authorization revoked"),
+                "{action}: {error}"
+            );
+            assert!(body.frame().await.is_none());
+            assert!(send.is_closed());
+            assert!(matches!(
+                state
+                    .cast_gateway()
+                    .acquire_receiver_stream(&token, Utc::now().timestamp_millis()),
+                Err(CastError::Unauthorized(_)),
+            ));
+        }
+        state.tasks().close();
+    }
+
+    #[tokio::test]
+    async fn cast_receiver_slot_is_held_until_response_drop_or_eof() {
+        let state = cast_test_state().await;
+        let sessions = state.session_store().unwrap();
+        let session = sessions.create_session("listener", false).await.unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let token = issue_cast_ticket(&state, &session.id, now_ms);
+        let mut responses = (0..MAX_RECEIVER_CONNECTIONS_PER_LEASE)
+            .map(|_| test_cast_response(&state, sessions, &token, Body::from("sample")))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            state.cast_gateway().acquire_receiver_stream(&token, now_ms),
+            Err(CastError::RateLimited(_)),
+        ));
+
+        drop(responses.pop().unwrap());
+        let replacement = test_cast_response(&state, sessions, &token, Body::from("sample"));
+        assert_eq!(replacement.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(replacement.headers()["content-range"], "bytes 0-5/6");
+        let mut body = replacement.into_body();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "sample"
+        );
+        assert!(matches!(
+            state.cast_gateway().acquire_receiver_stream(&token, now_ms),
+            Err(CastError::RateLimited(_)),
+        ));
+        assert!(body.frame().await.is_none());
+        assert!(
+            state
+                .cast_gateway()
+                .acquire_receiver_stream(&token, now_ms)
+                .is_ok()
+        );
+        drop(responses);
+        state.tasks().close();
+    }
+
+    #[tokio::test]
+    async fn cast_stream_route_holds_receiver_slots_and_cancels_bodies_after_ticket_revocation() {
+        let state = cast_test_state().await;
+        let pool = state.db().unwrap();
+        sqlx::query(
+            "INSERT INTO backend_connections (id,type,name,config_json,enabled,created_at,updated_at)
+             VALUES ('fixture','navidrome','Fixture','{}',1,'now','now')",
+        )
+        .execute(pool.inner())
+        .await
+        .unwrap();
+        let track_id = LibraryService::new(pool.clone(), None)
+            .ensure_id(
+                LibraryItemType::Track,
+                &SourceRef {
+                    connection_id: "fixture".into(),
+                    provider_item_id: "cast-track".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        state.providers().replace_all(vec![media_fixture::provider(
+            "fixture",
+            |track, range, _, bitrate| {
+                assert_eq!(track, "cast-track");
+                assert_eq!(range, Some("bytes=0-5"));
+                assert_eq!(bitrate, Some(128));
+                let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(
+                    Bytes::from_static(b"abc"),
+                )])
+                .chain(futures_util::stream::pending());
+                (
+                    Duration::ZERO,
+                    media_fixture::response(
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, "audio/mpeg"),
+                            (header::CONTENT_RANGE, "bytes 0-5/6"),
+                            (header::CONTENT_LENGTH, "6"),
+                        ],
+                        reqwest::Body::wrap_stream(chunks),
+                    ),
+                )
+            },
+        )]);
+        let session = state
+            .session_store()
+            .unwrap()
+            .create_session("listener", false)
+            .await
+            .unwrap();
+        let cookie = format!("{SESSION_COOKIE}={}", session.id);
+        let router = remote_and_cast_routes().with_state(state.clone());
+        let ticket_request = |method, body: serde_json::Value| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/api/v1/cast/ticket")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let ticket = ticket_request(
+            axum::http::Method::POST,
+            serde_json::json!({ "trackId": track_id, "maxBitRate": 128 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ticket.status(), StatusCode::OK);
+        let ticket: serde_json::Value =
+            serde_json::from_slice(&ticket.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let token = ticket["token"].as_str().unwrap();
+        let uri = format!("/api/v1/cast/stream?token={token}");
+        let receive = || {
+            router.clone().oneshot(
+                Request::get(&uri)
+                    .header(header::RANGE, "bytes=0-5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let mut receivers = Vec::new();
+        for _ in 0..MAX_RECEIVER_CONNECTIONS_PER_LEASE {
+            let response = receive().await.unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 0-5/6");
+            receivers.push(response.into_body());
+        }
+        assert_eq!(receive().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(state.tasks().metrics().active_streams, receivers.len());
+        drop(receivers.pop());
+        let replacement = receive().await.unwrap();
+        assert_eq!(replacement.status(), StatusCode::PARTIAL_CONTENT);
+        receivers.push(replacement.into_body());
+
+        for receiver in &mut receivers {
+            let frame = receiver.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "abc");
+        }
+        let revoked = ticket_request(
+            axum::http::Method::DELETE,
+            serde_json::json!({ "token": token }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        for receiver in &mut receivers {
+            let error = tokio::time::timeout(Duration::from_secs(3), receiver.frame())
+                .await
+                .expect("Cast receiver body remained open after ticket revocation")
+                .unwrap()
+                .unwrap_err();
+            assert!(error.to_string().contains("Cast stream authorization revoked"));
+            assert!(receiver.frame().await.is_none());
+        }
+        assert_eq!(state.tasks().metrics().active_streams, 0);
+        assert_eq!(receive().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        state.tasks().close();
+    }
 
     #[test]
     fn heartbeat_requires_the_current_pong_before_its_deadline() {

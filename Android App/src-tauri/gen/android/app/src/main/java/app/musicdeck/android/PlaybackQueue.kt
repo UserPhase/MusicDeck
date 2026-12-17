@@ -52,7 +52,8 @@ internal fun playbackMediaItem(
         .setDurationMs(item.optDouble("duration").takeIf { it.isFinite() && it > 0 }?.let { (it * 1000).roundToLong() })
     val reference = item.optJSONObject("local")
     val localFile = reference?.let { OfflinePlaybackFiles.resolve(context, origin, owner, it) }
-    playbackArtworkUri(values, reference.takeIf { localFile != null }, item.optString("offlineTrackId"), origin, owner)
+    playbackArtworkUri(values, reference.takeIf { localFile != null }, item.optString("offlineTrackId"), origin, owner,
+        item.optBoolean("artworkReady"))
         ?.let(metadata::setArtworkUri)
     val local = localFile.takeIf { source == null }
     val uri = source ?: local?.let(Uri::fromFile) ?: Uri.parse(

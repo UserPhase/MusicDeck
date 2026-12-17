@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { getVisualActivity, startVisualPolling } from "../services/visualActivity";
+import { getBootstrapPreferences } from "../services/bootstrapPreferences";
 import { flushSync } from "react-dom";
 import type { ReactNode } from "react";
 import { PlayerItemStateProvider } from "./PlayerItemState";
@@ -46,8 +47,8 @@ import {
   getPlaylist,
   getRandomSongs,
   getTrackCollection,
+  getTrackCollectionPages,
   RECOMMENDATION_FEEDBACK_CHANGED_EVENT,
-  getUserSettings,
   updateUserSettings,
   getSilenceAnalysis,
   SILENCE_ANALYZED_EVENT,
@@ -166,6 +167,7 @@ export interface PlayerContextValue {
   queue: Song[];
   queueIndex: number;
   recentlyPlayed: Song[];
+  recentHistoryLoading: boolean;
   playHistory: Song[];
   likedSongIds: Set<string>;
   likedTrackIndex?: TrackEquivalenceIndex<string>;
@@ -668,6 +670,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     userId: null, plays: [], entryId: null,
   });
   const [recentlyPlayed, setRecentlyPlayed] = useState<Song[]>([]);
+  const [recentHistoryOwner, setRecentHistoryOwner] = useState<string | null>(null);
   const [likedSongIds, setLikedSongIds] = useState<Set<string>>(() => new Set());
   const [likedTracks, setLikedTracks] = useState<Song[]>([]);
   const likedTrackIndex = useMemo(() => {
@@ -966,9 +969,15 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     context: serializePlaybackContext(playbackContext), shuffle: isShuffleEnabled, shuffleMode, albumAware: isAlbumAware,
     loopPlaylistId: loopPlaylistId ?? undefined,
   }), [playbackContext, isShuffleEnabled, shuffleMode, isAlbumAware, loopPlaylistId]);
+  const [incompleteCollectionGeneration, setIncompleteCollectionGeneration] = useState<number | null>(null);
+  const libraryPreparation = useRef<AbortController | null>(null);
+  const libraryQueue = useRef<{
+    generation: number; controller: AbortController; excluded: Set<string>; progress: Promise<void>;
+  } | null>(null);
   const store = useQueueStore<Song>(engine, {
     nativeOwner: localQueueOwner,
     nativeContext,
+    incompleteCollectionGeneration,
     toPlayable,
     unplayableReason,
     restartThresholdSeconds: RESTART_THRESHOLD_SECONDS,
@@ -983,6 +992,14 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   const upcomingEntry = store.upcomingEntry;
   const currentEntryId = currentEntry?.entryId ?? null;
   const { loadRequest, loadSequence, lastError, generation, currentIndex, entries } = queueState;
+  useEffect(() => {
+    const active = libraryQueue.current;
+    if (active && active.generation !== generation) active.controller.abort();
+  }, [generation]);
+  useEffect(() => () => {
+    libraryPreparation.current?.abort();
+    libraryQueue.current?.controller.abort();
+  }, [sessionId]);
   const isPlaying = queueState.status !== "PAUSED";
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
@@ -1390,6 +1407,36 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     const pending = queueEndPendingRef.current;
     if (signal?.aborted || (pending?.generation === state.generation && pending.loadSequence === state.loadSequence)) return;
     const entry = currentEntryOf(state);
+    const filling = libraryQueue.current;
+    if (filling?.generation === state.generation && !upcomingEntryOf(state)) {
+      const continuation = { generation: state.generation, loadSequence: state.loadSequence };
+      queueEndPendingRef.current = continuation;
+      const stillCurrent = () => !signal?.aborted && mountedRef.current &&
+        stateRef.current.generation === state.generation && stateRef.current.loadSequence === state.loadSequence;
+      try {
+        while (libraryQueue.current === filling && !filling.controller.signal.aborted &&
+            stillCurrent() && !upcomingEntryOf(stateRef.current)) {
+          await new Promise<void>(resolve => {
+            const resume = () => {
+              signal?.removeEventListener("abort", resume);
+              filling.controller.signal.removeEventListener("abort", resume);
+              resolve();
+            };
+            signal?.addEventListener("abort", resume, { once: true });
+            filling.controller.signal.addEventListener("abort", resume, { once: true });
+            void filling.progress.then(resume);
+          });
+        }
+        if (!stillCurrent()) return;
+        if (upcomingEntryOf(stateRef.current)) {
+          if (signal) flushSync(() => storeRef.current.playNext());
+          else storeRef.current.playNext();
+          return;
+        }
+      } finally {
+        if (queueEndPendingRef.current === continuation) queueEndPendingRef.current = null;
+      }
+    }
     const context = playbackContextRef.current;
     const playlistId = playlistIdFor(context, entry?.track);
     const finishNormally = () => {
@@ -1928,7 +1975,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     if (generated.length) storeRef.current.removeEntries(generated);
   }, [loopPlaylistId, playbackContext, currentEntry, entries, currentIndex]);
   useEffect(() => {
-    if (!isAuthenticated || !isPlaying || !currentEntry || queueState.repeatOne) return;
+    if (!isAuthenticated || !isPlaying || !currentEntry || queueState.repeatOne ||
+        incompleteCollectionGeneration === generation) return;
     const playlistId = playlistIdFor(playbackContext, currentEntry.track);
     if (playlistId && playbackContext) {
       if (isEndlessPlaybackEnabled || loopPlaylistId === playlistId) preparePlaylistPass(playbackContext, playlistId);
@@ -1945,7 +1993,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         storeRef.current.append(tracks, { dedupe: true, generation: attempt.generation });
       }
     });
-  }, [isAuthenticated, isEndlessPlaybackEnabled, isPlaying, currentEntry, upcomingCount, generation,
+  }, [isAuthenticated, isEndlessPlaybackEnabled, isPlaying, currentEntry, upcomingCount, generation, incompleteCollectionGeneration,
     queueState.repeatOne, queueState.repeatAll, loopPlaylistId, playbackContext, prepareEndlessRefill, preparePlaylistPass]);
 
   useEffect(() => {
@@ -1984,6 +2032,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         listeningSessionRef.current?.finish();
         setPlaybackContext(null);
       }
+      for (const id of ids) libraryQueue.current?.excluded.add(String(id));
       storeRef.current.removeTracks(Array.from(ids));
     };
     window.addEventListener("musicdeck:server-deleted", handleServerDeletion);
@@ -2325,12 +2374,12 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   };
 
   useEffect(() => {
-    if (!isAuthenticated) return undefined;
+    if (!isAuthenticated || !session) return undefined;
     let cancelled = false;
     const shuffleVersion = shufflePreferenceVersionRef.current;
     const albumVersion = albumPreferenceVersionRef.current;
     const endlessVersion = endlessVersionRef.current;
-    Promise.resolve(getUserSettings())
+    getBootstrapPreferences(session)
       .then((settings: unknown) => {
         if (cancelled || !Array.isArray(settings)) return;
         const map: Record<string, unknown> = {};
@@ -2352,7 +2401,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, sessionId]);
+  }, [isAuthenticated, session]);
 
   useEffect(() => {
     const handleUserSettingsChanged = (event: Event) => {
@@ -2394,6 +2443,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     setLikedSongIds(new Set());
     setLikedTracks([]);
     setRecentlyPlayed([]);
+    setRecentHistoryOwner(null);
     setPlaybackContext(null);
     setPlaybackUnavailable(false);
     try {
@@ -2435,6 +2485,9 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
           setRecentlyPlayed(normalizeRecentlyPlayed(recent));
         }
       } catch { /* The player can run without account listening history. */ }
+      finally {
+        if (!cancelled && requestId === recentRequest) setRecentHistoryOwner(sessionId);
+      }
     }
 
     void loadLikedSongs();
@@ -2505,6 +2558,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   // ------------------------------------------------------------ playback actions
 
   function startQueue(tracks: Song[], startIndex: number, context: PlaybackContextInfo | null, options?: SetQueueOptions) {
+    libraryPreparation.current?.abort();
+    libraryQueue.current?.controller.abort();
     cancelRestoreResume();
     cuedPositionRef.current = null;
     if (playlistPassRef.current?.context !== context) playlistPassRef.current = null;
@@ -2666,31 +2721,135 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     startSelection(tracks, safeStart, context, true);
   }
 
-  async function prepareLibrarySelection(selection: LibraryPlaybackSelection, signal?: AbortSignal, excluded?: ReadonlySet<string>) {
-    const tracks: Song[] = (await getTrackCollection(selection.query, signal))
-      .filter((track: Song) => !excluded?.has(String(track.id)));
-    if (signal?.aborted) throw new DOMException("Loading playback was cancelled.", "AbortError");
-    const index = selection.trackId !== null ? tracks.findIndex(track => String(track.id) === selection.trackId)
-      : selection.shuffle ? Math.floor(Math.random() * tracks.length) : 0;
-    if (!tracks[index]) throw new Error(selection.trackId ? "This track is no longer in the library view." : "There are no matching tracks to play.");
-    const reason = unplayableReasonFor(tracks[index]);
-    if (reason) throw new Error(reason);
-    return () => {
+  async function prepareLibrarySelection(selection: LibraryPlaybackSelection, signal?: AbortSignal, keepSignal = false) {
+    libraryPreparation.current?.abort();
+    const controller = new AbortController();
+    libraryPreparation.current = controller;
+    const cancel = () => controller.abort();
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const detach = () => signal?.removeEventListener("abort", cancel);
+    controller.signal.addEventListener("abort", () => {
+      detach();
+      if (libraryPreparation.current === controller) libraryPreparation.current = null;
+    }, { once: true });
+    const excluded = new Set(selection.excludedTrackIds);
+    const startGeneration = stateRef.current.generation;
+    const playable = (track: Song) => !excluded.has(String(track.id));
+    const context: PlaybackContextInfo = { type: "collection", id: "library-tracks", name: "Library Tracks", coverArt: null };
+    const check = () => {
+      if (controller.signal.aborted) throw new DOMException("Loading playback was cancelled.", "AbortError");
+      if (stateRef.current.generation !== startGeneration) throw new Error("The playback queue changed. Try again.");
+    };
+    const begin = (tracks: Song[], index: number) => {
+      try { check(); } catch (error) { controller.abort(); throw error; }
+      const reason = unplayableReasonFor(tracks[index]);
+      if (reason) throw new Error(reason);
+      libraryPreparation.current = null;
       if (selection.shuffle !== undefined) {
         shuffleEnabledRef.current = selection.shuffle;
         setIsShuffleEnabled(selection.shuffle);
       }
-      startSelection(tracks, index, { type: "collection", id: "library-tracks", name: "Library Tracks", coverArt: null }, selection.trackId !== null);
+      startSelection(tracks, index, context, selection.trackId !== null);
     };
+    try {
+      // Shuffle All draws from the complete filtered collection and keeps the
+      // same random starting distribution, even when some IDs are excluded.
+      if (selection.shuffle && selection.trackId === null) {
+        const tracks: Song[] = (await getTrackCollection(selection.query, controller.signal, selection.revision)).filter(playable);
+        if (!tracks.length) throw new Error("There are no matching tracks to play.");
+        const index = Math.floor(Math.random() * tracks.length);
+        return () => { detach(); begin(tracks, index); };
+      }
+
+      const pages = getTrackCollectionPages(selection.query, controller.signal, {
+        start: selection.trackOffset ?? 0, revision: selection.revision,
+      });
+      for (let result = await pages.next(); !result.done; result = await pages.next()) {
+        const page = result.value;
+        const found = selection.trackId === null ? page.items.findIndex(playable)
+          : selection.trackOffset !== undefined ? selection.trackOffset - page.offset
+          : page.items.findIndex((track: Song) => String(track.id) === selection.trackId);
+        const selected: Song | undefined = page.items[found];
+        if (!selected || !playable(selected) || (selection.trackId !== null && String(selected.id) !== selection.trackId)) {
+          if (selection.trackOffset !== undefined) break;
+          continue;
+        }
+        const reason = unplayableReasonFor(selected);
+        if (reason) throw new Error(reason);
+        const hasMore = page.offset + page.items.length < page.total;
+        const remaining: Song[] = page.items.slice(found + 1).filter(playable);
+        return () => {
+          if (!keepSignal) detach();
+          check();
+          const shuffleTail = selection.shuffle ?? shuffleEnabledRef.current;
+          const deferTail = hasMore && shuffleTail;
+          const nextGeneration = stateRef.current.generation + 1;
+          begin(deferTail ? [selected] : [selected, ...remaining], 0);
+          if (!hasMore) { detach(); return; }
+          const active = { controller, generation: nextGeneration, excluded, progress: Promise.resolve() };
+          libraryQueue.current = active;
+          setIncompleteCollectionGeneration(nextGeneration);
+          let notify = () => {};
+          const armProgress = () => { active.progress = new Promise<void>(resolve => { notify = resolve; }); };
+          const current = () => !controller.signal.aborted && libraryQueue.current === active &&
+            stateRef.current.generation === nextGeneration;
+          armProgress();
+          const append = (tracks: Song[], shuffle: boolean) => {
+            const additions = tracks.filter(playable);
+            if (!additions.length || !current()) return;
+            flushSync(() => {
+              storeRef.current.append(additions, { generation: nextGeneration, dedupe: true });
+              if (shuffle) {
+                if (shuffleModeRef.current === "smart") storeRef.current.smartShuffleUpcoming(smartShuffleOptionsRef.current());
+                else {
+                  const state = stateRef.current;
+                  storeRef.current.shuffleUpcoming(randomValues(state.entries.length - state.currentIndex + additions.length - 2));
+                }
+              }
+            });
+            const wake = notify;
+            armProgress();
+            wake();
+          };
+          void (async () => {
+            try {
+              for await (const next of pages) {
+                if (!current()) break;
+                if (deferTail) remaining.push(...next.items.filter(playable));
+                else append(next.items, shuffleEnabledRef.current);
+              }
+              if (deferTail) append(remaining, shuffleEnabledRef.current);
+            } catch (error) {
+              if (current()) setPlaybackMessage(error instanceof Error ? error.message : "Could not finish loading the library queue.");
+            } finally {
+              detach();
+              if (libraryQueue.current === active) {
+                libraryQueue.current = null;
+                if (mountedRef.current) setIncompleteCollectionGeneration(value => value === nextGeneration ? null : value);
+              }
+              notify();
+            }
+          })();
+        };
+      }
+      throw new Error(selection.trackId ? "This track is no longer in the library view." : "There are no matching tracks to play.");
+    } catch (error) {
+      controller.abort();
+      detach();
+      if (libraryPreparation.current === controller) libraryPreparation.current = null;
+      throw error;
+    }
   }
 
   async function playLibraryTracks(selection: LibraryPlaybackSelection, signal: AbortSignal, excluded?: ReadonlySet<string>) {
+    const request = excluded?.size ? { ...selection, excludedTrackIds: [...excluded] } : selection;
     if (remotePlayer) {
-      await remote.command({ type: "PLAY_LIBRARY_TRACKS", selection });
+      await remote.command({ type: "PLAY_LIBRARY_TRACKS", selection: request });
       return;
     }
-    const start = await prepareLibrarySelection(selection, signal, excluded);
-    if (!signal.aborted) start();
+    const start = await prepareLibrarySelection(request, signal);
+    flushSync(start);
   }
 
   async function playQueue(songs: Song[], startIndex = 0, context: PlaybackContextInfo | null = null, playlistView?: PlaylistPlaybackView) {
@@ -2743,6 +2902,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   }
 
   function clearQueue() {
+    libraryPreparation.current?.abort();
+    libraryQueue.current?.controller.abort();
     const { entries, currentIndex } = stateRef.current;
     if (!entries.length) return;
     if (currentIndex < 0) {
@@ -2991,7 +3152,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       }
       if (command.type === "PLAY_LIBRARY_TRACKS") {
         if (remote.isRemote) throw new Error("The active player changed. Try playing the library again.");
-        const start = await prepareLibrarySelection(command.selection, signal);
+        const start = await prepareLibrarySelection(command.selection, signal, true);
         await applyAndWait(start);
         return;
       }
@@ -3357,7 +3518,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     isSeekable: remotePlayer || accountQueue ? undefined : engine?.isSeekable?.(),
     queue: liveTracks ?? accountTracks ?? (remotePlayer ? [] : queue),
     queueIndex: liveQueueState?.index ?? (accountQueue ? accountIndex : remotePlayer ? -1 : currentIndex),
-    recentlyPlayed,
+    recentlyPlayed: isAuthenticated && shuffleDataOwnerRef.current.recent !== sessionId ? [] : recentlyPlayed,
+    recentHistoryLoading: Boolean(isAuthenticated && features.listeningEvents && sessionId !== recentHistoryOwner),
     // QueueSidebar calls this play history; it is the same recently-played list.
     playHistory: recentlyPlayed,
     likedSongIds,

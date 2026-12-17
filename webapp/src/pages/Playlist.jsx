@@ -43,6 +43,7 @@ import "../styles/playlist-organization.css";
 
 const playlistLocale = new Intl.Collator().resolvedOptions().locale;
 const EMPTY_TRACKS = [];
+const PLAYLIST_WINDOW_SIZE = 64;
 
 function PlaylistDescription({ description, mobile }) {
   const id = useId();
@@ -118,6 +119,9 @@ function Playlist() {
   const editLock = useRef(false);
   const batchLock = useRef(false);
   const pageGeneration = useRef(0);
+  const detailRequest = useRef(null);
+  const playbackIntent = useRef(0);
+  const [windowError, setWindowError] = useState("");
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
   const [trackQuery, setTrackQuery] = useState("");
@@ -135,6 +139,7 @@ function Playlist() {
     [deferredQuery, trackSort, sortDescending]);
   const searchTokens = useMemo(() => playlistSearchTokens({ query: deferredQuery, locale: playlistLocale }), [deferredQuery]);
   const entries = playlist?.entry ?? EMPTY_TRACKS;
+  const partial = playlist?.window?.nextOffset != null;
   const unavailableCount = Math.max(0, (playlist?.itemIds?.length ?? entries.length) - entries.length);
   const searching = searchTokens.length > 0;
   const searchIndex = useMemo(() => searching ? entries.map(track => playlistTrackSearchText(track, playlistLocale)) : undefined, [entries, searching]);
@@ -155,12 +160,17 @@ function Playlist() {
     [songs, occurrenceIds, selection.selectedIds]);
   const canManage = playlist?.permissions?.canManage === true;
   const canEditTracks = playlist?.permissions?.canEditTracks === true;
-  const canEditEntries = useMemo(() => Boolean(canEditTracks && Array.isArray(playlist?.itemIds) && songs.every((song) => song.playlistItemId)),
-    [canEditTracks, playlist?.itemIds, songs]);
+  const canEditEntries = useMemo(() => Boolean(!partial && canEditTracks && Array.isArray(playlist?.itemIds) && songs.every((song) => song.playlistItemId)),
+    [partial, canEditTracks, playlist?.itemIds, songs]);
   useEffect(() => {
     const updated = (event) => {
       if (String(event.detail?.playlistId) === String(id) && event.detail?.deletedAt) { navigate("/library/playlists"); return; }
-      if (String(event.detail?.playlistId) === String(id) && event.detail?.playlist?.id) setPlaylist(event.detail.playlist);
+      if (String(event.detail?.playlistId) === String(id) && event.detail?.playlist?.id) {
+        detailRequest.current?.controller.abort();
+        setWindowError("");
+        setLoading(false);
+        setPlaylist(event.detail.playlist);
+      }
     };
     window.addEventListener("playlistsChanged", updated);
     return () => window.removeEventListener("playlistsChanged", updated);
@@ -177,8 +187,7 @@ function Playlist() {
         const current = playlistRef.current;
         if (!current) return;
         if (current.editRevision !== state.editRevision || current.sharingRevision !== state.sharingRevision) {
-          const updated = await getPlaylist(id, polling.signal);
-          if (active && !polling.signal.aborted && !editLock.current && !batchLock.current) setPlaylist(updated);
+          setReloadToken(value => value + 1);
         } else if (state.permissions) {
           const { canRead, canEditTracks, canManage } = state.permissions;
           setPlaylist(previous => {
@@ -188,7 +197,12 @@ function Playlist() {
           });
         }
       } catch (failure) {
-        if (active && !polling.signal.aborted && /permission|access denied/i.test(failure.message)) { setError("Playlist access changed. Ask the owner to share it again."); setPlaylist(null); }
+        if (active && !polling.signal.aborted && ([403, 404].includes(failure.status) || /permission|access denied/i.test(failure.message))) {
+          detailRequest.current?.controller.abort();
+          setLoading(false);
+          setError("Playlist access changed. Ask the owner to share it again.");
+          setPlaylist(null);
+        }
       }
     };
     const stopPolling = startVisualPolling(check, 5000, { immediate: false, refreshOnWindowFocus: true });
@@ -260,9 +274,26 @@ function Playlist() {
     setEditDetailsOpen(true);
   };
 
-  const handleTrackPlayback = useCallback((_song, index) => {
-    playContext(songs, index, playbackContext, playlistView);
-  }, [playContext, songs, playbackContext, playlistView]);
+  const withCompletePlaylist = useCallback((play) => {
+    const intent = ++playbackIntent.current;
+    if (!partial) {
+      play(songs, playbackContext);
+      return;
+    }
+    const request = detailRequest.current;
+    void request?.promise.then(complete => {
+      if (!complete || request.controller.signal.aborted || detailRequest.current !== request || playbackIntent.current !== intent) return;
+      const current = playlistRef.current;
+      if (!current || current.editRevision !== complete.editRevision || current.sharingRevision !== complete.sharingRevision) return;
+      play(playlistViewTracks(complete.entry, playlistView), playlistPlaybackContext(complete, playlistView));
+    });
+  }, [partial, songs, playbackContext, playlistView]);
+  const handleTrackPlayback = useCallback((song, index) => {
+    withCompletePlaylist((tracks, context) => {
+      const start = partial ? tracks.findIndex(track => track.playlistItemId === song.playlistItemId) : index;
+      if (start >= 0) playContext(tracks, start, context, playlistView);
+    });
+  }, [partial, playContext, playlistView, withCompletePlaylist]);
 
   useEffect(() => {
     function selectAllSongs(event) {
@@ -306,6 +337,7 @@ function Playlist() {
     setEditError("");
     setEditStatus("");
     setMenuSongId(null);
+    setWindowError("");
 
     function buildOfflinePlaylistFallback() {
       const snapshot = offlineDownloadEngine.getSnapshot();
@@ -356,13 +388,41 @@ function Playlist() {
           }
         }
 
-        const data =
-          await getPlaylist(id, controller.signal);
-
-
-        if (!controller.signal.aborted) {
-          setPlaylist(data);
+        const read = window => getPlaylist(id, controller.signal, { cache: "no-store", window });
+        let data = await read({ limit: PLAYLIST_WINDOW_SIZE });
+        if (controller.signal.aborted) return null;
+        setPlaylist(data);
+        setLoading(false);
+        while (data?.window?.nextOffset != null) {
+          const previous = data;
+          const offset = previous.window.nextOffset;
+          try {
+            const page = await read({ offset, limit: PLAYLIST_WINDOW_SIZE,
+              editRevision: previous.editRevision, sharingRevision: previous.sharingRevision });
+            if (controller.signal.aborted) return null;
+            if (!page || page.id !== previous.id || page.songCount !== previous.songCount || page.editRevision !== previous.editRevision ||
+                page.sharingRevision !== previous.sharingRevision || page.window?.offset !== offset ||
+                !page.itemIds?.length || (page.window.nextOffset != null && page.window.nextOffset !== offset + page.itemIds.length)) {
+              throw new Error("The playlist changed while loading its tracks.");
+            }
+            const items = [...previous.itemIds, ...page.itemIds];
+            const entry = [...previous.entry, ...page.entry];
+            data = { ...previous, permissions: page.permissions, itemIds: items, entry, window: page.window };
+            setPlaylist(current => current?.id === previous.id && current.window?.nextOffset === offset &&
+                current.editRevision === previous.editRevision && current.sharingRevision === previous.sharingRevision
+              ? { ...current, permissions: page.permissions, itemIds: items, entry, window: page.window } : current);
+          } catch (failure) {
+            if (controller.signal.aborted) return null;
+            if ([401, 403, 404].includes(failure.status)) {
+              setPlaylist(null);
+              setError("Playlist access changed. Ask the owner to share it again.");
+            } else {
+              setWindowError(failure.message || "Could not load the rest of the playlist.");
+            }
+            return null;
+          }
         }
+        return data;
 
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -397,7 +457,7 @@ function Playlist() {
     }
 
 
-    loadPlaylist();
+    detailRequest.current = { controller, promise: loadPlaylist() };
 
     return () => {
       controller.abort();
@@ -743,10 +803,12 @@ async function handleRemoveSong(
   }
 
   function playPlaylist() {
-    if (songs.length) playQueue(songs, 0, playbackContext, playlistView);
+    withCompletePlaylist((tracks, context) => {
+      if (tracks.length) playQueue(tracks, 0, context, playlistView);
+    });
   }
 
-  const songCount = mobile ? playlist.entry?.length ?? 0 : songs.length;
+  const songCount = partial ? playlist.songCount : mobile ? playlist.entry?.length ?? 0 : songs.length;
   const trackMatches = trackQuery && <p className="playlist-edit-message" role="status">{songs.length} of {playlist.entry?.length || 0} tracks</p>;
   const trackTools = <div className="playlist-track-tools">
     <PlaylistSearchBox key={id} label="Search this playlist" value={trackQuery} onChange={setTrackQuery} dismissOnOutsideClick={false} />
@@ -786,7 +848,7 @@ async function handleRemoveSong(
         <div className="playlist-cover-column">
 
           {mobile ? <div className="playlist-page-cover playlist-cover-mobile">
-            <PlaylistCover playlist={playlist} placeholderClassName="playlist-placeholder" />
+            <PlaylistCover playlist={playlist} eager placeholderClassName="playlist-placeholder" />
             {canManage && <button type="button" className="playlist-cover-camera"
               aria-label={`Choose photo for ${playlist.name}`} aria-busy={artworkBusy} disabled={artworkBusy}
               onClick={() => coverInputRef.current?.click()}>
@@ -805,6 +867,7 @@ async function handleRemoveSong(
 
             <PlaylistCover
               playlist={playlist}
+              eager
               placeholderClassName="playlist-placeholder"
             />
 
@@ -909,14 +972,14 @@ async function handleRemoveSong(
               </svg>
             </button>
 
-            <CollectionDownloadButton
+            {!partial && <CollectionDownloadButton
               tracks={entries}
               trackCount={entries.length + unavailableCount}
               quality={downloadQuality}
               label="playlist"
               collectionId={playlist.id}
               collectionName={playlist.name}
-            />
+            />}
             {canManage && <button type="button" className="detail-secondary-action playlist-share-action" aria-label="Share playlist"
               onClick={() => setSharingOpen(true)}>
               {mobile ? <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
@@ -965,7 +1028,7 @@ async function handleRemoveSong(
         type="button"
         className="playlist-menu-item"
         role="menuitem"
-        disabled={songs.length === 0}
+        disabled={partial || songs.length === 0}
         aria-label={`Add ${songs.length} ${songs.length === 1 ? "track" : "tracks"} to queue`}
         onClick={() => {
           songs.forEach(addToQueue);
@@ -1084,7 +1147,12 @@ async function handleRemoveSong(
       {!mobile && trackMatches}
 
       {!canEditTracks && songs.length > 0 && <p className="playlist-edit-message">Viewer access · You can listen and add tracks to your own queue.</p>}
-      {canEditTracks && !canEditEntries && songs.length > 0 && <p className="playlist-edit-message">Reload to enable batch removal and reordering.</p>}
+      {canEditTracks && !canEditEntries && !partial && songs.length > 0 && <p className="playlist-edit-message">Reload to enable batch removal and reordering.</p>}
+      {partial && !windowError && <p className="playlist-edit-message" role="status">Loading more playlist tracks…</p>}
+      {windowError && <div className="playlist-edit-message is-error" role="alert">
+        <span>{windowError}</span>
+        <button type="button" onClick={() => setReloadToken(value => value + 1)}>Reload playlist</button>
+      </div>}
       {playlist.sharingMode === "COLLABORATIVE" && canEditTracks && <PlaylistPartyPanel playlistId={String(id)} canManage={canManage} selectedTracks={selectedSongs} />}
       {editError && <div className="playlist-edit-message is-error" role="alert">
         <span>{editError}</span>
@@ -1105,7 +1173,7 @@ async function handleRemoveSong(
 
         {songs.length === 0 ? (
 
-          <div className="library-empty">
+          !partial && <div className="library-empty">
             {trackQuery ? "No tracks match this search." : unavailableCount > 0
               ? "No tracks are currently playable." : "This playlist doesn't have any songs yet."}
           </div>
@@ -1170,7 +1238,7 @@ async function handleRemoveSong(
                       />
                     </>
                   )}
-                  <TrackMenuItem role="menuitem" label="Remove from Playlist" icon="remove" className="playlist-track-remove" disabled={editingBusy || batchBusy} onClick={() => { void runTrackAction(async () => {
+                  <TrackMenuItem role="menuitem" label="Remove from Playlist" icon="remove" className="playlist-track-remove" disabled={partial || editingBusy || batchBusy} onClick={() => { void runTrackAction(async () => {
                       const tracks = menuSongs(song, index);
                       if (tracks.length > 1 && !window.confirm(`Remove ${tracks.length} tracks from this playlist?`)) return;
                       if (canEditEntries) await removeEntries(tracks.map((track) => track.playlistItemId));
@@ -1184,11 +1252,11 @@ async function handleRemoveSong(
 
       </div>
 
-      <PlaylistRecommendations key={id} playlistId={id} songs={entries} editRevision={playlist.editRevision} disabled={editingBusy || batchBusy}
+      {!partial && <PlaylistRecommendations key={id} playlistId={id} songs={entries} editRevision={playlist.editRevision} disabled={editingBusy || batchBusy}
         onPlaylistChange={(updated) => {
           setPlaylist((current) => current?.id === updated.id ? updated : current);
           notifyPlaylistChange();
-        }} />
+        }} />}
       {editDetailsOpen && canManage && (
         <PlaylistDetailsDialog
           playlist={playlist}

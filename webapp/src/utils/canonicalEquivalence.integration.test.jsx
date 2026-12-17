@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import TrackRow from "../components/TrackRow";
 import TrackPlaylistPicker from "../components/TrackPlaylistPicker";
@@ -106,10 +106,10 @@ describe("Canonical song equivalence across offline downloads, likes, playlists,
 
     const rows = screen.getAllByRole("row");
     expect(rows[0]).not.toHaveClass("track-offline-unavailable");
-    expect(rows[0].querySelector('[data-status="downloaded"]')).toBeTruthy();
+    expect(within(rows[0]).getByRole("img", { name: "Downloaded" })).toBeInTheDocument();
 
     expect(rows[1]).toHaveClass("track-offline-unavailable");
-    expect(rows[1].querySelector('[data-status="downloaded"]')).toBeNull();
+    expect(within(rows[1]).queryByRole("img", { name: "Downloaded" })).not.toBeInTheDocument();
 
     fireEvent.click(rows[0]);
     expect(onPlay).toHaveBeenCalledWith(ALBUM_TRACK, 0);
@@ -172,6 +172,7 @@ describe("Canonical song equivalence across offline downloads, likes, playlists,
 
     // Android native staging resolves the equivalent single-1 download when preparing album-1
     const blob = new Blob([new Uint8Array(16)], { type: "audio/mpeg" });
+    const manifestSpy = jest.spyOn(offlineDownloadEngine, "readVerifiedManifest").mockResolvedValue(manifest);
     const readSpy = jest.spyOn(offlineDownloadEngine, "readVerifiedTrack").mockResolvedValue({
       ...manifest,
       blob,
@@ -183,13 +184,14 @@ describe("Canonical song equivalence across offline downloads, likes, playlists,
       onmessage: null,
       postMessage: jest.fn((raw) => {
         const msg = JSON.parse(raw);
-        offlinePort.onmessage?.({ data: JSON.stringify({ id: msg.id, ready: true }) });
+        offlinePort.onmessage?.({ data: JSON.stringify({ id: msg.id, ready: msg.action !== "probe" }) });
       }),
     };
     const android = new AndroidAudioOutput(mediaPort, offlinePort);
     android.bindOwner("alice");
     const staged = await android.prepareDownload(playableAlbumTrack, () => true);
     expect(staged).toBe(true);
+    expect(manifestSpy).toHaveBeenCalledWith("single-1");
     expect(readSpy).toHaveBeenCalledWith("single-1");
     expect(android.canPlay(playableAlbumTrack)).toBe(true);
     android.destroy();

@@ -12,7 +12,7 @@ jest.mock("../api/playlists", () => ({
   deletePlaylist: jest.fn(), getPlaylist: jest.fn(), getPlaylists: jest.fn(), getRecentlyPlayedPlaylists: jest.fn(),
 }));
 jest.mock("../api/musicdeck", () => ({
-  getCoverUrl: () => null, getStarred: jest.fn(), request: jest.fn(),
+  getCoverUrl: (id) => id ? `/api/artwork/${id}` : null, getStarred: jest.fn(), request: jest.fn(),
   LISTENING_ACTIVITY_CHANGED_EVENT: "musicdeck:listening-activity-changed",
 }));
 jest.mock("../context/PlayerContext", () => ({ usePlayer: jest.fn() }));
@@ -28,6 +28,17 @@ jest.mock("../hooks/useSmartPlaylists", () => ({
 beforeEach(() => {
   usePlayer.mockReturnValue({ likedSongIds: new Set(), isPlaying: false });
   useMediaQuery.mockReturnValue(false);
+});
+
+test.each([false, true])("defers playlist cover loading on the scrolling library view (mobile=%s)", async (mobile) => {
+  useMediaQuery.mockReturnValue(mobile);
+  getPlaylists.mockResolvedValue([{ id: "alpha", name: "Alpha", coverArt: "alpha-cover" }]);
+  request.mockResolvedValue({ playlists: [] });
+  render(<MemoryRouter><Playlists /></MemoryRouter>);
+
+  const image = await screen.findByAltText("Alpha cover");
+  expect(image).toHaveAttribute("loading", "lazy");
+  expect(image).toHaveAttribute("decoding", "async");
 });
 
 test("sorts each playlist type independently of the visibility filter", async () => {

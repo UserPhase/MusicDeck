@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
 import { offlineDownloadEngine } from "./services/storage/OfflineDownloadEngine";
 
@@ -86,6 +86,52 @@ function startAndroidWithDownloads(path = "/?android-resume=1") {
 }
 
 const rememberedUser = { id: "alice", role: "user", username: "Alice" };
+const localOnlyPrivacy = {
+  localOnly: true, allowMetadata: false, allowImports: false, allowArtwork: false, enforcedByEnvironment: false,
+  effective: { metadata: false, imports: false, artwork: false, external: false },
+};
+
+test("keeps the browser logout retry across a reboot after 503 and shows login after revocation", async () => {
+  window.history.replaceState(null, "", "/downloads");
+  const postLogout = jest.fn()
+    .mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: new Headers({ "content-type": "application/json", "retry-after": "1" }),
+      text: async () => JSON.stringify({ error: { message: "Could not end session. Retry logout." } }),
+    })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  global.fetch.mockImplementation(async (url, options) => {
+    if (url === "/api/auth/logout") return postLogout(options);
+    return {
+      ok: true, status: 200,
+      json: async () => {
+        if (url === "/api/auth/session") return { authenticated: true, user: rememberedUser };
+        if (url === "/api/v1/privacy") return localOnlyPrivacy;
+        return {};
+      },
+    };
+  });
+  const firstBoot = render(<App />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Alice" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Log out" }));
+  expect(await screen.findByText(/couldn’t confirm sign-out/i)).toHaveAttribute("role", "alert");
+  expect(screen.queryByRole("form", { name: /welcome back/i })).not.toBeInTheDocument();
+
+  firstBoot.unmount();
+  render(<App />);
+  expect(screen.getByRole("alert")).toHaveTextContent(/confirm sign-out/i);
+  expect(global.fetch.mock.calls.filter(([url]) => url === "/api/auth/session")).toHaveLength(1);
+  expect(postLogout).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry sign-out" }));
+  expect(await screen.findByRole("form", { name: /welcome back/i })).toBeInTheDocument();
+  expect(postLogout).toHaveBeenCalledTimes(2);
+  expect(postLogout).toHaveBeenLastCalledWith(expect.objectContaining({
+    method: "POST", credentials: "include", redirect: "error",
+  }));
+});
 
 test("shows Downloads at the cold-start URL and opens Home when the delayed session succeeds", async () => {
   const { respond, sessionRequest } = startAndroidWithDownloads();
@@ -111,6 +157,18 @@ test("opens Home directly when the saved session responds before the Downloads f
   await act(async () => { respond(rememberedUser); });
   expect(screen.getByRole("heading", { name: "Welcome back, Alice" })).toBeInTheDocument();
   expect(window.location.pathname).toBe("/");
+});
+
+test("appearance and playback share a single user preference request on boot", async () => {
+  global.fetch.mockImplementation(async url => ({
+    ok: true, status: 200, json: async () => url === "/api/auth/session"
+      ? { authenticated: true, user: { ...rememberedUser } } : url === "/api/v1/privacy" ? localOnlyPrivacy
+        : { settings: [{ key: "ui.theme", value: JSON.stringify("light") }] },
+  }));
+  render(<App />);
+  await waitFor(() => expect(fetch.mock.calls.map(([url]) => url)).toContain("/api/settings/user"));
+  await waitFor(() => expect(document.documentElement).toHaveAttribute("data-theme", "light"));
+  expect(fetch.mock.calls.filter(([url]) => url === "/api/settings/user")).toHaveLength(1);
 });
 
 test("keeps an explicit Downloads link through delayed authentication", async () => {

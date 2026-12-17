@@ -31,13 +31,14 @@ function savedAudioLabel(item: OfflineManifest) {
 }
 export default function DownloadsView() {
   const snapshot = useSyncExternalStore(engine.subscribe, engine.getSnapshot);
-  const { isAuthenticated, isReconnecting, session } = useAuth()!;
+  const { isAuthenticated, isReconnecting, session, offlineStorageLoading } = useAuth()!;
   const { playContext } = usePlayer()!;
   const online = useOnlineStatus();
   const mobile = useMobileLayout();
   const nativePlayback = "musicdeckAndroidSession" in window && "musicdeckAndroidOffline" in window;
   const [verified, setVerified] = useState<Set<string>>(new Set());
-  const [checking, setChecking] = useState(true);
+  const [checkingAudio, setChecking] = useState(true);
+  const checking = offlineStorageLoading || checkingAudio;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -146,7 +147,9 @@ export default function DownloadsView() {
       <button className="downloads-primary" type="button" disabled={busy || checking || !tracks.length} onClick={() => play(tracks)}><span aria-hidden="true">▶ </span>Play downloads</button>
     </header>
 
-    {isAuthenticated && session?.id && <ServerDownloads key={session.id} online={online} />}
+    {isAuthenticated && session?.id && (
+      <ServerDownloads key={session.id} online={online} isAdmin={session.role === "admin"} />
+    )}
 
     <section className="downloads-boundary" aria-label={boundary?.directory ? "Desktop storage status" : "Browser storage status"}>
       {boundary?.directory ? <>

@@ -136,6 +136,7 @@ export function usePagedLibrary<T>(loadPage: PageLoader<T>, excludeItem?: (item:
     // The revision makes new pages visible to memoized lists.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [view.revision, pageSize]);
+  const getSourceIndex = useCallback((index: number) => sourceSlot(index, omitted.current), []);
   const retry = useCallback(() => {
     failed.current.clear();
     setView((old) => ({ ...old, error: "" }));
@@ -162,5 +163,5 @@ export function usePagedLibrary<T>(loadPage: PageLoader<T>, excludeItem?: (item:
       return item;
     });
   }, [loadPage, pageSize]);
-  return { ...view, getItem, onRangeChange, retry, loadSelection, collectionRevision: snapshotRevision.current };
+  return { ...view, getItem, getSourceIndex, onRangeChange, retry, loadSelection, collectionRevision: snapshotRevision.current };
 }

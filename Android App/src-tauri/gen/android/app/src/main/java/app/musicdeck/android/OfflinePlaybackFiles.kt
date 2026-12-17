@@ -1,6 +1,8 @@
 package app.musicdeck.android
 
 import android.content.Context
+import android.system.Os
+import android.system.OsConstants
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
@@ -50,6 +52,28 @@ internal class OfflinePlaybackFiles(context: Context, private val origin: String
     }
 
     private val app = context.applicationContext
+    private data class FileStamp(val device: Long, val inode: Long, val size: Long,
+        val modified: Long, val changed: Long, val modifiedMs: Long)
+    private val verified = object : LinkedHashMap<File, FileStamp>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<File, FileStamp>?) = size > 256
+    }
+
+    private fun stamp(file: File): FileStamp? = runCatching {
+        val stat = Os.lstat(file.path)
+        if (!OsConstants.S_ISREG(stat.st_mode)) return null
+        FileStamp(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime, file.lastModified())
+    }.getOrNull()
+
+    private fun verifiedCopy(file: File, size: Long, checksum: String): Boolean {
+        val before = stamp(file) ?: return false
+        if (before.size != size) return false
+        if (verified[file] == before) return true
+        verified.remove(file)
+        if (!verifies(file, checksum) || stamp(file) != before) return false
+        file.setLastModified(System.currentTimeMillis())
+        stamp(file)?.let { verified[file] = it }
+        return true
+    }
     private class Upload(
         val destination: File,
         val temporary: File,
@@ -61,14 +85,18 @@ internal class OfflinePlaybackFiles(context: Context, private val origin: String
     private var upload: Upload? = null
 
     fun execute(request: JSONObject): Boolean = when (request.getString("action")) {
+        "probe" -> {
+            val reference = request.getJSONObject("reference")
+            val destination = path(app, origin, request.getString("owner"), reference)
+            verifiedCopy(destination, reference.getLong("size"), reference.getString("checksum"))
+        }
         "begin" -> {
             abort()
             val reference = request.getJSONObject("reference")
             val owner = request.getString("owner")
             val destination = path(app, origin, owner, reference)
             val checksum = reference.getString("checksum")
-            if (resolve(app, origin, owner, reference) != null && verifies(destination, checksum)) {
-                destination.setLastModified(System.currentTimeMillis())
+            if (verifiedCopy(destination, reference.getLong("size"), checksum)) {
                 true
             } else {
                 val dir = destination.parentFile!!
@@ -99,6 +127,7 @@ internal class OfflinePlaybackFiles(context: Context, private val origin: String
             current.output.close()
             require(current.written == current.size && current.output.messageDigest.digest().hex() == current.checksum)
             check(current.temporary.renameTo(current.destination))
+            stamp(current.destination)?.let { verified[current.destination] = it }
             upload = null
             true
         }

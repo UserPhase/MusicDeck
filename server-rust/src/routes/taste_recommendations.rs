@@ -975,9 +975,10 @@ async fn get_saved_filters_handler(
     };
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let insights = LibraryInsightsService::new(pool.clone(), catalog);
+    let filters = insights.list_filters(&auth.user.id).await?;
     Ok((
         StatusCode::OK,
-        Json(json!({ "filters": insights.list_filters(&auth.user.id).await })),
+        Json(json!({ "filters": filters })),
     )
         .into_response())
 }
@@ -1009,7 +1010,7 @@ async fn post_saved_filters_handler(
         .unwrap_or_default();
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let insights = LibraryInsightsService::new(pool.clone(), catalog);
-    let saved = insights.save_filter(&auth.user.id, name, filters).await;
+    let saved = insights.save_filter(&auth.user.id, name, filters).await?;
     Ok((StatusCode::CREATED, Json(json!({ "filter": saved }))).into_response())
 }
 

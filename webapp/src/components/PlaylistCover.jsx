@@ -34,6 +34,7 @@ function playlistInitials(name) {
 function PlaylistCover({
   playlist,
   size,
+  eager = false,
   placeholderClassName = "playlist-cover-icon",
   initialsFallback = false,
 }) {
@@ -93,6 +94,8 @@ function PlaylistCover({
 
     <img
       src={url}
+      loading={eager ? "eager" : "lazy"}
+      decoding="async"
 
       width={size || undefined}
 
