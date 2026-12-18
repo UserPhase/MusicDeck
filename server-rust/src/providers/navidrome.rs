@@ -35,6 +35,7 @@ use crate::providers::models::{
     Playlist, PlaylistUpdateInput, ReplayGainMetadata, SearchPagination, SearchResult,
     StreamResult, Track, TrackArtistCredit, format_artwork_url, format_stream_url,
 };
+use crate::providers::circuit_breaker::ProviderCircuitBreaker;
 use crate::providers::traits::{ImportedTrackMatch, MusicBackend, ProviderError};
 use import_paths::ImportPathIndex;
 
@@ -56,6 +57,7 @@ pub struct NavidromeClient {
     http: reqwest::Client,
     stream_http: reqwest::Client,
     scan_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    breaker: std::sync::Arc<ProviderCircuitBreaker>,
 }
 
 /// Alias matching the legacy TypeScript class name `NavidromeBackend`.
@@ -90,6 +92,7 @@ impl NavidromeClient {
             stream_http: http.clone(),
             http,
             scan_lock: Default::default(),
+            breaker: std::sync::Arc::new(ProviderCircuitBreaker::new()),
         }
     }
 
@@ -155,12 +158,21 @@ impl NavidromeClient {
         request: reqwest::RequestBuilder,
         timeout_ms: u64,
     ) -> Result<Value, ProviderError> {
-        let response = request
+        let Some(permit) = self.breaker.try_acquire() else {
+            return Err(ProviderError::Upstream {
+                provider: "Navidrome",
+                message: String::from("Navidrome temporarily unavailable (circuit open)"),
+            });
+        };
+        let response = match request
             .timeout(Duration::from_millis(timeout_ms))
             .send()
             .await
-            .map_err(|err| {
-                if err.is_timeout() {
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                permit.record_failure();
+                return Err(if err.is_timeout() {
                     ProviderError::Timeout {
                         provider: "Navidrome",
                     }
@@ -169,15 +181,22 @@ impl NavidromeClient {
                         provider: "Navidrome",
                         message: err.without_url().to_string(),
                     }
-                }
-            })?;
+                });
+            }
+        };
 
         if !response.status().is_success() {
+            if response.status().is_server_error() {
+                permit.record_failure();
+            } else {
+                permit.record_success();
+            }
             return Err(ProviderError::Upstream {
                 provider: "Navidrome",
                 message: format!("Navidrome returned {}", response.status().as_u16()),
             });
         }
+        permit.record_success();
 
         let root: Value = response.json().await.map_err(|_| ProviderError::Upstream {
             provider: "Navidrome",
@@ -242,6 +261,10 @@ impl NavidromeClient {
 impl MusicBackend for NavidromeClient {
     fn provider_kind(&self) -> &'static str {
         "navidrome"
+    }
+
+    fn reset_circuit_breaker(&self) {
+        self.breaker.reset();
     }
 
     async fn list_albums(&self, limit: Option<u32>) -> Result<Vec<Album>, ProviderError> {
@@ -568,6 +591,52 @@ impl MusicBackend for NavidromeClient {
             .into_iter()
             .filter_map(|id| tracks_by_id.remove(&id))
             .collect())
+    }
+
+    async fn list_recently_added_tracks(
+        &self,
+        limit: usize,
+    ) -> Result<Option<Vec<Track>>, ProviderError> {
+        // Fetch only the newest albums instead of enumerating every album in the library.
+        let album_limit = limit.clamp(6, 20);
+        let res = self
+            .request_json(
+                "getAlbumList2",
+                &[
+                    ("type", String::from("newest")),
+                    ("size", album_limit.to_string()),
+                ],
+                NAVIDROME_REQUEST_TIMEOUT_MS,
+            )
+            .await?;
+
+        let albums: Vec<Album> = res
+            .get("albumList2")
+            .and_then(|l| l.get("album"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(map_subsonic_album).collect())
+            .unwrap_or_default();
+
+        let mut tracks_by_id: HashMap<String, Track> = HashMap::new();
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut batches = stream::iter(albums)
+            .map(|album| async move { self.get_album_tracks(&album.id).await })
+            .buffered(8);
+        while let Some(batch) = batches.try_next().await? {
+            for track in batch {
+                if !tracks_by_id.contains_key(&track.id) {
+                    ordered_ids.push(track.id.clone());
+                }
+                tracks_by_id.insert(track.id.clone(), track);
+            }
+        }
+
+        let mut tracks: Vec<Track> = ordered_ids
+            .into_iter()
+            .filter_map(|id| tracks_by_id.remove(&id))
+            .collect();
+        tracks.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+        Ok(Some(tracks))
     }
 
     async fn get_track(&self, track_id: &str) -> Result<Option<Track>, ProviderError> {

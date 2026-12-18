@@ -175,9 +175,31 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
     window.addEventListener("playlistsChanged", changed);
     return () => window.removeEventListener("playlistsChanged", changed);
   }, [trashOpen, loadTrash]);
-  const folders = data?.folders || [], playlists = data?.playlists || (fallbackOwner.current === owner ? fallback : []);
+  const folders = useMemo(() => data?.folders || [], [data?.folders]);
+  const playlists = useMemo(() => data?.playlists || (fallbackOwner.current === owner ? fallback : []), [data?.playlists, fallback, owner]);
   const artworkByPlaylist = useMemo(() => new Map(fallback.map(playlist => [playlist.id, playlist])), [fallback]);
-  const byFolder = useMemo(() => new Map((data?.folders || []).map(folder => [folder.id, folder])), [data?.folders]);
+  const byFolder = useMemo(() => new Map(folders.map(folder => [folder.id, folder])), [folders]);
+  const foldersByParent = useMemo(() => {
+    const map = new Map<string | null, Folder[]>();
+    for (const folder of folders) {
+      const parent = folder.parent_folder_id ?? null;
+      const list = map.get(parent);
+      if (list) list.push(folder);
+      else map.set(parent, [folder]);
+    }
+    return map;
+  }, [folders]);
+  const unpinnedByFolder = useMemo(() => {
+    const map = new Map<string | null, Playlist[]>();
+    for (const playlist of playlists) {
+      if (playlist.pinned) continue;
+      const parent = playlist.folderId ?? null;
+      const list = map.get(parent);
+      if (list) list.push(playlist);
+      else map.set(parent, [playlist]);
+    }
+    return map;
+  }, [playlists]);
   const parentPath = (id: string): string => {
     const parts: string[] = []; let cursor: string | null = id;
     for (let depth = 0; cursor && depth < 16; depth++) { const folder = byFolder.get(cursor); if (!folder) break; parts.unshift(folder.name); cursor = folder.parent_folder_id; }
@@ -198,14 +220,32 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   const allPins = playlists.filter(playlist => playlist.pinned).sort((a, b) =>
     (a.pinPosition ?? Infinity) - (b.pinPosition ?? Infinity) ||
     a.name.localeCompare(b.name, "en", { numeric: true, sensitivity: "base" }) || a.id.localeCompare(b.id, "en"));
-  const tokens = normalizePlaylistSearch(query).trim().split(/\s+/).filter(Boolean);
+  const tokens = useMemo(() => normalizePlaylistSearch(query).trim().split(/\s+/).filter(Boolean), [query]);
   const searching = tokens.length > 0;
-  const matches = (name: string) => {
+  const matches = useCallback((name: string) => {
+    if (!tokens.length) return true;
     const normalized = normalizePlaylistSearch(name);
     return tokens.every(token => normalized.includes(token));
-  };
-  const visibleFolder = (folder: Folder): boolean => matches(folder.name) ||
-    playlists.some(playlist => playlist.folderId === folder.id && matches(playlist.name)) || folders.some(child => child.parent_folder_id === folder.id && visibleFolder(child));
+  }, [tokens]);
+  const visibleFolderIds = useMemo(() => {
+    if (!searching) return null;
+    const matched = new Set<string>();
+    const markAncestors = (folderId: string | null | undefined) => {
+      let cursor = folderId ?? null;
+      for (let depth = 0; cursor && depth < 16 && !matched.has(cursor); depth++) {
+        matched.add(cursor);
+        cursor = byFolder.get(cursor)?.parent_folder_id ?? null;
+      }
+    };
+    for (const folder of folders) {
+      if (matches(folder.name)) markAncestors(folder.id);
+    }
+    for (const playlist of playlists) {
+      if (playlist.folderId && matches(playlist.name)) markAncestors(playlist.folderId);
+    }
+    return matched;
+  }, [byFolder, folders, matches, playlists, searching]);
+  const visibleFolder = (folder: Folder): boolean => !visibleFolderIds || visibleFolderIds.has(folder.id);
   interface Visible { key: string; kind: "folder" | "playlist"; id: string; parent: string | null }
   const visible: Visible[] = [];
   const [dropMarker, setDropMarker] = useState<{ id: string; edge: "before" | "after" | "inside" } | null>(null);
@@ -284,8 +324,14 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
   };
   const actions = (item: Folder | Playlist, kind: Target["kind"], key: string) => {
     const folder = kind === "folder" ? item as Folder : null;
+    const menuOpen = menu === key;
+    if (!menuOpen) {
+      return folder ? <button type="button" className="folder-actions-trigger"
+        tabIndex={active === key ? 0 : -1} disabled={busy} aria-label={`Actions for ${item.name}`} title={`Actions for ${item.name}`} aria-haspopup="menu" aria-expanded={false}
+        onClick={event => { event.stopPropagation(); setActive(key); setMenu(key); }}>⋯</button> : null;
+    }
     const pinnedPlaylist = kind === "playlist" && item.pinned;
-    const siblings: (Folder | Playlist)[] = pinnedPlaylist ? allPins : kind === "folder" ? folders.filter(row => row.parent_folder_id === folder!.parent_folder_id).sort((a, b) => a.position - b.position)
+    const siblings: (Folder | Playlist)[] = pinnedPlaylist ? allPins : kind === "folder" ? (foldersByParent.get(folder!.parent_folder_id ?? null) || []).slice().sort((a, b) => a.position - b.position)
       : playlists.filter(row => (row.folderId ?? null) === ((item as Playlist).folderId ?? null)).sort((a, b) => (a.position ?? 2147483647) - (b.position ?? 2147483647));
     const reorderableSiblings = pinnedPlaylist || kind === "folder" ? siblings : siblings.filter(row => !row.pinned);
     const index = reorderableSiblings.findIndex(row => row.id === item.id);
@@ -299,10 +345,10 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
     const moveTo = (destination: string | null) => {
       void mutate(folder ? { kind: "folder", id: item.id, parentId: destination } : { kind: "playlist", id: item.id, folderId: destination });
     };
-    return <>{folder && <button type="button" className="folder-actions-trigger" ref={menu === key ? actionsAnchor : undefined}
-      tabIndex={active === key ? 0 : -1} disabled={busy} aria-label={`Actions for ${item.name}`} title={`Actions for ${item.name}`} aria-haspopup="menu" aria-expanded={menu === key}
-      onClick={event => { event.stopPropagation(); setActive(key); setMenu(menu === key ? "" : key); }}>⋯</button>}
-      {menu === key && <FloatingPanel key={choosingFolder ? "destinations" : "actions"} anchorRef={folder ? actionsAnchor : playlistActionsAnchor}
+    return <>{folder && <button type="button" className="folder-actions-trigger" ref={actionsAnchor}
+      tabIndex={active === key ? 0 : -1} disabled={busy} aria-label={`Actions for ${item.name}`} title={`Actions for ${item.name}`} aria-haspopup="menu" aria-expanded={true}
+      onClick={event => { event.stopPropagation(); setActive(key); setMenu(""); }}>⋯</button>}
+      <FloatingPanel key={choosingFolder ? "destinations" : "actions"} anchorRef={folder ? actionsAnchor : playlistActionsAnchor}
         className="folder-sort-menu folder-item-menu" aria-label={choosingFolder ? `Move ${item.name} to folder` : `${item.name} actions`} onClose={() => setMenu("")}>
         {choosingFolder ? <>
           <button type="button" role="menuitem" onClick={() => setChoosingFolder(false)}>‹ Back</button>
@@ -319,7 +365,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
           {folder ? <button type="button" role="menuitem" disabled={busy} onClick={() => { if (window.confirm(`Remove folder “${folder.name}”? Its playlists and subfolders will move up one level.`)) void mutate({ kind: "deleteFolder", id: folder.id }); }}>Remove folder</button>
             : <button type="button" role="menuitem" disabled={busy || !((item as Playlist).ownerUserId === owner || auth?.session?.role === "admin")} onClick={() => { void trashAction(item.id, false); }}>Move to Trash</button>}
         </>}
-      </FloatingPanel>}</>;
+      </FloatingPanel></>;
   };
   const renderPlaylist = (playlist: Playlist) => {
     const parent = playlist.folderId ?? null;
@@ -353,7 +399,9 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
       </div></li>;
   };
   const renderBranch = (parent: string | null, includeAll = false): React.ReactNode => {
-    return <>{folders.filter(folder => folder.parent_folder_id === parent && (!searching || includeAll || visibleFolder(folder))).sort(compareFolders).map(folder => {
+    const childFolders = (foldersByParent.get(parent) || []).filter(folder => !searching || includeAll || visibleFolder(folder)).sort(compareFolders);
+    const childPlaylists = (unpinnedByFolder.get(parent) || []).filter(playlist => !searching || includeAll || matches(playlist.name)).sort(compare);
+    return <>{childFolders.map(folder => {
       const key = `folder:${folder.id}`, open = expanded.has(folder.id) || searching; visible.push({ key, kind: "folder", id: folder.id, parent });
       return <li key={key} id={`${prefix}-${key}`} role="treeitem" aria-expanded={open} aria-selected={active === key} data-tree-key={key}
         onContextMenu={event => { if (data && !busy) { event.preventDefault(); event.stopPropagation(); setActive(key); setMenu(key); } }}
@@ -372,7 +420,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
           </button>{folder.pinned && <span className="folder-pin" aria-label="Pinned folder">◆</span>}{actions(folder, "folder", key)}
         </div>{open && <ul role="group">{renderBranch(folder.id, includeAll || (searching && matches(folder.name)))}</ul>}
       </li>;
-    })}{playlists.filter(playlist => !playlist.pinned && (playlist.folderId ?? null) === parent && (!searching || includeAll || matches(playlist.name))).sort(compare).map(renderPlaylist)}</>;
+    })}{childPlaylists.map(renderPlaylist)}</>;
   };
   const pinned = allPins.filter(playlist => matches(playlist.name));
   const content = <>{pinned.map(renderPlaylist)}{renderBranch(null)}</>;

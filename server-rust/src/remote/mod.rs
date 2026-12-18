@@ -31,7 +31,8 @@
 //!      and broadcasts updated `DEVICES`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -632,11 +633,49 @@ struct ConnectedClient {
     lease: Option<PlayerLease>,
     must_report_stopped: bool,
     queue: Option<Arc<TransferQueueState>>,
-    tx: mpsc::Sender<Value>,
+    tx: mpsc::Sender<Arc<OutboundFrame>>,
     disconnected: watch::Sender<RemoteSocketState>,
     deadline_changed: Arc<Notify>,
     tokens: f64,
     last_refill_ms: u64,
+}
+
+/// Outbound remote frame shared across broadcast recipients so large JSON payloads
+/// (such as `STATE_SYNC` with up to 1 MiB queues) are never deep-cloned under the hub
+/// mutex and are serialized to UTF-8 JSON at most once across all sockets.
+#[derive(Debug)]
+pub struct OutboundFrame {
+    value: Value,
+    serialized: OnceLock<Arc<str>>,
+}
+
+impl OutboundFrame {
+    /// Wraps a JSON value in a shareable outbound frame.
+    #[must_use]
+    pub fn new(value: Value) -> Arc<Self> {
+        Arc::new(Self {
+            value,
+            serialized: OnceLock::new(),
+        })
+    }
+
+    /// Serializes the frame to JSON at most once across all recipients (outside the hub mutex).
+    pub fn to_text(&self) -> Result<Arc<str>, serde_json::Error> {
+        if let Some(cached) = self.serialized.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let text: Arc<str> = serde_json::to_string(&self.value)?.into();
+        let _ = self.serialized.set(Arc::clone(&text));
+        Ok(text)
+    }
+}
+
+impl Deref for OutboundFrame {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
 }
 
 #[derive(Debug)]
@@ -744,7 +783,7 @@ impl RemoteControlHub {
         user_id: &str,
         session_id: &str,
         now_ms: u64,
-    ) -> Result<(String, mpsc::Receiver<Value>), &'static str> {
+    ) -> Result<(String, mpsc::Receiver<Arc<OutboundFrame>>), &'static str> {
         let mut guard = self
             .state
             .lock()
@@ -2361,6 +2400,7 @@ impl RemoteControlHub {
             .take(2)
             .count()
             == 2;
+        let frame = OutboundFrame::new(json!({ "type": "QUEUE_CHANGED" }));
         for client in guard.clients.values().filter(|client| {
             client.user_id == user_id
                 && client
@@ -2368,7 +2408,7 @@ impl RemoteControlHub {
                     .as_deref()
                     .is_some_and(|id| id != device_id || shared_device)
         }) {
-            let _ = client.tx.try_send(json!({ "type": "QUEUE_CHANGED" }));
+            let _ = client.tx.try_send(Arc::clone(&frame));
         }
     }
 
@@ -2378,12 +2418,13 @@ impl RemoteControlHub {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let frame = OutboundFrame::new(json!({ "type": "PLAYLISTS_CHANGED" }));
         for client in guard
             .clients
             .values()
             .filter(|client| client.user_id == user_id && client.playlist_updates)
         {
-            let _ = client.tx.try_send(json!({ "type": "PLAYLISTS_CHANGED" }));
+            let _ = client.tx.try_send(Arc::clone(&frame));
         }
     }
 
@@ -2510,14 +2551,37 @@ impl RemoteControlHub {
             if queue_changed {
                 payload["queue"] = json!(playback.queue.as_deref());
             }
-            for client in guard.clients.values().filter(|c| {
-                c.user_id == user_id && c.live_sync && Some(c.conn_id.as_str()) != initialize
-            }) {
-                let mut frame = payload.clone();
-                if let Some(generation) = generation(&client.conn_id) {
-                    frame["leaseGeneration"] = json!(generation);
+            let mut shared_frame: Option<Arc<OutboundFrame>> = None;
+            let recipients: Vec<&ConnectedClient> = guard
+                .clients
+                .values()
+                .filter(|c| {
+                    c.user_id == user_id && c.live_sync && Some(c.conn_id.as_str()) != initialize
+                })
+                .collect();
+            let owner_idx = recipients
+                .iter()
+                .position(|client| generation(&client.conn_id).is_some());
+            if let Some(idx) = owner_idx {
+                let owner_client = recipients[idx];
+                let owner_gen = generation(&owner_client.conn_id);
+                let mut owner_payload = if recipients.len() > 1 {
+                    payload.clone()
+                } else {
+                    std::mem::replace(&mut payload, Value::Null)
+                };
+                if let Some(gen_id) = owner_gen {
+                    owner_payload["leaseGeneration"] = json!(gen_id);
                 }
-                Self::send_to_client(client, frame);
+                Self::send_shared_to_client(owner_client, OutboundFrame::new(owner_payload));
+            }
+            if recipients.len() > usize::from(owner_idx.is_some()) {
+                let frame = shared_frame.get_or_insert_with(|| OutboundFrame::new(payload));
+                for (idx, client) in recipients.iter().enumerate() {
+                    if Some(idx) != owner_idx {
+                        Self::send_shared_to_client(client, Arc::clone(frame));
+                    }
+                }
             }
         }
     }
@@ -2549,14 +2613,14 @@ impl RemoteControlHub {
             })
             .collect();
 
-        let payload = json!({
+        let payload = OutboundFrame::new(json!({
             "type": "DEVICES",
             "devices": devices,
             "live_state_protocol": true,
-        });
+        }));
 
         for peer in peers {
-            Self::send_to_client(peer, payload.clone());
+            Self::send_shared_to_client(peer, Arc::clone(&payload));
         }
     }
 
@@ -2580,6 +2644,10 @@ impl RemoteControlHub {
     }
 
     fn send_to_client(client: &ConnectedClient, payload: Value) {
+        Self::send_shared_to_client(client, OutboundFrame::new(payload));
+    }
+
+    fn send_shared_to_client(client: &ConnectedClient, payload: Arc<OutboundFrame>) {
         if client.tx.try_send(payload).is_err() {
             client.disconnected.send_replace(RemoteSocketState::Disconnected);
         }
@@ -2649,7 +2717,7 @@ mod tests {
                 "duration_ms": 60_000.0, "playing": true, "volume": 1.0,
             }}),
         );
-        let receive = |rx: &mut mpsc::Receiver<Value>, name: &str| loop {
+        let receive = |rx: &mut mpsc::Receiver<Arc<OutboundFrame>>, name: &str| loop {
             let frame = rx.try_recv().unwrap();
             if frame["type"] == name {
                 break frame;
@@ -2916,7 +2984,7 @@ mod tests {
         };
         let send =
             |conn: &str, frame| hub.handle_message(conn, serde_json::from_value(frame).unwrap());
-        let receive = |rx: &mut mpsc::Receiver<Value>, kind: &str| loop {
+        let receive = |rx: &mut mpsc::Receiver<Arc<OutboundFrame>>, kind: &str| loop {
             let frame = rx.try_recv().unwrap();
             if frame["type"] == kind {
                 break frame;
@@ -3084,7 +3152,7 @@ mod tests {
                 .get("alice")
                 .cloned()
         };
-        let receive = |rx: &mut mpsc::Receiver<Value>, kind: &str| loop {
+        let receive = |rx: &mut mpsc::Receiver<Arc<OutboundFrame>>, kind: &str| loop {
             let frame = rx.try_recv().unwrap();
             if frame["type"] == kind {
                 break frame;
@@ -3303,7 +3371,7 @@ mod tests {
         };
         let (desktop, mut desktop_rx) = register("desktop");
         let (phone, mut phone_rx) = register("phone");
-        let receive = |rx: &mut mpsc::Receiver<Value>, kind: &str| loop {
+        let receive = |rx: &mut mpsc::Receiver<Arc<OutboundFrame>>, kind: &str| loop {
             let msg = rx.try_recv().unwrap();
             if msg["type"] == kind {
                 break msg;
@@ -3317,7 +3385,7 @@ mod tests {
                 }),
             )
         };
-        let active = |devices: Value| {
+        let active = |devices: Arc<OutboundFrame>| {
             devices["devices"]
                 .as_array()
                 .unwrap()
@@ -3548,7 +3616,7 @@ mod tests {
 
         hub.queue_changed("alice", "desktop-queue");
         assert_eq!(
-            follower.try_recv().unwrap(),
+            **follower.try_recv().unwrap(),
             json!({"type": "QUEUE_CHANGED"})
         );
         assert!(source.try_recv().is_err());
@@ -3593,7 +3661,7 @@ mod tests {
         let send = |connection: &str, frame| {
             hub.handle_message(connection, serde_json::from_value(frame).unwrap());
         };
-        let receive = |frames: &mut tokio::sync::mpsc::Receiver<Value>, kind: &str| {
+        let receive = |frames: &mut tokio::sync::mpsc::Receiver<Arc<OutboundFrame>>, kind: &str| {
             std::iter::from_fn(|| frames.try_recv().ok()).find(|frame| frame["type"] == kind).unwrap()
         };
         let state = |id, playing| json!({

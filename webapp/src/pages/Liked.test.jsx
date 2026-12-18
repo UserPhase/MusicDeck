@@ -6,6 +6,7 @@ import Liked from "./Liked";
 import { getStarred } from "../api/musicdeck";
 import { getPlaylists } from "../api/playlists";
 import { usePlayer } from "../context/PlayerContext";
+import { writeCachedLikedTracks } from "../services/storage/offlineLibraryCache";
 
 jest.mock("../api/musicdeck", () => ({
   getStarred: jest.fn(),
@@ -37,6 +38,8 @@ const toggleShuffle = jest.fn();
 
 beforeEach(() => {
   jest.clearAllMocks();
+  localStorage.clear();
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
   getStarred.mockResolvedValue(songs);
   getPlaylists.mockResolvedValue([]);
   usePlayer.mockReturnValue({
@@ -97,4 +100,18 @@ test("adds all liked songs to the queue from the page options menu", async () =>
   expect(addToQueue).toHaveBeenNthCalledWith(1, songs[0], 0, songs);
   expect(addToQueue).toHaveBeenNthCalledWith(2, songs[1], 1, songs);
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+});
+
+test("renders cached liked songs in airplane mode without requiring a network fetch", async () => {
+  localStorage.setItem("musicdeck:downloads-owner", "alice");
+  writeCachedLikedTracks("alice", songs);
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+  try {
+    renderLiked();
+    expect(await screen.findByRole("button", { name: "First song" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Second song" })).toBeInTheDocument();
+    expect(getStarred).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  }
 });

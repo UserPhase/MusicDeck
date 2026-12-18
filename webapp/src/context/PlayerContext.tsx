@@ -72,6 +72,11 @@ import { newestPeerQueue, useAccountQueue } from "../hooks/useAccountQueue";
 import type { QueueCheckpoint, QueueContent } from "../services/storage/QueueDatabase";
 import { sanitizeQueueTrack } from "../services/storage/QueueDatabase";
 import { restoreNativeQueueEntries } from "../services/audio/AndroidAudioOutput";
+import {
+  notifyRemoteVolumeHud,
+  subscribeAndroidRemoteVolume,
+  syncAndroidRemoteVolumeState,
+} from "../services/androidRemoteVolume";
 import { androidTrackArtworkUrls } from "../services/storage/offlineArtwork";
 import { createListeningTracker } from "../utils/listeningTracker";
 import { gainToPerceptualVolume, perceptualVolumeToGain } from "../utils/volume";
@@ -94,6 +99,12 @@ import { PLAYBACK_BLOCKED_MESSAGE } from "../services/audio/PlaybackEngine";
 import type { PlaybackEngine } from "../services/audio/PlaybackEngine";
 import { replayGainLevel } from "../services/audio/outputs";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import {
+  readCachedLikedTracks,
+  readCachedRecentlyPlayed,
+  writeCachedLikedTracks,
+  writeCachedRecentlyPlayed,
+} from "../services/storage/offlineLibraryCache";
 import {
   CROSSFADE_MAX_SECONDS,
   CROSSFADE_MIN_SECONDS,
@@ -192,6 +203,7 @@ export interface PlayerContextValue {
   crossfadeDuration: number;
   streamQuality: StreamQuality;
   streamQualityDetails: StreamQualityDetails;
+  setStreamInspectorOpen?: (open: boolean) => void;
   applyStreamQuality: (quality: StreamQuality) => Promise<void>;
   downloadQuality: DownloadQuality;
   isReplayGainEnabled: boolean;
@@ -1019,12 +1031,19 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       audioDuration: audioDurationInfo.audioDuration,
     };
   }, [currentEntry, audioDurationInfo]);
+  const streamInspectorCountRef = useRef(0);
+  const [streamInspectorOpen, setStreamInspectorOpenState] = useState(false);
+  const setStreamInspectorOpen = useCallback((open: boolean) => {
+    streamInspectorCountRef.current = Math.max(0, streamInspectorCountRef.current + (open ? 1 : -1));
+    setStreamInspectorOpenState(streamInspectorCountRef.current > 0);
+  }, []);
   const resolvedCurrentAudio = currentEntryId ? sourceCacheRef.current.get(currentEntryId) : undefined;
   const streamQualityDetails = useStreamQualityDetails({
     engine, trackId: currentSong ? String(currentSong.id) : null,
     streamUrl: resolvedCurrentAudio?.url ?? null, userId: isAuthenticated ? sessionId : null,
     preview: isPreview, serverNormalized: resolvedCurrentAudio?.normalized ?? false,
     enabled: features.streamInspection,
+    livePolling: streamInspectorOpen,
   });
 
   /** Engine position when it is playing this entry; otherwise the last known UI position. */
@@ -2058,7 +2077,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
   };
   const persistedQueue = usePersistentQueue(store, { ownerId: engine ? localQueueOwner : null,
     canPersist: () => !transferTransaction.current,
-    checkpointKey: `${Math.floor(currentTime)}:${volume}:${isShuffleEnabled}:${isAlbumAware}:${shuffleMode}:${restorePending}:${loopPlaylistId ?? ""}`,
+    checkpointKey: `${Math.floor(currentTime / 5)}:${volume}:${isShuffleEnabled}:${isAlbumAware}:${shuffleMode}:${restorePending}:${loopPlaylistId ?? ""}`,
     getCheckpoint: () => queueCheckpointRef.current(), onError: setQueuePersistenceError, onReady: setHydratedQueueUserId,
     restoreActive: engine?.nativeOutput ? async (owner, isCurrent, savedQueue) => {
       const saved = await savedQueue;
@@ -2455,7 +2474,21 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
 
   useEffect(() => {
     if (!isAuthenticated) {
-      if (authIsLoading || localQueueOwner) return undefined;
+      if (authIsLoading) return undefined;
+      if (localQueueOwner) {
+        const cached = readCachedLikedTracks(localQueueOwner);
+        if (cached.length) {
+          const deduped = deduplicateEquivalentTracks(cached as Song[]);
+          setLikedTracks(deduped);
+          setLikedSongIds(new Set(deduped.map((song) => String(song.id))));
+        }
+        const cachedRecent = readCachedRecentlyPlayed(localQueueOwner);
+        if (cachedRecent.length) {
+          setRecentlyPlayed(normalizeRecentlyPlayed(cachedRecent as Song[]));
+          setRecentHistoryOwner(localQueueOwner);
+        }
+        return undefined;
+      }
       resetPlayer();
       return undefined;
     }
@@ -2470,10 +2503,26 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
           const deduped = deduplicateEquivalentTracks((starred || []) as Song[]);
           setLikedTracks(deduped);
           setLikedSongIds(new Set(deduped.map((song) => String(song.id))));
+          writeCachedLikedTracks(sessionId, deduped);
         }
       } catch (error) {
         console.error("Could not load liked songs:", error);
+        if (!cancelled) {
+          const cached = readCachedLikedTracks(sessionId);
+          if (cached.length) {
+            const deduped = deduplicateEquivalentTracks(cached as Song[]);
+            setLikedTracks(deduped);
+            setLikedSongIds(new Set(deduped.map((song) => String(song.id))));
+          }
+        }
       }
+    }
+
+    const cachedRecent = features.listeningEvents ? readCachedRecentlyPlayed(sessionId) : [];
+    if (cachedRecent.length) {
+      shuffleDataOwnerRef.current.recent = sessionId;
+      setRecentlyPlayed(normalizeRecentlyPlayed(cachedRecent as Song[]));
+      setRecentHistoryOwner(sessionId);
     }
 
     async function loadRecentlyPlayed() {
@@ -2481,8 +2530,10 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       try {
         const recent = await getRecentlyPlayed({ tasteOnly: true });
         if (!cancelled && requestId === recentRequest) {
+          const normalized = normalizeRecentlyPlayed(recent);
           shuffleDataOwnerRef.current.recent = sessionId;
-          setRecentlyPlayed(normalizeRecentlyPlayed(recent));
+          setRecentlyPlayed(normalized);
+          writeCachedRecentlyPlayed(sessionId, normalized);
         }
       } catch { /* The player can run without account listening history. */ }
       finally {
@@ -3093,7 +3144,10 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     capture: captureRemotePlayback,
     queue: liveQueue,
     setPlaybackLeaseDeadline: deadline => engineRef.current?.setPlaybackLeaseDeadline(deadline),
-    canFenceBackgroundOutput: () => engineRef.current?.canFenceBackgroundOutput() ?? true,
+    // Desktop intentionally disables Web Audio (`audioContext: null`) and runs WebView2 with
+    // background timer throttling disabled, so its lease renewal and fence timers remain live
+    // when unfocused, minimized, or hidden in the system tray.
+    canFenceBackgroundOutput: () => desktop || (engineRef.current?.canFenceBackgroundOutput() ?? true),
     pause: () => {
       cancelRestoreResume();
       storeRef.current.cancelPendingLoad();
@@ -3159,9 +3213,40 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       if (command.type === "PLAY_PLAYLIST") {
         if (remote.isRemote) throw new Error("The active player changed. Try playing the playlist again.");
         const { playlistId, startIndex, fromHere, view, order } = command.selection;
-        const playlist = await getPlaylist(playlistId, signal, { cache: "no-store" });
+        const REMOTE_PLAYLIST_WINDOW_LIMIT = 200;
+        const MAX_REMOTE_PLAYLIST_ITEMS = 20_000;
+        const first = await getPlaylist(playlistId, signal, {
+          cache: "no-store",
+          window: { offset: 0, limit: REMOTE_PLAYLIST_WINDOW_LIMIT },
+        });
         checkCancellation();
-        if (!playlist) throw new Error("This playlist is no longer available.");
+        if (!first) throw new Error("This playlist is no longer available.");
+        const accumulatedEntries = Array.isArray(first.entry) ? [...first.entry] : [];
+        const accumulatedItemIds = Array.isArray(first.itemIds) ? [...first.itemIds] : [];
+        let nextOffset = first.window?.nextOffset ?? null;
+        while (nextOffset != null && accumulatedItemIds.length < MAX_REMOTE_PLAYLIST_ITEMS) {
+          const offset = nextOffset;
+          const page = await getPlaylist(playlistId, signal, {
+            cache: "no-store",
+            window: {
+              offset,
+              limit: REMOTE_PLAYLIST_WINDOW_LIMIT,
+              editRevision: first.editRevision,
+              sharingRevision: first.sharingRevision,
+            },
+          });
+          checkCancellation();
+          if (!page || page.id !== first.id || page.songCount !== first.songCount ||
+              page.editRevision !== first.editRevision || page.sharingRevision !== first.sharingRevision ||
+              page.window?.offset !== offset || !page.itemIds?.length ||
+              (page.window.nextOffset != null && page.window.nextOffset <= offset)) {
+            throw new Error("The playlist order changed. Refresh the playlist and try again.");
+          }
+          for (const itemId of page.itemIds) accumulatedItemIds.push(itemId);
+          for (const track of page.entry || []) accumulatedEntries.push(track);
+          nextOffset = page.window.nextOffset;
+        }
+        const playlist = { ...first, entry: accumulatedEntries, itemIds: accumulatedItemIds };
         const tracks = playlistViewTracks(playlist.entry, view);
         if (!tracks.length) throw new Error("There are no matching playlist tracks to play.");
         if (!tracks[startIndex] || playlistOrder(tracks) !== order) {
@@ -3486,6 +3571,97 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     if (remotePlayer || castRendering) engine?.sleepTimer.cancel();
   }, [engine, remotePlayer, castRendering]);
   useEffect(() => () => { if (!engine?.isNativeOutput) engine?.sleepTimer.cancel(); }, [engine, localQueueOwner]);
+
+  const remoteVolumeActive = Boolean(remotePlayer || castRendering);
+  const remoteVolumeTargetKey = remotePlayer
+    ? `remote:${remotePlayer.device_id}`
+    : castRendering
+      ? `cast:${cast.device || "cast"}`
+      : null;
+  const remoteVolumeDeviceName = remotePlayer?.device_name || cast.device || "Remote device";
+  const reportedRemoteVolume = remotePlayer
+    ? remotePlayer.volume
+    : castRendering && cast.volume !== null
+      ? gainToPerceptualVolume(cast.volume)
+      : volume;
+  const [remoteVolumeOverride, setRemoteVolumeOverride] = useState<{
+    targetKey: string;
+    volume: number;
+  } | null>(null);
+  const remoteVolumeOverrideTimerRef = useRef<number | null>(null);
+
+  const setOptimisticRemoteVolume = useCallback((targetKey: string, nextVolume: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVolume));
+    setRemoteVolumeOverride({ targetKey, volume: clamped });
+    if (remoteVolumeOverrideTimerRef.current !== null) {
+      window.clearTimeout(remoteVolumeOverrideTimerRef.current);
+    }
+    remoteVolumeOverrideTimerRef.current = window.setTimeout(() => {
+      remoteVolumeOverrideTimerRef.current = null;
+      setRemoteVolumeOverride((current) => (current?.targetKey === targetKey ? null : current));
+    }, 1200);
+  }, []);
+
+  useEffect(() => {
+    if (!remoteVolumeTargetKey) {
+      if (remoteVolumeOverrideTimerRef.current !== null) {
+        window.clearTimeout(remoteVolumeOverrideTimerRef.current);
+        remoteVolumeOverrideTimerRef.current = null;
+      }
+      setRemoteVolumeOverride(null);
+      return;
+    }
+    setRemoteVolumeOverride((current) => {
+      if (!current) return null;
+      if (current.targetKey !== remoteVolumeTargetKey) return null;
+      if (Math.abs(reportedRemoteVolume - current.volume) <= 0.01) return null;
+      return current;
+    });
+  }, [remoteVolumeTargetKey, reportedRemoteVolume]);
+
+  useEffect(() => () => {
+    if (remoteVolumeOverrideTimerRef.current !== null) {
+      window.clearTimeout(remoteVolumeOverrideTimerRef.current);
+      remoteVolumeOverrideTimerRef.current = null;
+    }
+  }, []);
+
+  const displayedRemoteVolume = remoteVolumeOverride && remoteVolumeOverride.targetKey === remoteVolumeTargetKey
+    ? remoteVolumeOverride.volume
+    : reportedRemoteVolume;
+
+  useEffect(() => {
+    syncAndroidRemoteVolumeState({
+      active: remoteVolumeActive,
+      volume: remoteVolumeActive ? displayedRemoteVolume : volume,
+      deviceName: remoteVolumeActive ? remoteVolumeDeviceName : null,
+    });
+  }, [remoteVolumeActive, displayedRemoteVolume, remoteVolumeDeviceName, volume]);
+
+  useEffect(() => () => {
+    syncAndroidRemoteVolumeState({ active: false, volume: 0, deviceName: null });
+  }, []);
+
+  const applyHardwareRemoteVolumeRef = useRef<(nextVolume: number) => void>(() => {});
+  applyHardwareRemoteVolumeRef.current = (nextVolume: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVolume));
+    if (remotePlayer && remoteVolumeTargetKey) {
+      setOptimisticRemoteVolume(remoteVolumeTargetKey, clamped);
+      void controlRemote({ type: "SET_VOLUME", volume: clamped });
+      notifyRemoteVolumeHud({ volume: clamped, deviceName: remoteVolumeDeviceName });
+      return;
+    }
+    if (castRendering && remoteVolumeTargetKey) {
+      setOptimisticRemoteVolume(remoteVolumeTargetKey, clamped);
+      engineRef.current?.setVolume(perceptualVolumeToGain(clamped));
+      notifyRemoteVolumeHud({ volume: clamped, deviceName: remoteVolumeDeviceName });
+    }
+  };
+
+  useEffect(() => subscribeAndroidRemoteVolume(({ volume: nextVolume }) => {
+    applyHardwareRemoteVolumeRef.current(nextVolume);
+  }), []);
+
   const value: PlayerContextValue = {
     audioEngine: engine,
     sleepAlbumKeys,
@@ -3552,13 +3728,14 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     playbackMessage: remotePlayer ? remote.error || (activeDevice ? playbackMessage : "The active device is reconnecting.") : playbackMessage,
     // Retained for existing layouts; loudness analysis never blocks playback.
     isPreparingPlayback: false,
-    volume: remotePlayer ? remotePlayer.volume : castRendering && cast.volume !== null ? gainToPerceptualVolume(cast.volume) : accountQueue?.checkpoint.volume ?? volume,
+    volume: remoteVolumeActive ? displayedRemoteVolume : accountQueue?.checkpoint.volume ?? volume,
     transitionMode,
     crossfadeDuration,
     streamQuality,
     streamQualityDetails: remotePlayer || castRendering ? { source: null, output: null, pipeline: null, delivery: null,
       loading: false, error: "", note: `Audio is rendered on ${remotePlayer?.device_name || cast.device || "the Cast receiver"}. Receiver decoding and output properties are not exposed by this browser.`,
       preview: false, serverNormalized: false } : streamQualityDetails,
+    setStreamInspectorOpen,
     applyStreamQuality,
     downloadQuality,
     isReplayGainEnabled,
@@ -3623,7 +3800,10 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       if (Number.isFinite(seconds)) takeAccountQueue(accountIndex, false, Math.max(0, seconds));
     } : seekToSeconds,
     changeVolume: remotePlayer ? (value) => {
-      if (Number.isFinite(value)) void controlRemote({ type: "SET_VOLUME", volume: Math.max(0, Math.min(1, value)) });
+      if (!Number.isFinite(value)) return;
+      const clamped = Math.max(0, Math.min(1, value));
+      if (remoteVolumeTargetKey) setOptimisticRemoteVolume(remoteVolumeTargetKey, clamped);
+      void controlRemote({ type: "SET_VOLUME", volume: clamped });
     }
       : pausedAccountQueue ? (value) => { takeAccountQueue(); changeVolume(value); } : changeVolume,
     changeTransitionMode,

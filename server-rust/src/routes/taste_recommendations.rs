@@ -464,8 +464,9 @@ async fn get_recommendations_handler(
         };
         let items = state
             .recommendations()
-            .recommend(
+            .recommend_with_snapshots(
                 &catalog,
+                state.catalog_snapshots(),
                 &RecommendationContext {
                     user_id: auth.user.id,
                     kind,
@@ -504,7 +505,7 @@ async fn get_recommendations_handler(
     let kinds = if requested.is_empty() { &default_kinds[..] } else { &requested };
     let sections = state
         .recommendations()
-        .sections(&catalog, &auth.user.id, kinds, limit)
+        .sections_with_snapshots(&catalog, state.catalog_snapshots(), &auth.user.id, kinds, limit)
         .await;
 
     Ok((
@@ -585,8 +586,9 @@ async fn get_radio_handler(
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let items = state
         .recommendations()
-        .radio(
+        .radio_with_snapshots(
             &catalog,
+            state.catalog_snapshots(),
             &auth.user.id,
             RecommendationSeed {
                 seed_type,
@@ -615,7 +617,11 @@ async fn get_library_health_handler(
     };
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let insights = LibraryInsightsService::new(pool.clone(), catalog);
-    Ok((StatusCode::OK, Json(insights.health().await)).into_response())
+    Ok((
+        StatusCode::OK,
+        Json(insights.health_with_snapshots(state.catalog_snapshots()).await),
+    )
+        .into_response())
 }
 
 async fn get_library_insights_statistics_handler(
@@ -631,7 +637,11 @@ async fn get_library_insights_statistics_handler(
     let insights = LibraryInsightsService::new(pool.clone(), catalog);
     Ok((
         StatusCode::OK,
-        Json(insights.statistics(&auth.user.id).await),
+        Json(
+            insights
+                .statistics_with_snapshots(&auth.user.id, state.catalog_snapshots())
+                .await,
+        ),
     )
         .into_response())
 }
@@ -905,8 +915,9 @@ async fn post_radio_handler(
     let items = if seed_id.is_empty() {
         state
             .recommendations()
-            .recommend(
+            .recommend_with_snapshots(
                 &catalog,
+                state.catalog_snapshots(),
                 &RecommendationContext {
                     user_id: auth.user.id,
                     kind: RecommendationKind::Discover,
@@ -918,8 +929,9 @@ async fn post_radio_handler(
     } else {
         state
             .recommendations()
-            .radio(
+            .radio_with_snapshots(
                 &catalog,
+                state.catalog_snapshots(),
                 &auth.user.id,
                 RecommendationSeed {
                     seed_type,
@@ -959,7 +971,11 @@ async fn get_library_collection_handler(
     let insights = LibraryInsightsService::new(pool.clone(), catalog);
     Ok((
         StatusCode::OK,
-        Json(insights.statistics(&auth.user.id).await),
+        Json(
+            insights
+                .statistics_with_snapshots(&auth.user.id, state.catalog_snapshots())
+                .await,
+        ),
     )
         .into_response())
 }
@@ -1027,7 +1043,11 @@ async fn get_library_collector_handler(
     let insights = LibraryInsightsService::new(pool.clone(), catalog);
     Ok((
         StatusCode::OK,
-        Json(insights.statistics(&auth.user.id).await),
+        Json(
+            insights
+                .statistics_with_snapshots(&auth.user.id, state.catalog_snapshots())
+                .await,
+        ),
     )
         .into_response())
 }

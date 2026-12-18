@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { getAlbum, getAlbums, getArtists, getCoverUrl, getPersonalizedDiscovery, getRecentlyAddedSongs } from "../api/musicdeck";
+import { artistOverviewQueryClient, libraryCatalogQueryKey } from "../api/artistOverviewQuery";
+import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
 import { usePrivacy } from "../context/PrivacyContext";
 import { externalDiscoveryService } from "../services/externalDiscovery";
@@ -23,10 +25,51 @@ import { uniqueTracks } from "../utils/uniqueTracks";
 
 const SHELF_SIZE = 7;
 const TRACK_SIZE = 6;
+const EXPLORE_QUERY_STALE_MS = 5 * 60_000;
 const feedKeys = ["featured", "popularArtists", "popularAlbums", "popularTracks", "discoverTracks", "discoverArtists", "discoverAlbums"];
 const localFeedKeys = ["discoverTracks", "discoverAlbums", "discoverArtists"];
 const initialFeeds = () => Object.fromEntries(feedKeys.map((key) => [key, { items: [], loading: true, error: null }]));
 const nameOf = (item) => item?.name || item?.title || "Unknown";
+
+function personalizedFeedPatch(data) {
+  const fields = { discoverTracks: "tracks", discoverArtists: "artists", discoverAlbums: "albums" };
+  return Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, {
+    items: Array.isArray(data?.[field]) ? data[field] : [],
+    loading: false,
+    error: null,
+    empty: data?.message || `No new ${field === "tracks" ? "songs" : field} are available to discover right now.`,
+    notice: key === "discoverTracks" ? data?.message : null,
+  }]));
+}
+
+function chartsFeedPatch(charts) {
+  return {
+    featured: { items: Array.isArray(charts?.albums) ? charts.albums.slice(0, 3) : [], loading: false, error: null },
+    popularArtists: { items: Array.isArray(charts?.artists) ? charts.artists : [], loading: false, error: null },
+    popularAlbums: { items: Array.isArray(charts?.albums) ? charts.albums : [], loading: false, error: null },
+    popularTracks: { items: Array.isArray(charts?.tracks) ? charts.tracks : [], loading: false, error: null },
+  };
+}
+
+function hydrateInitialExploreFeeds(local, baseKey) {
+  const feeds = initialFeeds();
+  if (local) {
+    const cachedTracks = artistOverviewQueryClient.getQueryData([...baseKey, "explore-local-tracks"]);
+    const cachedAlbums = artistOverviewQueryClient.getQueryData([...baseKey, "explore-local-albums"]);
+    const cachedArtists = artistOverviewQueryClient.getQueryData([...baseKey, "explore-local-artists"]);
+    if (Array.isArray(cachedTracks)) feeds.discoverTracks = { items: cachedTracks, loading: false, error: null };
+    if (Array.isArray(cachedAlbums)) feeds.discoverAlbums = { items: cachedAlbums, loading: false, error: null };
+    if (Array.isArray(cachedArtists)) feeds.discoverArtists = { items: cachedArtists, loading: false, error: null };
+    return feeds;
+  }
+  const cachedCharts = artistOverviewQueryClient.getQueryData([...baseKey, "explore-external-charts"]);
+  const cachedPersonalized = artistOverviewQueryClient.getQueryData([...baseKey, "explore-personalized"]);
+  return {
+    ...feeds,
+    ...(cachedCharts ? chartsFeedPatch(cachedCharts) : {}),
+    ...(cachedPersonalized ? personalizedFeedPatch(cachedPersonalized) : {}),
+  };
+}
 
 function Header({ id, title, subtitle, featured = false }) {
   return <div className={`explore-section-heading${featured ? " explore-section-heading--featured" : ""}`}><div><h2 id={id}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div></div>;
@@ -87,11 +130,17 @@ function TrackPanel({ id, title, subtitle, feed, onPlay, mobile, soundcloud }) {
   </section>;
 }
 
-function ExploreContent({ local = false, soundcloud = false }) {
-  const [feeds, setFeeds] = useState(initialFeeds);
+function ExploreContent({ local = false, soundcloud = false, accountId = null }) {
+  const queryBaseKey = useMemo(() => libraryCatalogQueryKey(accountId), [accountId]);
+  const [feeds, setFeeds] = useState(() => hydrateInitialExploreFeeds(local, queryBaseKey));
   const [heroColor, setHeroColor] = useState(null);
   const [actionMessage, setActionMessage] = useState("");
-  const [personalizedDiscovery, setPersonalizedDiscovery] = useState(true);
+  const [personalizedDiscovery, setPersonalizedDiscovery] = useState(() => {
+    const cached = !local
+      ? artistOverviewQueryClient.getQueryData([...queryBaseKey, "explore-personalized"])
+      : null;
+    return cached ? Boolean(cached.personalized) : true;
+  });
   const isPersonalized = (feed) => personalizedDiscovery
     && (!feed.items.length || feed.items.some((item) => item.discoveryGroup !== "popular"));
   const discoverySubtitle = (feed) => isPersonalized(feed) ? "Favourite artists and new connections" : "Popular picks to get started";
@@ -110,58 +159,106 @@ function ExploreContent({ local = false, soundcloud = false }) {
       Promise.resolve().then(loader).then((items) => {
         if (active) setFeeds((previous) => ({ ...previous, [key]: { items: Array.isArray(items) ? items : [], loading: false, error: null } }));
       }).catch((error) => {
-        if (active) setFeeds((previous) => ({ ...previous, [key]: { items: [], loading: false, error: error.message || "Could not load this section." } }));
+        if (active) {
+          setFeeds((previous) => {
+            if (previous[key]?.items?.length) return { ...previous, [key]: { ...previous[key], loading: false, error: null } };
+            return { ...previous, [key]: { items: [], loading: false, error: error.message || "Could not load this section." } };
+          });
+        }
       });
     };
     if (local) {
-      load("discoverTracks", () => getRecentlyAddedSongs(MOBILE_DISCOVERY_TRACK_LIMIT));
-      load("discoverAlbums", () => getAlbums(SHELF_SIZE));
-      load("discoverArtists", async () => (await getArtists()).slice()
-        .sort((left, right) => (left.playCount ?? 0) - (right.playCount ?? 0)).slice(0, SHELF_SIZE));
+      load("discoverTracks", () => artistOverviewQueryClient.fetchQuery({
+        queryKey: [...queryBaseKey, "explore-local-tracks"],
+        queryFn: () => getRecentlyAddedSongs(MOBILE_DISCOVERY_TRACK_LIMIT),
+      }));
+      load("discoverAlbums", () => artistOverviewQueryClient.fetchQuery({
+        queryKey: [...queryBaseKey, "explore-local-albums"],
+        queryFn: () => getAlbums(SHELF_SIZE),
+      }));
+      load("discoverArtists", () => artistOverviewQueryClient.fetchQuery({
+        queryKey: [...queryBaseKey, "explore-local-artists"],
+        queryFn: async () => (await getArtists()).slice()
+          .sort((left, right) => (left.playCount ?? 0) - (right.playCount ?? 0)).slice(0, SHELF_SIZE),
+      }));
       return () => { active = false; };
     }
-    load("featured", externalDiscoveryService.getFeatured);
-    load("popularArtists", externalDiscoveryService.getPopularArtists);
-    load("popularAlbums", externalDiscoveryService.getPopularAlbums);
-    load("popularTracks", async () => {
-      const tracks = await externalDiscoveryService.getPopularTracks();
-      if (active) {
-        setFeeds((previous) => ({
-          ...previous,
-          popularTracks: { items: tracks, loading: false, error: null },
-        }));
-      }
-      externalDiscoveryService.hydrateMissingPreviews(tracks)
-        .then((hydrated) => {
-          if (active) {
+
+    const chartsKey = [...queryBaseKey, "explore-external-charts"];
+    artistOverviewQueryClient.fetchQuery({
+      queryKey: chartsKey,
+      staleTime: EXPLORE_QUERY_STALE_MS,
+      queryFn: async () => {
+        const [featured, artists, albums, tracks] = await Promise.all([
+          externalDiscoveryService.getFeatured(),
+          externalDiscoveryService.getPopularArtists(),
+          externalDiscoveryService.getPopularAlbums(),
+          externalDiscoveryService.getPopularTracks(),
+        ]);
+        return {
+          featured: Array.isArray(featured) ? featured : [],
+          artists: Array.isArray(artists) ? artists : [],
+          albums: Array.isArray(albums) ? albums : [],
+          tracks: Array.isArray(tracks) ? tracks : [],
+        };
+      },
+    }).then((charts) => {
+      if (!active) return;
+      setFeeds((previous) => ({ ...previous, ...chartsFeedPatch(charts) }));
+      const tracks = Array.isArray(charts.tracks) ? charts.tracks : [];
+      if (tracks.some((track) => !track.previewUrl)) {
+        externalDiscoveryService.hydrateMissingPreviews(tracks)
+          .then((hydrated) => {
+            if (!active) return;
+            artistOverviewQueryClient.setQueryData(chartsKey, (current) => (
+              current ? { ...current, tracks: hydrated } : current
+            ));
             setFeeds((previous) => ({
               ...previous,
               popularTracks: { ...previous.popularTracks, items: hydrated },
             }));
-          }
-        })
-        .catch((error) => {
-          console.warn("Could not resolve previews for external chart tracks:", error);
-        });
-      return tracks;
-    });
-    getPersonalizedDiscovery().then((data) => {
-      if (!active) return;
-      const fields = { discoverTracks: "tracks", discoverArtists: "artists", discoverAlbums: "albums" };
-      setPersonalizedDiscovery(Boolean(data.personalized));
-      setFeeds((previous) => ({ ...previous, ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, {
-        items: Array.isArray(data[field]) ? data[field] : [], loading: false, error: null,
-        empty: data.message || `No new ${field === "tracks" ? "songs" : field} are available to discover right now.`,
-        notice: key === "discoverTracks" ? data.message : null,
-      }])) }));
+          })
+          .catch((error) => {
+            console.warn("Could not resolve previews for external chart tracks:", error);
+          });
+      }
     }).catch((error) => {
       if (!active) return;
-      setFeeds((previous) => ({ ...previous, ...Object.fromEntries(["discoverTracks", "discoverArtists", "discoverAlbums"].map((key) => [key, {
-        items: [], loading: false, error: error.message || "Personalised discovery is temporarily unavailable.",
-      }])) }));
+      const message = error.message || "Could not load this section.";
+      setFeeds((previous) => ({
+        ...previous,
+        ...Object.fromEntries(["featured", "popularArtists", "popularAlbums", "popularTracks"].map((key) => [
+          key,
+          previous[key]?.items?.length
+            ? { ...previous[key], loading: false, error: null }
+            : { items: [], loading: false, error: message },
+        ])),
+      }));
+    });
+
+    artistOverviewQueryClient.fetchQuery({
+      queryKey: [...queryBaseKey, "explore-personalized"],
+      staleTime: EXPLORE_QUERY_STALE_MS,
+      queryFn: () => getPersonalizedDiscovery(),
+    }).then((data) => {
+      if (!active) return;
+      setPersonalizedDiscovery(Boolean(data.personalized));
+      setFeeds((previous) => ({ ...previous, ...personalizedFeedPatch(data) }));
+    }).catch((error) => {
+      if (!active) return;
+      const message = error.message || "Personalised discovery is temporarily unavailable.";
+      setFeeds((previous) => ({
+        ...previous,
+        ...Object.fromEntries(["discoverTracks", "discoverArtists", "discoverAlbums"].map((key) => [
+          key,
+          previous[key]?.items?.length
+            ? { ...previous[key], loading: false, error: null }
+            : { items: [], loading: false, error: message },
+        ])),
+      }));
     });
     return () => { active = false; };
-  }, [local, offlineMode]);
+  }, [local, offlineMode, queryBaseKey]);
 
   const leadArtwork = mobile ? null : getCoverUrl(feeds.featured.items[0]?.coverArt, 640);
   useEffect(() => {
@@ -324,11 +421,13 @@ function ExploreContent({ local = false, soundcloud = false }) {
 export default function Explore({ soundcloud = false }) {
   const { canMetadata, policy } = usePrivacy();
   const mobile = useMobileLayout();
-  if (!canMetadata && (mobile || soundcloud)) return <ExploreContent key="local" local soundcloud={soundcloud} />;
+  const accountId = useAuth()?.session?.id ?? null;
+  const scopeKey = JSON.stringify(libraryCatalogQueryKey(accountId));
+  if (!canMetadata && (mobile || soundcloud)) return <ExploreContent key={`local:${scopeKey}`} local soundcloud={soundcloud} accountId={accountId} />;
   if (!canMetadata) return <section className="privacy-banner" role="status">
     <h1>{policy?.localOnly || policy?.enforcedByEnvironment ? "Local-Only Mode Enabled" : "External Discovery Disabled"}</h1>
     <p>{policy?.localOnly || policy?.enforcedByEnvironment ? "Local-Only Mode Enabled. Outbound metadata services are offline." : "Outbound metadata services are disabled by your administrator."}</p>
     <Link to="/albums">Browse your local albums</Link>
   </section>;
-  return <ExploreContent key="external" soundcloud={soundcloud} />;
+  return <ExploreContent key={`external:${scopeKey}`} soundcloud={soundcloud} accountId={accountId} />;
 }

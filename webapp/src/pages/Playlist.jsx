@@ -37,13 +37,23 @@ import {
   editPlaylistTracks,
 } from "../api/playlists";
 
+import { useAuth } from "../context/AuthContext";
 import { usePlayer } from "../context/PlayerContext";
+import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import { rememberedDownloadOwnerSync } from "../services/storage/offlineIdentity";
+import {
+  readCachedPlaylist,
+  readCachedPlaylists,
+  writeCachedPlaylist,
+} from "../services/storage/offlineLibraryCache";
 import "../styles/playlist-organization.css";
 
 const playlistLocale = new Intl.Collator().resolvedOptions().locale;
 const EMPTY_TRACKS = [];
 const PLAYLIST_WINDOW_SIZE = 64;
+const PLAYLIST_PAGE_LIMIT = 200;
+const EAGER_PLAYLIST_MAX_TRACKS = 500;
 
 function PlaylistDescription({ description, mobile }) {
   const id = useId();
@@ -85,6 +95,9 @@ function Playlist() {
 
   const { id } = useParams();
   const mobile = useMobileLayout();
+  const auth = useAuth();
+  const cacheOwner = auth?.session?.id || auth?.offlineOwner || rememberedDownloadOwnerSync();
+  const offlineMode = useIsOfflineMode();
 
 
   const [playlist, setPlaylist] =
@@ -120,8 +133,10 @@ function Playlist() {
   const batchLock = useRef(false);
   const pageGeneration = useRef(0);
   const detailRequest = useRef(null);
+  const moreRequest = useRef(null);
   const playbackIntent = useRef(0);
   const [windowError, setWindowError] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
   const [trackQuery, setTrackQuery] = useState("");
@@ -140,6 +155,7 @@ function Playlist() {
   const searchTokens = useMemo(() => playlistSearchTokens({ query: deferredQuery, locale: playlistLocale }), [deferredQuery]);
   const entries = playlist?.entry ?? EMPTY_TRACKS;
   const partial = playlist?.window?.nextOffset != null;
+  const autoDraining = Boolean(partial && (playlist?.songCount ?? 0) <= EAGER_PLAYLIST_MAX_TRACKS);
   const unavailableCount = Math.max(0, (playlist?.itemIds?.length ?? entries.length) - entries.length);
   const searching = searchTokens.length > 0;
   const searchIndex = useMemo(() => searching ? entries.map(track => playlistTrackSearchText(track, playlistLocale)) : undefined, [entries, searching]);
@@ -166,7 +182,30 @@ function Playlist() {
     const updated = (event) => {
       if (String(event.detail?.playlistId) === String(id) && event.detail?.deletedAt) { navigate("/library/playlists"); return; }
       if (String(event.detail?.playlistId) === String(id) && event.detail?.playlist?.id) {
+        if (event.detail.summaryOnly) {
+          const next = event.detail.playlist;
+          setPlaylist((current) => current && String(current.id) === String(id)
+            ? {
+                ...current,
+                name: next.name,
+                description: next.description,
+                comment: next.comment,
+                coverArt: next.coverArt,
+                coverMode: next.coverMode,
+                editRevision: next.editRevision ?? current.editRevision,
+                sharingMode: next.sharingMode ?? current.sharingMode,
+                sharingRevision: next.sharingRevision ?? current.sharingRevision,
+                permissions: next.permissions ?? current.permissions,
+                songCount: next.songCount ?? current.songCount,
+                excludeFromTaste: next.excludeFromTaste ?? current.excludeFromTaste,
+              }
+            : current);
+          return;
+        }
         detailRequest.current?.controller.abort();
+        moreRequest.current?.abort();
+        moreRequest.current = null;
+        setLoadingMore(false);
         setWindowError("");
         setLoading(false);
         setPlaylist(event.detail.playlist);
@@ -233,6 +272,7 @@ function Playlist() {
     playContext,
     playQueue,
     addToQueue,
+    queueTracks,
     downloadQuality,
     isShuffleEnabled,
     toggleShuffle,
@@ -276,7 +316,7 @@ function Playlist() {
 
   const withCompletePlaylist = useCallback((play) => {
     const intent = ++playbackIntent.current;
-    if (!partial) {
+    if (!partial || !autoDraining) {
       play(songs, playbackContext);
       return;
     }
@@ -287,13 +327,74 @@ function Playlist() {
       if (!current || current.editRevision !== complete.editRevision || current.sharingRevision !== complete.sharingRevision) return;
       play(playlistViewTracks(complete.entry, playlistView), playlistPlaybackContext(complete, playlistView));
     });
-  }, [partial, songs, playbackContext, playlistView]);
+  }, [autoDraining, partial, songs, playbackContext, playlistView]);
   const handleTrackPlayback = useCallback((song, index) => {
     withCompletePlaylist((tracks, context) => {
-      const start = partial ? tracks.findIndex(track => track.playlistItemId === song.playlistItemId) : index;
+      const start = partial && autoDraining ? tracks.findIndex(track => track.playlistItemId === song.playlistItemId) : index;
       if (start >= 0) playContext(tracks, start, context, playlistView);
     });
-  }, [partial, playContext, playlistView, withCompletePlaylist]);
+  }, [autoDraining, partial, playContext, playlistView, withCompletePlaylist]);
+
+  const loadMoreTracks = useCallback(async () => {
+    const current = playlistRef.current;
+    if (!current || current.window?.nextOffset == null || moreRequest.current) return;
+    const offset = current.window.nextOffset;
+    const controller = new AbortController();
+    moreRequest.current = controller;
+    setLoadingMore(true);
+    setWindowError("");
+    try {
+      const page = await getPlaylist(id, controller.signal, {
+        cache: "no-store",
+        window: {
+          offset,
+          limit: PLAYLIST_PAGE_LIMIT,
+          editRevision: current.editRevision,
+          sharingRevision: current.sharingRevision,
+        },
+      });
+      if (controller.signal.aborted) return;
+      if (!page || page.id !== current.id || page.songCount !== current.songCount ||
+          page.editRevision !== current.editRevision || page.sharingRevision !== current.sharingRevision ||
+          page.window?.offset !== offset || !page.itemIds?.length ||
+          (page.window.nextOffset != null && page.window.nextOffset !== offset + page.itemIds.length)) {
+        throw new Error("The playlist changed while loading its tracks.");
+      }
+      setPlaylist((previous) => {
+        if (!previous || previous.id !== current.id || previous.window?.nextOffset !== offset ||
+            previous.editRevision !== current.editRevision || previous.sharingRevision !== current.sharingRevision) {
+          return previous;
+        }
+        return {
+          ...previous,
+          permissions: page.permissions ?? previous.permissions,
+          itemIds: [...(previous.itemIds || []), ...page.itemIds],
+          entry: [...(previous.entry || []), ...(page.entry || [])],
+          window: page.window,
+        };
+      });
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      if ([401, 403, 404].includes(failure.status)) {
+        setPlaylist(null);
+        setError("Playlist access changed. Ask the owner to share it again.");
+      } else {
+        setWindowError(failure.message || "Could not load the rest of the playlist.");
+      }
+    } finally {
+      if (moreRequest.current === controller) {
+        moreRequest.current = null;
+        setLoadingMore(false);
+      }
+    }
+  }, [id]);
+
+  const handleTrackRangeChange = useCallback((start, end) => {
+    if (!partial || autoDraining || loadingMore || windowError) return;
+    if (start > 0 && end >= songs.length - 24) {
+      void loadMoreTracks();
+    }
+  }, [autoDraining, loadMoreTracks, loadingMore, partial, songs.length, windowError]);
 
   useEffect(() => {
     function selectAllSongs(event) {
@@ -341,36 +442,112 @@ function Playlist() {
 
     function buildOfflinePlaylistFallback() {
       const snapshot = offlineDownloadEngine.getSnapshot();
+      const verifiedTracks = (snapshot.tracks || []).filter((manifest) => manifest.status === "verified");
+      const byId = new Map(verifiedTracks.map((manifest) => [String(manifest.track_id), manifest]));
       const collection = (snapshot.collections || []).find(
         (item) => item.kind === "playlist" && String(item.id) === String(id),
       );
-      if (!collection) return null;
-      const byId = new Map(
-        (snapshot.tracks || [])
-          .filter((manifest) => manifest.status === "verified")
-          .map((manifest) => [String(manifest.track_id), manifest]),
-      );
-      const entry = (collection.trackIds || [])
-        .map((trackId) => byId.get(String(trackId)))
-        .filter(Boolean)
-        .map((manifest) => ({
-          ...manifest.track,
-          id: manifest.track_id,
+      const cached = readCachedPlaylist(cacheOwner, id);
+      if (cached) {
+        const seenIds = new Set();
+        const entry = cached.entry.map((track) => {
+          const trackId = String(track.id);
+          seenIds.add(trackId);
+          const direct = byId.get(trackId);
+          const equivalent =
+            !direct && typeof offlineDownloadEngine.findVerifiedDownload === "function"
+              ? offlineDownloadEngine.findVerifiedDownload(track)
+              : null;
+          const verified = direct || equivalent;
+          if (verified) {
+            return {
+              ...verified.track,
+              ...track,
+              id: trackId,
+              offlineOnly: true,
+              isDownloaded: true,
+              availability: { libraryAvailable: true },
+              source: { kind: "library" },
+            };
+          }
+          return {
+            ...track,
+            id: trackId,
+            isDownloaded: false,
+            availability: { libraryAvailable: true },
+            source: { kind: "library" },
+          };
+        });
+        for (const trackId of collection?.trackIds || []) {
+          const key = String(trackId);
+          if (seenIds.has(key)) continue;
+          const verified = byId.get(key);
+          if (!verified) continue;
+          seenIds.add(key);
+          entry.push({
+            ...verified.track,
+            id: verified.track_id,
+            offlineOnly: true,
+            isDownloaded: true,
+            availability: { libraryAvailable: true },
+            source: { kind: "library" },
+          });
+        }
+        return {
+          id: String(id),
+          name: cached.name || collection?.name || "Playlist",
+          description: cached.description,
+          coverArt: cached.coverArt,
+          customArtworkUrl: cached.customArtworkUrl,
+          songCount: cached.songCount ?? entry.length,
+          duration: cached.duration,
+          entry,
+          itemIds: entry.map((track, idx) => track.playlistItemId || `${idx}:${track.id}`),
+          permissions: { canRead: true, canEditTracks: false, canManage: false },
           offlineOnly: true,
-          isDownloaded: true,
-          availability: { libraryAvailable: true },
-          source: { kind: "library" },
-        }));
-      if (!entry.length) return null;
-      return {
-        id: String(id),
-        name: collection.name || "Downloaded playlist",
-        songCount: collection.trackCount ?? entry.length,
-        entry,
-        itemIds: collection.trackIds,
-        permissions: { canRead: true, canEditTracks: false, canManage: false },
-        offlineOnly: true,
-      };
+        };
+      }
+      if (collection) {
+        const entry = (collection.trackIds || [])
+          .map((trackId) => byId.get(String(trackId)))
+          .filter(Boolean)
+          .map((manifest) => ({
+            ...manifest.track,
+            id: manifest.track_id,
+            offlineOnly: true,
+            isDownloaded: true,
+            availability: { libraryAvailable: true },
+            source: { kind: "library" },
+          }));
+        if (entry.length) {
+          return {
+            id: String(id),
+            name: collection.name || "Downloaded playlist",
+            songCount: collection.trackCount ?? entry.length,
+            entry,
+            itemIds: collection.trackIds,
+            permissions: { canRead: true, canEditTracks: false, canManage: false },
+            offlineOnly: true,
+          };
+        }
+      }
+      const summary = readCachedPlaylists(cacheOwner).find((item) => String(item.id) === String(id));
+      if (summary) {
+        return {
+          id: String(id),
+          name: summary.name || "Playlist",
+          description: summary.description,
+          coverArt: summary.coverArt,
+          customArtworkUrl: summary.customArtworkUrl,
+          songCount: summary.songCount ?? 0,
+          duration: summary.duration,
+          entry: [],
+          itemIds: [],
+          permissions: { canRead: true, canEditTracks: false, canManage: false },
+          offlineOnly: true,
+        };
+      }
+      return null;
     }
 
     async function loadPlaylist() {
@@ -380,7 +557,7 @@ function Playlist() {
         setLoading(true);
         setError(null);
 
-        if (navigator.onLine === false) {
+        if (offlineMode || navigator.onLine === false) {
           const offlinePlaylist = buildOfflinePlaylistFallback();
           if (offlinePlaylist) {
             if (!controller.signal.aborted) setPlaylist(offlinePlaylist);
@@ -392,8 +569,13 @@ function Playlist() {
         let data = await read({ limit: PLAYLIST_WINDOW_SIZE });
         if (controller.signal.aborted) return null;
         setPlaylist(data);
+        let cacheFilled = Boolean(cacheOwner && data && (data.entry?.length >= 250 || data.window?.nextOffset == null));
+        if (cacheOwner && data) writeCachedPlaylist(cacheOwner, data);
         setLoading(false);
-        while (data?.window?.nextOffset != null) {
+        const accumulatedItemIds = Array.isArray(data?.itemIds) ? [...data.itemIds] : [];
+        const accumulatedEntries = Array.isArray(data?.entry) ? [...data.entry] : [];
+        const shouldDrainEagerly = (data?.songCount ?? 0) <= EAGER_PLAYLIST_MAX_TRACKS;
+        while (shouldDrainEagerly && data?.window?.nextOffset != null) {
           const previous = data;
           const offset = previous.window.nextOffset;
           try {
@@ -405,12 +587,20 @@ function Playlist() {
                 !page.itemIds?.length || (page.window.nextOffset != null && page.window.nextOffset !== offset + page.itemIds.length)) {
               throw new Error("The playlist changed while loading its tracks.");
             }
-            const items = [...previous.itemIds, ...page.itemIds];
-            const entry = [...previous.entry, ...page.entry];
+            for (const itemId of page.itemIds) accumulatedItemIds.push(itemId);
+            for (const track of page.entry) accumulatedEntries.push(track);
+            const items = accumulatedItemIds.slice();
+            const entry = accumulatedEntries.slice();
             data = { ...previous, permissions: page.permissions, itemIds: items, entry, window: page.window };
             setPlaylist(current => current?.id === previous.id && current.window?.nextOffset === offset &&
                 current.editRevision === previous.editRevision && current.sharingRevision === previous.sharingRevision
               ? { ...current, permissions: page.permissions, itemIds: items, entry, window: page.window } : current);
+            if (cacheOwner && !cacheFilled) {
+              writeCachedPlaylist(cacheOwner, data);
+              if (accumulatedEntries.length >= 250 || page.window?.nextOffset == null) {
+                cacheFilled = true;
+              }
+            }
           } catch (failure) {
             if (controller.signal.aborted) return null;
             if ([401, 403, 404].includes(failure.status)) {
@@ -461,9 +651,12 @@ function Playlist() {
 
     return () => {
       controller.abort();
+      moreRequest.current?.abort();
+      moreRequest.current = null;
+      setLoadingMore(false);
       pageGeneration.current = generation + 1;
     };
-  }, [id, reloadToken]);
+  }, [cacheOwner, id, offlineMode, reloadToken]);
 
 
   /*
@@ -629,6 +822,7 @@ function Playlist() {
       setPlaylist((current) => ({
         ...current, entry: updated.entry, itemIds: updated.itemIds, songCount: updated.songCount,
         editRevision: updated.editRevision ?? current.editRevision,
+        window: updated.window ?? null,
       }));
       notifyPlaylistChange();
     } catch (failure) {
@@ -1031,7 +1225,8 @@ async function handleRemoveSong(
         disabled={partial || songs.length === 0}
         aria-label={`Add ${songs.length} ${songs.length === 1 ? "track" : "tracks"} to queue`}
         onClick={() => {
-          songs.forEach(addToQueue);
+          if (typeof queueTracks === "function") queueTracks(songs);
+          else songs.forEach(addToQueue);
           setShowMenu(false);
         }}
       >
@@ -1148,7 +1343,13 @@ async function handleRemoveSong(
 
       {!canEditTracks && songs.length > 0 && <p className="playlist-edit-message">Viewer access · You can listen and add tracks to your own queue.</p>}
       {canEditTracks && !canEditEntries && !partial && songs.length > 0 && <p className="playlist-edit-message">Reload to enable batch removal and reordering.</p>}
-      {partial && !windowError && <p className="playlist-edit-message" role="status">Loading more playlist tracks…</p>}
+      {partial && autoDraining && !windowError && <p className="playlist-edit-message" role="status">Loading more playlist tracks…</p>}
+      {partial && !autoDraining && !windowError && <div className="playlist-edit-message" role="status">
+        <span>Showing {entries.length} of {playlist.songCount} tracks.</span>
+        <button type="button" disabled={loadingMore} onClick={() => { void loadMoreTracks(); }}>
+          {loadingMore ? "Loading…" : "Load more tracks"}
+        </button>
+      </div>}
       {windowError && <div className="playlist-edit-message is-error" role="alert">
         <span>{windowError}</span>
         <button type="button" onClick={() => setReloadToken(value => value + 1)}>Reload playlist</button>
@@ -1185,6 +1386,7 @@ async function handleRemoveSong(
               getItem={getTrack}
               getItemKey={getOccurrenceId}
               dataKey={id}
+              onRangeChange={handleTrackRangeChange}
               onPlay={handleTrackPlayback}
               showDateAdded
               mobile={mobile}
@@ -1215,7 +1417,8 @@ async function handleRemoveSong(
                           void runTrackAction(async () => {
                             const targets = menuSongs(song, index).map((track) => track.playlistItemId).filter(Boolean);
                             if (!targets.length) return;
-                            const positions = targets.map((itemId) => songs.findIndex((track) => track.playlistItemId === itemId)).filter((pos) => pos >= 0);
+                            const indexById = new Map(songs.map((track, idx) => [track.playlistItemId, idx]));
+                            const positions = targets.map((itemId) => indexById.get(itemId)).filter((pos) => pos !== undefined);
                             const target = Math.max(0, Math.min(...positions) - 1);
                             await reorderEntries(targets, target);
                           });
@@ -1230,7 +1433,8 @@ async function handleRemoveSong(
                           void runTrackAction(async () => {
                             const targets = menuSongs(song, index).map((track) => track.playlistItemId).filter(Boolean);
                             if (!targets.length) return;
-                            const positions = targets.map((itemId) => songs.findIndex((track) => track.playlistItemId === itemId)).filter((pos) => pos >= 0);
+                            const indexById = new Map(songs.map((track, idx) => [track.playlistItemId, idx]));
+                            const positions = targets.map((itemId) => indexById.get(itemId)).filter((pos) => pos !== undefined);
                             const target = Math.min(songs.length, Math.max(...positions) + 2);
                             await reorderEntries(targets, target);
                           });

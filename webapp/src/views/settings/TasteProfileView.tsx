@@ -15,7 +15,7 @@ const folded = (value: string) => value.normalize("NFKD").replace(/\p{M}/gu, "")
 function TasteDashboard({ embedded }: { embedded: boolean }) {
   const preferences = useTasteProfile(), [data, setData] = useState<Overview | null>(null), [loading, setLoading] = useState(true);
   const [error, setError] = useState(""), [notice, setNotice] = useState(""), [query, setQuery] = useState(""), [type, setType] = useState("all"), [limit, setLimit] = useState(50);
-  const [excludedQuery, setExcludedQuery] = useState("");
+  const [excludedQuery, setExcludedQuery] = useState(""), [excludedLimit, setExcludedLimit] = useState(50);
   const [busy, setBusy] = useState(""), [confirming, setConfirming] = useState(false), [confirmation, setConfirmation] = useState("");
   const alive = useRef(false), sequence = useRef(0), lock = useRef(false);
   const load = useCallback(async (clearError = true) => {
@@ -131,11 +131,11 @@ function TasteDashboard({ embedded }: { embedded: boolean }) {
         </div>
         <div className="settings-row-controls taste-filters">
           <input className="settings-filter-input" type="search" aria-label="Search exclusions" placeholder="Search exclusions"
-            value={excludedQuery} onChange={event => setExcludedQuery(event.target.value)} />
+            value={excludedQuery} onChange={event => { setExcludedQuery(event.target.value); setExcludedLimit(50); }} />
         </div>
       </div>
       {data && (visibleExclusions.length ? <ul className="taste-items">
-        {visibleExclusions.map(item => {
+        {visibleExclusions.slice(0, excludedLimit).map(item => {
           const playlist = item.kind === "playlist";
           return <li key={`${item.kind}:${item.id}`}>
             <span className="taste-kind">{item.kind}</span>
@@ -149,6 +149,8 @@ function TasteDashboard({ embedded }: { embedded: boolean }) {
           </li>;
         })}
       </ul> : <p className="taste-empty settings-inline-message">{exclusionTerm ? "No matching exclusions." : "Use a track or playlist menu to exclude its listens."}</p>)}
+      {visibleExclusions.length > excludedLimit && <button type="button" className="settings-storage-refresh taste-more"
+        onClick={() => setExcludedLimit(value => value + 50)}>Show more ({visibleExclusions.length - excludedLimit} remaining)</button>}
     </section>
 
     <article className="settings-row">

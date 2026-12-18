@@ -31,12 +31,72 @@ use crate::playlists::collaboration::{
     PartyHostAction, PartyWsClientFrame, PartyWsServerFrame, PlaylistCollaborationService,
     PlaylistGrant, PlaylistOrganizationService, ReversiblePlaylistEdit,
 };
-use crate::playlists::{PlaylistService, PlaylistVisibility};
+use crate::playlists::service::PlaylistWindow;
+use crate::playlists::{PlaylistRecord, PlaylistService, PlaylistVisibility};
 use crate::state::AppState;
 use crate::streaming::send_error_response;
 
 /// Maximum request body size (`3 MiB`) for reversible playlist command endpoints.
 pub const MAX_COMMAND_BODY_BYTES: usize = 3 * 1024 * 1024;
+
+/// Maximum tracks hydrated inline in playlist command / undo / redo responses.
+/// Playlists larger than this return the first 200 tracks plus a `window.nextOffset`
+/// cursor rather than hydrating up to 20,000 tracks on every edit.
+const COMMAND_PLAYLIST_WINDOW_LIMIT: u32 = 200;
+
+async fn hydrate_command_playlist(
+    playlists: &PlaylistService,
+    playlist_id: &str,
+    user: &SessionUser,
+    summary_only: bool,
+    deleted: bool,
+) -> (Option<PlaylistRecord>, Option<serde_json::Value>) {
+    if deleted || playlist_id.is_empty() {
+        return (None, None);
+    }
+    if summary_only {
+        let summary = playlists.get_summary(playlist_id, user).await.ok().flatten();
+        return (summary, None);
+    }
+    let window = PlaylistWindow {
+        limit: COMMAND_PLAYLIST_WINDOW_LIMIT,
+        offset: 0,
+        revision: None,
+    };
+    match playlists
+        .get_with_timing(playlist_id, user, Some(window))
+        .await
+        .ok()
+        .flatten()
+    {
+        Some((playlist, _)) => {
+            let end = playlist.item_ids.as_ref().map_or(0, Vec::len);
+            let next_offset = (end < playlist.song_count).then_some(end);
+            let window_json = next_offset.map(|next| json!({ "offset": 0, "nextOffset": next }));
+            (Some(playlist), window_json)
+        }
+        None => (None, None),
+    }
+}
+
+fn command_response_json(
+    command: impl serde::Serialize,
+    revision: i64,
+    deleted_at: Option<String>,
+    hydrated: Option<PlaylistRecord>,
+    window: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut payload = json!({
+        "command": command,
+        "revision": revision,
+        "deletedAt": deleted_at,
+        "playlist": hydrated,
+    });
+    if let Some(window) = window {
+        payload["window"] = window;
+    }
+    payload
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -397,20 +457,29 @@ async fn execute_playlist_command_handler(
         Err(res) => return res,
     };
 
+    let summary_only = matches!(body.edit, ReversiblePlaylistEdit::Details { .. });
     match org
         .execute(&auth.user, &playlist_id, body.revision, body.edit)
         .await
     {
         Ok(result) => {
             state.remote_hub().playlists_changed(&auth.user.id);
-            let hydrated = playlists.get(&playlist_id, &auth.user).await.ok().flatten();
+            let (hydrated, window) = hydrate_command_playlist(
+                &playlists,
+                &playlist_id,
+                &auth.user,
+                summary_only,
+                result.deleted_at.is_some(),
+            )
+            .await;
             with_no_store(
-                Json(json!({
-                    "command": result.command,
-                    "revision": result.revision,
-                    "deletedAt": result.deleted_at,
-                    "playlist": hydrated,
-                }))
+                Json(command_response_json(
+                    result.command,
+                    result.revision,
+                    result.deleted_at,
+                    hydrated,
+                    window,
+                ))
                 .into_response(),
             )
         }
@@ -464,14 +533,22 @@ async fn reverse_playlist_command_handler(
                 .command
                 .as_ref()
                 .map_or("", |c| c.playlist_id.as_str());
-            let hydrated = playlists.get(playlist_id, &auth.user).await.ok().flatten();
+            let (hydrated, window) = hydrate_command_playlist(
+                &playlists,
+                playlist_id,
+                &auth.user,
+                false,
+                result.deleted_at.is_some(),
+            )
+            .await;
             with_no_store(
-                Json(json!({
-                    "command": result.command,
-                    "revision": result.revision,
-                    "deletedAt": result.deleted_at,
-                    "playlist": hydrated,
-                }))
+                Json(command_response_json(
+                    result.command,
+                    result.revision,
+                    result.deleted_at,
+                    hydrated,
+                    window,
+                ))
                 .into_response(),
             )
         }
@@ -766,20 +843,29 @@ async fn collaborative_edit_tracks_handler(
         ));
     }
 
+    let summary_only = matches!(body.edit, ReversiblePlaylistEdit::Details { .. });
     match org
         .execute(&auth.user, &playlist_id, body.revision, body.edit)
         .await
     {
         Ok(result) => {
             state.remote_hub().playlists_changed(&auth.user.id);
-            let hydrated = playlists.get(&playlist_id, &auth.user).await.ok().flatten();
+            let (hydrated, window) = hydrate_command_playlist(
+                &playlists,
+                &playlist_id,
+                &auth.user,
+                summary_only,
+                result.deleted_at.is_some(),
+            )
+            .await;
             with_no_store(
-                Json(json!({
-                    "command": result.command,
-                    "revision": result.revision,
-                    "deletedAt": result.deleted_at,
-                    "playlist": hydrated,
-                }))
+                Json(command_response_json(
+                    result.command,
+                    result.revision,
+                    result.deleted_at,
+                    hydrated,
+                    window,
+                ))
                 .into_response(),
             )
         }

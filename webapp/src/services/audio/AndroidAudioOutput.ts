@@ -30,6 +30,8 @@ const empty: AndroidPlaybackSnapshot = { key: null, state: "idle", position: 0, 
 const STREAM_PATH = /^\/api\/(?:tracks\/[^/]+\/stream|playback\/(?:normalized\/[a-f0-9]{64}|preview))$/;
 const MAX_PLAYBACK_MESSAGE = 16_000_000;
 const MAX_FILE_MESSAGE = 1_401_000;
+const NATIVE_QUEUE_WINDOW_RADIUS = 100;
+const NATIVE_QUEUE_REFILL_MARGIN = 25;
 let nextCommandId = 0;
 
 function gatewayUrl(raw: string | null | undefined, path: RegExp): string | undefined {
@@ -133,6 +135,9 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   private queueVersion = 0;
   private syncedVersion = 0;
   private queueSyncing = false;
+  private syncedWindowStart = 0;
+  private syncedWindowEnd = 0;
+  private warmFlushTimer: number | undefined;
   private audioSettings?: NativeAudioSettings;
   private pendingNativeCommands = new Set<number>();
   private settingsRevision = 0;
@@ -238,6 +243,18 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       this.tracks = new Map(entries);
     }
     this.snapshot = value;
+    if (value.key && this.tracks.size > NATIVE_QUEUE_WINDOW_RADIUS * 2 + 1) {
+      const keys = Array.from(this.tracks.keys());
+      const activeIdx = keys.indexOf(value.key);
+      if (activeIdx >= 0) {
+        const nearStart = this.syncedWindowStart > 0 && activeIdx - this.syncedWindowStart < NATIVE_QUEUE_REFILL_MARGIN;
+        const nearEnd = this.syncedWindowEnd < keys.length && this.syncedWindowEnd - 1 - activeIdx < NATIVE_QUEUE_REFILL_MARGIN;
+        if (nearStart || nearEnd) {
+          ++this.queueVersion;
+          this.flushQueueLater();
+        }
+      }
+    }
     for (const listener of this.listeners) listener(value);
   }
 
@@ -360,8 +377,18 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
 
   trackFor(key: string) { return this.tracks.get(key); }
 
+  private queueWindowBounds(activeKey: string): { start: number; end: number; tracks: PlayableTrack[] } {
+    const allTracks = Array.from(this.tracks.values());
+    const activeIdx = allTracks.findIndex(track => track.key === activeKey);
+    if (activeIdx < 0) return { start: 0, end: 0, tracks: [] };
+    const start = Math.max(0, activeIdx - NATIVE_QUEUE_WINDOW_RADIUS);
+    const end = Math.min(allTracks.length, activeIdx + NATIVE_QUEUE_WINDOW_RADIUS + 1);
+    return { start, end, tracks: allTracks.slice(start, end) };
+  }
+
   private queueItems(activeKey: string) {
-    const items = Array.from(this.tracks.values()).flatMap(track => {
+    const { tracks: windowedTracks } = this.queueWindowBounds(activeKey);
+    const items = windowedTracks.flatMap(track => {
       const item = this.itemFor(track);
       return item || track.offlineOnly ? [item] : [];
     });
@@ -378,6 +405,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   private async flushQueue() {
     const { owner, key } = this.snapshot;
     if (!key || !owner || owner !== this.owner || this.pendingLoad || this.queueSyncing || this.syncedVersion === this.queueVersion) return;
+    const windowBounds = this.queueWindowBounds(key);
     const items = this.queueItems(key);
     if (!items.length) return;
     const version = this.queueVersion;
@@ -385,8 +413,10 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     let updated = false;
     try {
       const snapshot = await this.send("queue", { key, items, repeat: this.queueRepeat(items),
-        requestedRepeat: this.repeat, context: this.queueContext, ...this.queueIdentity(items) }, owner);
+        requestedRepeat: this.repeat, context: this.queueContext, ...this.queueIdentity(items, key) }, owner);
       if (owner !== this.owner || this.pendingLoad) return;
+      this.syncedWindowStart = windowBounds.start;
+      this.syncedWindowEnd = windowBounds.end;
       this.applySnapshot(snapshot, owner);
       if (snapshot.queueApplied !== false) this.syncedVersion = version;
       updated = true;
@@ -410,10 +440,11 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     return Array.from(this.tracks.values()).some(track => track.offlineOnly && !keys.has(track.key)) ? "off" : "all";
   }
 
-  private queueIdentity(items: readonly NativeItem[]) {
+  private queueIdentity(items: readonly NativeItem[], activeKey?: string) {
     const tracks = [...this.tracks.values()];
+    const windowed = activeKey ? this.queueWindowBounds(activeKey).tracks : tracks;
     const preparedKeys = new Set(items.map(item => item.key));
-    const unpreparedEntries = tracks.flatMap(track => {
+    const unpreparedEntries = windowed.flatMap(track => {
       if (preparedKeys.has(track.key) || !track.nativeMetadata) return [];
       return [{ entryId: track.key, track: track.nativeMetadata.track, unshuffledIndex: track.unshuffledIndex }];
     });
@@ -421,14 +452,31 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       ...(unpreparedEntries.length ? { unpreparedEntries } : {}) };
   }
 
+  private scheduleWarmFlush(immediate = false) {
+    if (immediate) {
+      if (this.warmFlushTimer !== undefined) {
+        window.clearTimeout(this.warmFlushTimer);
+        this.warmFlushTimer = undefined;
+      }
+      this.flushQueueLater();
+      return;
+    }
+    if (this.warmFlushTimer !== undefined) return;
+    this.warmFlushTimer = window.setTimeout(() => {
+      this.warmFlushTimer = undefined;
+      this.flushQueueLater();
+    }, 300);
+  }
+
   private warmQueue(owner: string) {
     if (!this.offlinePort || this.pendingLoad || this.snapshot.owner !== owner || !this.snapshot.key) return;
     const version = ++this.warmSequence;
-    const tracks = Array.from(this.tracks.values());
-    const index = tracks.findIndex(track => track.key === this.snapshot.key);
+    const { tracks: windowedTracks } = this.queueWindowBounds(this.snapshot.key);
+    const index = windowedTracks.findIndex(track => track.key === this.snapshot.key);
     const current = () => version === this.warmSequence && owner === this.owner && !this.closed;
-    const ordered = [...tracks.slice(index + 1), ...tracks.slice(0, Math.max(0, index))];
+    const ordered = [...windowedTracks.slice(index + 1), ...windowedTracks.slice(0, Math.max(0, index))];
     void (async () => {
+      let warmedCount = 0;
       for (const track of ordered) {
         if (!current()) return;
         const resolvedId = this.resolveOfflineTrackId(track);
@@ -436,8 +484,12 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
           item.track_id === resolvedId && item.owner === owner && item.status === "verified")) continue;
         if (await this.prepareDownload(track, current) && current() && this.snapshot.key) {
           ++this.queueVersion;
-          this.flushQueueLater();
+          warmedCount += 1;
+          this.scheduleWarmFlush(warmedCount === 1);
         }
+      }
+      if (warmedCount > 1 && current() && this.snapshot.key) {
+        this.scheduleWarmFlush(true);
       }
     })();
   }
@@ -475,6 +527,7 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
     const owner = this.owner;
     if (!item || !owner) throw new Error("This track is unavailable in Android playback.");
     this.tracks.set(track.key, track);
+    const windowBounds = this.queueWindowBounds(item.key);
     const items = this.queueItems(item.key);
     const command = ++this.loadSequence;
     const version = this.queueVersion;
@@ -484,10 +537,12 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
       const sleep = this.pendingSleep;
       const snapshot = await this.send("load", { items, key: item.key, repeat: this.queueRepeat(items),
         requestedRepeat: this.repeat, position: options.startAt ?? 0, autoplay: options.autoplay ?? true,
-        volume: this.volume, context: this.queueContext, ...this.queueIdentity(items),
+        volume: this.volume, context: this.queueContext, ...this.queueIdentity(items, item.key),
         settings: this.audioSettings, sleep }, owner);
       if (command === this.pendingLoad && owner === this.owner) {
         this.syncedVersion = version;
+        this.syncedWindowStart = windowBounds.start;
+        this.syncedWindowEnd = windowBounds.end;
         this.applySnapshot(snapshot, owner);
         if (settingsRevision !== this.settingsRevision && this.audioSettings) this.setAudioSettings(this.audioSettings);
         if (this.pendingSleep !== sleep && this.pendingSleep !== undefined) {
@@ -592,6 +647,10 @@ export class AndroidAudioOutput implements RemoteAudioOutput {
   }
   destroy() {
     this.closed = true;
+    if (this.warmFlushTimer !== undefined) {
+      window.clearTimeout(this.warmFlushTimer);
+      this.warmFlushTimer = undefined;
+    }
     for (const id of this.pendingNativeCommands) this.cancelCommand(id);
     if (this.watchedOwner) {
       try { this.port.postMessage(JSON.stringify({ action: "unsubscribe", owner: this.watchedOwner })); }

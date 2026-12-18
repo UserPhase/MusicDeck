@@ -48,6 +48,12 @@ export default function AudioQualityInspector({ onClose }: { onClose(): void }) 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const setStreamInspectorOpen = player?.setStreamInspectorOpen;
+  useEffect(() => {
+    if (!setStreamInspectorOpen) return undefined;
+    setStreamInspectorOpen(true);
+    return () => setStreamInspectorOpen(false);
+  }, [setStreamInspectorOpen]);
   useEffect(() => {
     const focus = document.activeElement;
     closeRef.current?.focus();

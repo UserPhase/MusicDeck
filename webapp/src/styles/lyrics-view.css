@@ -58,14 +58,15 @@
 .lyrics-reader-surface {
   position: relative;
   box-sizing: border-box;
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   height: 100%;
   padding: max(16px, var(--safe-area-top)) max(16px, var(--safe-area-right))
     max(16px, var(--safe-area-bottom)) max(16px, var(--safe-area-left));
   background: linear-gradient(150deg, #130c20b8, #15101ddd);
 }
 .lyrics-reader-heading {
+  flex: 0 0 auto;
   width: min(100%, 960px);
   margin-inline: auto;
 }
@@ -74,7 +75,9 @@
 .lyrics-reader-heading p { margin: 0 0 8px; color: var(--text-soft); }
 .lyrics-reader-kicker { font-size: .72rem; text-transform: uppercase; letter-spacing: .15em; }
 .lyrics-reader .lyrics-scroll {
-  height: 100%;
+  flex: 1 1 0;
+  height: auto;
+  block-size: auto;
   max-height: none;
   min-height: 0;
   width: min(100%, 1040px);
@@ -114,7 +117,7 @@
   white-space: pre-line;
   overflow: hidden;
 }
-.lyrics-reader--mobile .lyrics-reader-surface { grid-template-rows: auto minmax(0, 1fr) auto; gap: 8px; }
+.lyrics-reader--mobile .lyrics-reader-surface { gap: 8px; }
 .lyrics-reader--mobile .lyrics-reader-heading > div { min-width: 0; }
 .lyrics-reader--mobile .lyrics-reader-heading :is(h2, p) {
   overflow: hidden;
@@ -132,6 +135,7 @@
 .lyrics-reader--mobile .right-sidebar-lyric-line.is-active { transform: none; }
 .lyrics-reader-notice { padding: 8px; }
 .lyrics-reader-controls {
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr);
   gap: 12px;

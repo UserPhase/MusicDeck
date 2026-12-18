@@ -2,8 +2,9 @@ import { deviceAudioFromHeaders, getDeviceDownloadUrl, normalizeDownloadQuality 
 import { downloadKey, downloadTransaction, listDownloads, readDownload } from "./offlineDatabase";
 import { isAndroidTauriRuntime, isDesktopRuntime } from "../desktop/desktopRuntime";
 import { androidTrackArtworkUrls, downloadOfflineArtwork } from "./offlineArtwork";
+import { IncrementalSha256, sha256BlobStreaming } from "./streamingSha256";
 import {
-  desktopOfflineFileVersion, desktopOfflineLocation, readDesktopOfflineFile, removeDesktopOfflineFile, writeDesktopOfflineFile,
+  desktopOfflineFileVersion, desktopOfflineLocation, desktopOfflinePlaybackUrl, readDesktopOfflineFile, removeDesktopOfflineFile, writeDesktopOfflineFile,
   type DesktopOfflineFile,
 } from "./desktopOfflineFiles";
 import {
@@ -69,12 +70,43 @@ export interface OfflineCollection {
 export interface DownloadSnapshot { tracks: OfflineManifest[]; jobs: DownloadJob[]; collections: OfflineCollection[]; error: string | null }
 export interface StorageBoundary { mode: "web" | "desktop"; usage: number | null; quota: number | null; persistent: boolean; directory?: string }
 const EMPTY: DownloadSnapshot = { tracks: [], jobs: [], collections: [], error: null };
-const MAX_TRACK_BYTES = 512 * 1024 * 1024;
+const MAX_TRACK_BYTES_WEB = 1024 * 1024 * 1024;
+const MAX_TRACK_BYTES_ANDROID = 2 * 1024 * 1024 * 1024;
+const MAX_TRACK_BYTES_DESKTOP = 4 * 1024 * 1024 * 1024;
+function maxTrackBytes(): number {
+  if (isDesktopRuntime()) return MAX_TRACK_BYTES_DESKTOP;
+  if (isAndroidTauriRuntime()) return MAX_TRACK_BYTES_ANDROID;
+  return MAX_TRACK_BYTES_WEB;
+}
+const MAX_ACTIVE_OBJECT_URLS = 8;
 const LEASE_MS = 90_000;
-const CHECKPOINT_BYTES = 1 * 1024 * 1024;
+const CHECKPOINT_BYTES = 2 * 1024 * 1024;
 const CHECKPOINT_INTERVAL_MS = 2_500;
 const RESUME_STALL_WATCHDOG_MS = 3_000;
 const ANDROID_BRIDGE_THROTTLE_MS = 500;
+interface DownloadChunkRecord {
+  key: string;
+  owner: string;
+  jobKey: string;
+  index: number;
+  blob: Blob;
+}
+function chunkRecordKey(jobKey: string, index: number): string {
+  return `${jobKey}#${String(index).padStart(8, "0")}`;
+}
+function deleteJobChunksInTx(tx: IDBTransaction, jobKey: string): void {
+  if (!tx.objectStoreNames.contains("chunks")) return;
+  const cursorReq = tx.objectStore("chunks").index("jobKey").openKeyCursor(jobKey);
+  cursorReq.onsuccess = () => {
+    const cursor = cursorReq.result;
+    if (!cursor) return;
+    tx.objectStore("chunks").delete(cursor.primaryKey);
+    cursor.continue();
+  };
+}
+function revokeIfBlobUrl(url: string): void {
+  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
 export const DOWNLOADS_CHANGED = "musicdeck:downloads-changed";
 export const AUTO_SYNC_TAG = "musicdeck-auto-downloads";
 const isOffline = () => navigator.onLine === false;
@@ -94,9 +126,7 @@ function androidDownloadsBridge(): AndroidDownloadBridgePort | undefined {
   return typeof bridge?.postMessage === "function" ? bridge : undefined;
 }
 export async function checksumBlob(blob: Blob): Promise<string> {
-  if (!globalThis.crypto?.subtle) throw new Error("Integrity verification requires HTTPS or localhost.");
-  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return sha256BlobStreaming(blob);
 }
 type Connection = EventTarget & { type?: string; saveData?: boolean; metered?: boolean };
 export interface AndroidNetworkState {
@@ -473,7 +503,10 @@ export class OfflineDownloadEngine {
   async cancelDownload(trackId: string): Promise<void> {
     const key = downloadKey(this.requireOwner(), trackId);
     this.abortController(key, "cancelled");
-    await downloadTransaction<void>(["queue"], "readwrite", (tx) => { tx.objectStore("queue").delete(key); });
+    await downloadTransaction<void>(["queue", "chunks"], "readwrite", (tx) => {
+      tx.objectStore("queue").delete(key);
+      deleteJobChunksInTx(tx, key);
+    });
     await this.changed();
   }
   async purgeDownloadedTrack(trackId: string): Promise<void> {
@@ -485,11 +518,12 @@ export class OfflineDownloadEngine {
     const keys = ids.map((trackId) => downloadKey(owner, trackId));
     if (!keys.length) return;
     for (const key of keys) this.abortController(key, "cancelled");
-    await downloadTransaction<void>(["queue", "media", "manifest", "collections", "settings"], "readwrite", (tx) => {
+    await downloadTransaction<void>(["queue", "media", "manifest", "collections", "settings", "chunks"], "readwrite", (tx) => {
       for (const key of keys) {
         const media = tx.objectStore("media").get(key);
         media.onsuccess = () => queueDesktopRemoval(tx, media.result);
         for (const name of ["queue", "media", "manifest"]) tx.objectStore(name).delete(key);
+        deleteJobChunksInTx(tx, key);
       }
       const remaining = new Set<string>();
       let manifestsDone = false;
@@ -573,7 +607,7 @@ export class OfflineDownloadEngine {
   /** Explicit adoption of an older, unscoped local audio file. Existing records win. */
   async importLocalBlob(track: DownloadTrack, blob: Blob, quality: string, downloadedAt?: string): Promise<void> {
     const owner = this.requireOwner(), epoch = this.epoch, key = downloadKey(owner, String(track.id));
-    if (!blob.size || blob.size > MAX_TRACK_BYTES) throw new Error("The older audio file is empty or exceeds the browser's 512 MiB limit.");
+    if (!blob.size || blob.size > maxTrackBytes()) throw new Error("The older audio file is empty or exceeds the supported offline download limit.");
     const checksum = await checksumBlob(blob);
     if (epoch !== this.epoch) throw new Error("The offline account changed during import.");
     const normalizedQuality = qualityOf(quality);
@@ -589,6 +623,70 @@ export class OfflineDownloadEngine {
       };
     });
     await this.changed(String(track.id));
+  }
+
+  /** Lightweight presence & header check used by OfflineAuditor (avoids full-file SHA-256 & Desktop RAM copies). */
+  async readTrackForAudit(trackId: string): Promise<{ trackId: string; quality?: string; size?: number; expectedSize?: number; blob?: Blob; nativeVerified?: boolean } | null> {
+    const owner = this.owner;
+    if (!owner) return null;
+    const key = downloadKey(owner, trackId);
+    const { manifest, media } = await downloadTransaction<{ manifest?: OfflineManifest; media?: MediaRecord }>(["manifest", "media"], "readonly", (tx, done) => {
+      const result: { manifest?: OfflineManifest; media?: MediaRecord } = {};
+      const manifestReq = tx.objectStore("manifest").get(key), mediaReq = tx.objectStore("media").get(key);
+      manifestReq.onsuccess = () => { result.manifest = manifestReq.result; done(result); };
+      mediaReq.onsuccess = () => { result.media = mediaReq.result; done(result); };
+    });
+    if (!manifest || manifest.status !== "verified") return null;
+    if (media?.desktopFile) {
+      try {
+        const version = await desktopOfflineFileVersion(media.desktopFile);
+        if (!version || manifest.file_size <= 0) return null;
+        return {
+          trackId,
+          quality: manifest.quality,
+          size: manifest.file_size,
+          expectedSize: manifest.file_size,
+          nativeVerified: true,
+        };
+      } catch {
+        return null;
+      }
+    }
+    return {
+      trackId,
+      quality: manifest.quality,
+      size: manifest.file_size,
+      expectedSize: manifest.file_size,
+      blob: media?.blob,
+    };
+  }
+
+  /** Single-transaction batch presence check for DownloadsView (avoids N sequential IDB txns). */
+  async hasReadableTracks(trackIds: readonly string[]): Promise<Set<string>> {
+    const readable = new Set<string>();
+    if (!trackIds.length) return readable;
+    if (trackIds.length === 1) {
+      if (await this.hasReadableTrack(trackIds[0])) readable.add(trackIds[0]);
+      return readable;
+    }
+    const owner = this.owner;
+    if (!owner) return readable;
+    const mediaKeys = await downloadTransaction<IDBValidKey[]>(["media"], "readonly", (tx, done) => {
+      const req = tx.objectStore("media").getAllKeys();
+      req.onsuccess = () => done(req.result || []);
+    });
+    const present = new Set<string>(mediaKeys.map((key) => String(key)));
+    const verifiedById = new Map(
+      this.snapshot.tracks
+        .filter((track) => track.status === "verified" && track.file_size > 0)
+        .map((track) => [track.track_id, track]),
+    );
+    for (const trackId of trackIds) {
+      if (verifiedById.has(trackId) && present.has(downloadKey(owner, trackId))) {
+        readable.add(trackId);
+      }
+    }
+    return readable;
   }
 
   /** Lightweight presence & header check used by DownloadsView on mount (avoids full SHA-256 re-hashing). */
@@ -616,9 +714,10 @@ export class OfflineDownloadEngine {
     }
   }
 
-  async readVerifiedTrack(trackId: string): Promise<VerifiedTrack | null> {
+  async readVerifiedTrack(trackId: string, options?: { verifyChecksum?: boolean }): Promise<VerifiedTrack | null> {
     const owner = this.owner, epoch = this.epoch; if (!owner) return null;
     const key = downloadKey(owner, trackId);
+    const verifyChecksum = options?.verifyChecksum ?? true;
     const { manifest, media } = await downloadTransaction<{ manifest?: OfflineManifest; media?: MediaRecord }>(["manifest", "media"], "readonly", (tx, done) => {
       const result: { manifest?: OfflineManifest; media?: MediaRecord } = {};
       const manifest = tx.objectStore("manifest").get(key), media = tx.objectStore("media").get(key);
@@ -641,7 +740,15 @@ export class OfflineDownloadEngine {
     if (!blob) status = "missing";
     else {
       try {
-        if (blob.size !== manifest.file_size || !blob.size || await checksumBlob(blob) !== manifest.checksum) status = "corrupt";
+        if (blob.size !== manifest.file_size || !blob.size) {
+          status = "corrupt";
+        } else if (verifyChecksum) {
+          if (await checksumBlob(blob) !== manifest.checksum) status = "corrupt";
+        } else {
+          // Fast 16-byte head readability check on playback; full streaming SHA-256 runs on download & verifyIntegrity().
+          const head = await blob.slice(0, Math.min(16, blob.size)).arrayBuffer();
+          if (head.byteLength === 0) status = "corrupt";
+        }
       } catch { status = "corrupt"; }
     }
     if (epoch !== this.epoch) return null;
@@ -667,7 +774,7 @@ export class OfflineDownloadEngine {
     let verified = 0, damaged = 0;
     for (const track of tracks) {
       if (owner !== this.owner) throw new Error("The offline account changed during verification.");
-      if (await this.readVerifiedTrack(track.track_id)) verified++; else damaged++;
+      if (await this.readVerifiedTrack(track.track_id, { verifyChecksum: true })) verified++; else damaged++;
     }
     await this.changed(); return { verified, damaged };
   }
@@ -735,10 +842,43 @@ export class OfflineDownloadEngine {
       if (epoch !== this.epoch) return null;
       if (versionMatches && this.urls.get(key) === cached && manifest?.status === "verified" &&
           manifest.checksum === cached.checksum && manifest.file_size === cached.size &&
-          manifest.downloaded_at === cached.downloadedAt) return cached.url;
-      if (this.urls.get(key) === cached) {
-        URL.revokeObjectURL(cached.url);
+          manifest.downloaded_at === cached.downloadedAt) {
+        // Refresh LRU position.
         this.urls.delete(key);
+        this.urls.set(key, cached);
+        return cached.url;
+      }
+      if (this.urls.get(key) === cached) {
+        revokeIfBlobUrl(cached.url);
+        this.urls.delete(key);
+      }
+    }
+    // Fast path for Desktop offline files: stream directly from local loopback proxy with Range/206
+    // instead of reading a multi-hundred-MB .wav into JS RAM.
+    const directDesktop = await downloadTransaction<{ manifest?: OfflineManifest; media?: MediaRecord }>(["manifest", "media"], "readonly", (tx, done) => {
+      const result: { manifest?: OfflineManifest; media?: MediaRecord } = {};
+      const mReq = tx.objectStore("manifest").get(key), fReq = tx.objectStore("media").get(key);
+      mReq.onsuccess = () => { result.manifest = mReq.result; done(result); };
+      fReq.onsuccess = () => { result.media = fReq.result; done(result); };
+    });
+    if (epoch !== this.epoch) return null;
+    if (directDesktop.manifest?.status === "verified" && directDesktop.media?.desktopFile) {
+      const streamUrl = desktopOfflinePlaybackUrl(directDesktop.media.desktopFile, directDesktop.manifest.content_type);
+      if (streamUrl) {
+        const version = await desktopOfflineFileVersion(directDesktop.media.desktopFile).catch(() => null);
+        if (epoch !== this.epoch) return null;
+        if (version) {
+          const entry: VerifiedUrl = {
+            url: streamUrl,
+            checksum: directDesktop.manifest.checksum,
+            downloadedAt: directDesktop.manifest.downloaded_at,
+            size: directDesktop.manifest.file_size,
+            desktopFile: directDesktop.media.desktopFile,
+            desktopVersion: version,
+          };
+          this.urls.set(key, entry);
+          return entry.url;
+        }
       }
     }
     const record = await this.readVerifiedTrack(resolvedId);
@@ -746,9 +886,24 @@ export class OfflineDownloadEngine {
     cached = this.urls.get(key);
     if (cached && (cached.checksum !== record.checksum || cached.downloadedAt !== record.downloaded_at ||
         cached.desktopVersion !== record.desktopVersion)) {
-      URL.revokeObjectURL(cached.url); this.urls.delete(key); cached = undefined;
+      revokeIfBlobUrl(cached.url); this.urls.delete(key); cached = undefined;
     }
     if (!cached) {
+      // Evict oldest blob: ObjectURL entries when at capacity so large .wav Blobs are released.
+      let blobUrlCount = 0;
+      for (const v of this.urls.values()) {
+        if (v.url.startsWith("blob:")) blobUrlCount += 1;
+      }
+      if (blobUrlCount >= MAX_ACTIVE_OBJECT_URLS) {
+        for (const [oldKey, oldVal] of this.urls.entries()) {
+          if (oldVal.url.startsWith("blob:")) {
+            revokeIfBlobUrl(oldVal.url);
+            this.urls.delete(oldKey);
+            blobUrlCount -= 1;
+            if (blobUrlCount < MAX_ACTIVE_OBJECT_URLS) break;
+          }
+        }
+      }
       cached = { url: URL.createObjectURL(record.blob), checksum: record.checksum, downloadedAt: record.downloaded_at,
         size: record.size, desktopFile: record.desktopFile, desktopVersion: record.desktopVersion };
       this.urls.set(key, cached);
@@ -859,14 +1014,41 @@ export class OfflineDownloadEngine {
       this.timer = setTimeout(this.kick, Math.max(250, nextWake - Date.now()));
     }
   }
-  private updateClaim(job: DownloadJob, updated: DownloadJob): Promise<boolean> {
-    return downloadTransaction(["queue"], "readwrite", (tx, done) => {
-      const store = tx.objectStore("queue"), request = store.get(job.key); done(false);
-      request.onsuccess = () => { if (request.result?.token === job.token) { store.put(updated); done(true); } };
+  private async loadJobChunks(jobKey: string): Promise<DownloadChunkRecord[]> {
+    const rows = await downloadTransaction<DownloadChunkRecord[]>(["chunks"], "readonly", (tx, done) => {
+      const req = tx.objectStore("chunks").index("jobKey").getAll(jobKey);
+      req.onsuccess = () => done((req.result as DownloadChunkRecord[]) ?? []);
     });
+    return rows.sort((a, b) => a.index - b.index);
+  }
+  private async clearJobChunks(jobKey: string): Promise<void> {
+    await downloadTransaction<void>(["chunks"], "readwrite", (tx) => {
+      deleteJobChunksInTx(tx, jobKey);
+    });
+  }
+  private updateClaimWithChunk(
+    job: DownloadJob,
+    updated: DownloadJob,
+    chunk?: DownloadChunkRecord,
+  ): Promise<boolean> {
+    const stores: ("queue" | "chunks")[] = chunk ? ["queue", "chunks"] : ["queue"];
+    return downloadTransaction(stores, "readwrite", (tx, done) => {
+      const store = tx.objectStore("queue"), request = store.get(job.key); done(false);
+      request.onsuccess = () => {
+        if (request.result?.token === job.token) {
+          store.put(updated);
+          if (chunk) tx.objectStore("chunks").put(chunk);
+          done(true);
+        }
+      };
+    });
+  }
+  private updateClaim(job: DownloadJob, updated: DownloadJob): Promise<boolean> {
+    return this.updateClaimWithChunk(job, updated);
   }
   private async download(job: DownloadJob, controller: AbortController): Promise<void> {
     const signal = controller.signal;
+    const maxBytes = maxTrackBytes();
     const assertActive = () => {
       if (signal.aborted || job.owner !== this.owner) {
         const reason = this.abortReasons.get(job.key);
@@ -878,9 +1060,27 @@ export class OfflineDownloadEngine {
     };
     assertActive();
     // Resume only with a strong validator. Unvalidated partial bytes are discarded.
-    let blob = job.partial && job.validator ? job.partial : new Blob();
+    const assembledParts: Blob[] = [];
+    let nextChunkIndex = 0;
+    let committedBytes = 0;
+    if (job.validator) {
+      const savedChunks = await this.loadJobChunks(job.key);
+      if (savedChunks.length > 0) {
+        for (const row of savedChunks) {
+          assembledParts.push(row.blob);
+          committedBytes += row.blob.size;
+          nextChunkIndex = Math.max(nextChunkIndex, row.index + 1);
+        }
+      } else if (job.partial && job.partial.size > 0) {
+        assembledParts.push(job.partial);
+        committedBytes = job.partial.size;
+        nextChunkIndex = 1;
+      }
+    } else {
+      await this.clearJobChunks(job.key).catch(() => undefined);
+    }
     const headers: Record<string, string> = {};
-    if (blob.size) { headers.Range = `bytes=${blob.size}-`; headers["If-Range"] = job.validator!; }
+    if (committedBytes > 0) { headers.Range = `bytes=${committedBytes}-`; headers["If-Range"] = job.validator!; }
     const resetTimeout = () => { clearTimeout(timeout); timeout = setTimeout(() => this.abortController(job.key, "timeout"), 45_000); };
     let timeout = setTimeout(() => this.abortController(job.key, "timeout"), 45_000);
     try {
@@ -900,42 +1100,62 @@ export class OfflineDownloadEngine {
       let total: number | null = null;
       if (response.status === 206) {
         const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") || "");
-        if (!range || Number(range[1]) !== blob.size || Number(range[2]) < Number(range[1]) || Number(range[2]) >= Number(range[3]) ||
+        if (!range || Number(range[1]) !== committedBytes || Number(range[2]) < Number(range[1]) || Number(range[2]) >= Number(range[3]) ||
           (job.validator?.startsWith('"') && response.headers.get("etag") && response.headers.get("etag") !== job.validator)) {
-          job.partial = undefined; job.validator = undefined; job.received = 0; throw new Error("The server returned an invalid resume range. Retrying from the beginning.");
+          job.partial = undefined; job.validator = undefined; job.received = 0;
+          await this.clearJobChunks(job.key).catch(() => undefined);
+          throw new Error("The server returned an invalid resume range. Retrying from the beginning.");
         }
         total = Number(range[3]);
       } else {
-        blob = new Blob();
+        assembledParts.length = 0;
+        committedBytes = 0;
+        nextChunkIndex = 0;
+        job.partial = undefined;
+        await this.clearJobChunks(job.key).catch(() => undefined);
         const length = Number(response.headers.get("content-length"));
         if (!response.headers.get("content-encoding") && length > 0) total = length;
       }
       if (response.headers.get("content-encoding") && response.status === 206) throw new Error("Encoded byte ranges cannot be resumed safely.");
-      if (total !== null && total > MAX_TRACK_BYTES) { job.attempts = 4; throw new Error("This track exceeds the browser download limit of 512 MiB. Use a native client for larger files."); }
+      if (total !== null && total > maxBytes) {
+        job.attempts = 4;
+        const limitMiB = Math.round(maxBytes / (1024 * 1024));
+        throw new Error(`This track exceeds the download size limit of ${limitMiB} MiB.`);
+      }
       const etag = response.headers.get("etag");
       job.validator = etag && !etag.startsWith("W/") ? etag : response.headers.get("last-modified") || undefined;
       job.contentType = type; job.total = total;
-      let chunks: BlobPart[] = [], buffered = 0, lastCheckpoint = Date.now();
-      const flushChunksToJob = () => {
-        if (!buffered) return;
-        if (blob.size + buffered > MAX_TRACK_BYTES || (total !== null && blob.size + buffered > total)) return;
-        blob = new Blob([blob, ...chunks], { type });
-        chunks = [];
-        buffered = 0;
-        if (job.validator) {
-          job.partial = blob;
-          job.received = blob.size;
-        }
-      };
-      const checkpoint = async (force: boolean) => {
+      let streamHasher: IncrementalSha256 | null = committedBytes === 0 ? new IncrementalSha256() : null;
+      let pendingParts: BlobPart[] = [], buffered = 0, lastCheckpoint = Date.now();
+      const persistPendingChunk = async (force: boolean) => {
         if (!force && buffered < CHECKPOINT_BYTES && Date.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
-        blob = new Blob([blob, ...chunks], { type }); chunks = []; buffered = 0;
-        Object.assign(job, { partial: job.validator ? blob : undefined, received: blob.size, leaseUntil: Date.now() + LEASE_MS });
+        let chunkRecord: DownloadChunkRecord | undefined;
+        if (buffered > 0) {
+          const chunkBlob = new Blob(pendingParts, { type });
+          pendingParts = [];
+          buffered = 0;
+          assembledParts.push(chunkBlob);
+          committedBytes += chunkBlob.size;
+          if (job.validator) {
+            const idx = nextChunkIndex++;
+            chunkRecord = {
+              key: chunkRecordKey(job.key, idx),
+              owner: job.owner,
+              jobKey: job.key,
+              index: idx,
+              blob: chunkBlob,
+            };
+          }
+        }
+        // Keep queue records lightweight: partial audio lives in append-only `chunks` records.
+        Object.assign(job, { partial: undefined, received: committedBytes, leaseUntil: Date.now() + LEASE_MS });
         assertActive();
-        if (!await this.updateClaim(job, job)) throw new DOMException("Download cancelled in another tab.", "AbortError");
+        if (!await this.updateClaimWithChunk(job, job, chunkRecord)) {
+          throw new DOMException("Download cancelled in another tab.", "AbortError");
+        }
         lastCheckpoint = Date.now(); await this.refresh(); this.channel?.postMessage({ owner: job.owner });
         this.syncAndroidDownloadBridge({
-          receivedBytes: blob.size,
+          receivedBytes: committedBytes,
           totalBytes: total,
           currentTitle: job.track.title,
         });
@@ -948,38 +1168,62 @@ export class OfflineDownloadEngine {
             const { done, value } = await reader.read();
             if (done) break;
             if (value) {
-              chunks.push(value as Uint8Array<ArrayBuffer>);
-              buffered += value.byteLength;
+              const bytes = value as Uint8Array<ArrayBuffer>;
+              streamHasher?.update(bytes);
+              pendingParts.push(bytes);
+              buffered += bytes.byteLength;
               const transfer = this.activeTransfers.get(job.key);
               if (transfer) {
                 transfer.lastProgressAt = Date.now();
                 this.clearStallTimer(job.key);
               }
               this.syncAndroidDownloadBridge({
-                receivedBytes: blob.size + buffered,
+                receivedBytes: committedBytes + buffered,
                 totalBytes: total,
                 currentTitle: job.track.title,
               });
             }
-            if (blob.size + buffered > MAX_TRACK_BYTES || (total !== null && blob.size + buffered > total)) {
+            if (committedBytes + buffered > maxBytes || (total !== null && committedBytes + buffered > total)) {
               job.attempts = 4; throw new Error("Audio size exceeded the declared or supported download size.");
             }
-            await checkpoint(false);
+            await persistPendingChunk(false);
           }
-        } else { const body = await response.blob(); chunks.push(body); buffered += body.size; }
-        await checkpoint(true);
+        } else {
+          streamHasher = null;
+          const body = await response.blob();
+          pendingParts.push(body);
+          buffered += body.size;
+        }
+        await persistPendingChunk(true);
       } catch (streamError) {
-        // Preserve already-received validated bytes so the next attempt resumes instead of restarting.
-        flushChunksToJob();
-        if (!job.validator) {
+        // Preserve already-received validated bytes in an append-only chunk so resume continues cleanly.
+        if (buffered > 0 && job.validator && committedBytes + buffered <= maxBytes && (total === null || committedBytes + buffered <= total)) {
+          const tailBlob = new Blob(pendingParts, { type });
+          pendingParts = [];
+          buffered = 0;
+          committedBytes += tailBlob.size;
+          const idx = nextChunkIndex++;
+          const tailRecord: DownloadChunkRecord = {
+            key: chunkRecordKey(job.key, idx),
+            owner: job.owner,
+            jobKey: job.key,
+            index: idx,
+            blob: tailBlob,
+          };
+          job.partial = undefined;
+          job.received = committedBytes;
+          await this.updateClaimWithChunk(job, job, tailRecord).catch(() => undefined);
+        } else if (!job.validator) {
           job.partial = undefined;
           job.received = 0;
+          await this.clearJobChunks(job.key).catch(() => undefined);
         }
         throw streamError;
       } finally { if (reader) { await reader.cancel().catch(() => undefined); reader.releaseLock(); } }
-      if (!blob.size || blob.size > MAX_TRACK_BYTES || (total !== null && blob.size !== total)) throw new Error("Download interrupted before the complete audio file arrived.");
+      const blob = new Blob(assembledParts, { type });
+      if (!blob.size || blob.size > maxBytes || (total !== null && blob.size !== total)) throw new Error("Download interrupted before the complete audio file arrived.");
       clearTimeout(timeout);
-      const checksum = await checksumBlob(blob);
+      const checksum = streamHasher ? streamHasher.digestHex() : await checksumBlob(blob);
       assertActive();
       const manifest: OfflineManifest = { key: job.key, owner: job.owner, track_id: String(job.track.id), track: job.track,
         file_size: blob.size, ...deviceAudioFromHeaders(response.headers), quality: job.quality,
@@ -996,12 +1240,13 @@ export class OfflineDownloadEngine {
     const media: MediaRecord = { key: job.key, owner: job.owner, ...(desktopFile ? { desktopFile } : { blob }) };
     // Only publish the media and manifest once the native write and the queue claim have both succeeded.
     const publish = (record: MediaRecord) =>
-      downloadTransaction<boolean>(["queue", "media", "manifest", "settings"], "readwrite", (tx, done) => {
+      downloadTransaction<boolean>(["queue", "media", "manifest", "settings", "chunks"], "readwrite", (tx, done) => {
         const queue = tx.objectStore("queue"), claimed = queue.get(job.key), files = tx.objectStore("media");
         done(false);
         claimed.onsuccess = () => {
           if (claimed.result?.token !== job.token || signal.aborted) {
             queueDesktopRemoval(tx, media);
+            deleteJobChunksInTx(tx, job.key);
             done(Boolean(desktopFile));
             return;
           }
@@ -1009,6 +1254,7 @@ export class OfflineDownloadEngine {
           previous.onsuccess = () => {
             if (signal.aborted) {
               queueDesktopRemoval(tx, media);
+              deleteJobChunksInTx(tx, job.key);
               done(Boolean(desktopFile));
               return;
             }
@@ -1017,6 +1263,7 @@ export class OfflineDownloadEngine {
             files.put(record);
             tx.objectStore("manifest").put(manifest);
             queue.delete(job.key);
+            deleteJobChunksInTx(tx, job.key);
           };
         };
       });

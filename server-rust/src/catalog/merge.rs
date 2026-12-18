@@ -23,6 +23,7 @@ use crate::catalog::identity::{
 };
 use crate::providers::Track;
 
+#[derive(Debug)]
 pub(crate) struct TrackRecordingMatcher {
     recordings: Vec<UnifiedCatalogItem>,
     by_strong_id: HashMap<String, usize>,

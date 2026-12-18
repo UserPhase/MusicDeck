@@ -165,4 +165,132 @@ mod tests {
 
         pool.close().await;
     }
+
+    #[tokio::test]
+    async fn sections_cache_invalidates_immediately_on_taste_revision_and_favorites_changes() {
+        let pool = DbPool::connect_memory().await.expect("open memory db");
+        run_migrations(&pool, None).await.expect("run migrations");
+
+        sqlx::raw_sql(
+            r"
+            INSERT INTO roles VALUES ('user', 'Listener');
+            INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+            VALUES ('u1', 'alice', 'hash', 'Alice', 'user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            ",
+        )
+        .execute(pool.inner())
+        .await
+        .expect("seed user");
+
+        let service = RecommendationService::new(Some(pool.clone()));
+        let mut tracks = vec![
+            sample_available_track(
+                "t1",
+                "Only Shallow",
+                "a1",
+                "My Bloody Valentine",
+                &["shoegaze"],
+                1991,
+                130.0,
+            ),
+            sample_available_track(
+                "t2",
+                "When You Sleep",
+                "a1",
+                "My Bloody Valentine",
+                &["shoegaze"],
+                1991,
+                132.0,
+            ),
+            sample_available_track(
+                "t3",
+                "Alison",
+                "a2",
+                "Slowdive",
+                &["shoegaze"],
+                1993,
+                118.0,
+            ),
+        ];
+        for track in &mut tracks {
+            track.item.play_count = Some(0);
+        }
+        let manager = TasteProfileManager::new(pool.clone());
+
+        // Seed warm sections via helper using a fixed catalog snapshot revision.
+        let fp_initial = service.sections_user_fingerprint("u1").await;
+        let first = service
+            .sections_from_tracks(&tracks, "u1", &[RecommendationKind::Discover], 5)
+            .await;
+        let first_ids: Vec<String> = first
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.id.clone()))
+            .collect();
+        assert!(first_ids.iter().any(|id| id == "t1"), "expected t1 before hide");
+
+        // Record the section into the instance cache and confirm a hide bumps the fingerprint.
+        service.seed_sections_cache_for_test("u1", "rev-1", &fp_initial, &[RecommendationKind::Discover], 5, first);
+        assert!(service.cached_sections_for_test("u1", "rev-1", &fp_initial, &[RecommendationKind::Discover], 5).is_some());
+
+        manager
+            .set_track(
+                "u1",
+                crate::profile::TasteTarget::from_track(&tracks[0].item),
+                true,
+            )
+            .await
+            .expect("exclude t1");
+        let fp_after_hide = service.sections_user_fingerprint("u1").await;
+        assert_ne!(fp_initial, fp_after_hide, "taste_revision bump must change cache key");
+        assert!(
+            service
+                .cached_sections_for_test("u1", "rev-1", &fp_after_hide, &[RecommendationKind::Discover], 5)
+                .is_none(),
+            "stale pre-hide sections must not match after track exclusion"
+        );
+
+        // Feedback hide also invalidates the cache fingerprint and removes the track immediately.
+        sqlx::query(
+            "INSERT INTO recommendation_feedback (user_id, item_type, item_id, action, weight, created_at, updated_at)
+             VALUES ('u1', 'track', 't1', 'hide', -1.0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool.inner())
+        .await
+        .expect("insert hide feedback");
+        let fp_after_feedback = service.sections_user_fingerprint("u1").await;
+        assert_ne!(fp_after_hide, fp_after_feedback, "feedback hide must change cache key");
+
+        let after_hide = service
+            .sections_from_tracks(&tracks, "u1", &[RecommendationKind::Discover], 5)
+            .await;
+        let after_hide_ids: Vec<String> = after_hide
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.id.clone()))
+            .collect();
+        assert!(!after_hide_ids.iter().any(|id| id == "t1"), "hidden t1 must disappear immediately");
+
+        // Toggling private listening also changes the cache fingerprint immediately.
+        let state = manager.state("u1").await;
+        manager
+            .set_private("u1", true, state.revision)
+            .await
+            .expect("toggle private listening");
+        let fp_after_private = service.sections_user_fingerprint("u1").await;
+        assert_ne!(fp_after_feedback, fp_after_private, "private listening toggle must change cache key");
+
+        // Starring a favorite also changes the cache fingerprint immediately.
+        sqlx::query("INSERT INTO favorites (user_id, track_id, created_at) VALUES ('u1', 't2', '2026-01-02T00:00:00Z')")
+            .execute(pool.inner())
+            .await
+            .expect("insert favorite");
+        let fp_after_fav = service.sections_user_fingerprint("u1").await;
+        assert_ne!(fp_after_private, fp_after_fav, "favorite change must change cache key");
+
+        // Explicit invalidation clears all cached sections for the user.
+        service.seed_sections_cache_for_test("u1", "rev-1", &fp_after_fav, &[RecommendationKind::Discover], 5, after_hide);
+        service.invalidate_listening_taste("u1");
+        assert!(service.cached_sections_for_test("u1", "rev-1", &fp_after_fav, &[RecommendationKind::Discover], 5).is_none());
+
+        pool.close().await;
+    }
 }

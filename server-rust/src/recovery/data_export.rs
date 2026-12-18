@@ -467,6 +467,140 @@ impl DataExportService {
         Ok(out)
     }
 
+    /// Streams listening history for `user_id` as RFC 4180 CSV chunks using keyset pagination
+    /// (`EXPORT_PAGE_SIZE = 500` rows per chunk), avoiding buffering the entire CSV in RAM.
+    pub fn stream_history_csv(
+        &self,
+        user_id: String,
+    ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static
+    {
+        let db = self.db.clone();
+        futures_util::stream::unfold(
+            (db, user_id, 0_i64, false, false),
+            |(db, user_id, cursor, header_sent, finished)| async move {
+                if finished {
+                    return None;
+                }
+                if !header_sent {
+                    let header = axum::body::Bytes::from_static(
+                        b"timestamp,track_title,artist,album,play_duration_seconds,client_name\r\n",
+                    );
+                    let done = db.is_none();
+                    return Some((Ok(header), (db, user_id, cursor, true, done)));
+                }
+                let Some(ref pool) = db else {
+                    return None;
+                };
+                let rows = sqlx::query(
+                    r"
+                    SELECT
+                        t.rowid AS _rowid,
+                        t.track_id,
+                        t.created_at,
+                        t.listened_seconds,
+                        t.client_name,
+                        t.track_json,
+                        c.title AS cached_title,
+                        c.artist AS cached_artist,
+                        c.album AS cached_album
+                    FROM listening_events t
+                    LEFT JOIN smart_playlist_tracks c ON c.id = t.track_id
+                    WHERE t.user_id = ? AND t.rowid > ?
+                    ORDER BY t.rowid
+                    LIMIT ?
+                    ",
+                )
+                .bind(&user_id)
+                .bind(cursor)
+                .bind(EXPORT_PAGE_SIZE)
+                .fetch_all(pool.inner())
+                .await
+                .unwrap_or_default();
+
+                if rows.is_empty() {
+                    return None;
+                }
+
+                let mut next_cursor = cursor;
+                let mut chunk = String::with_capacity(rows.len() * 96);
+                let row_count = rows.len();
+                for r in rows {
+                    next_cursor = r.try_get("_rowid").unwrap_or(next_cursor);
+                    let ts: String = r.try_get("created_at").unwrap_or_default();
+                    let track_id: String = r.try_get("track_id").unwrap_or_default();
+                    let snap_val = r
+                        .try_get::<Option<String>, _>("track_json")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .unwrap_or_else(|| json!({}));
+
+                    let title = snap_val
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            r.try_get::<Option<String>, _>("cached_title")
+                                .ok()
+                                .flatten()
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or(track_id);
+                    let artist = snap_val
+                        .get("artist")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            r.try_get::<Option<String>, _>("cached_artist")
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    let album = snap_val
+                        .get("album")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            r.try_get::<Option<String>, _>("cached_album")
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    let dur_str = r
+                        .try_get::<Option<f64>, _>("listened_seconds")
+                        .ok()
+                        .flatten()
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    let client: String = r
+                        .try_get::<Option<String>, _>("client_name")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+
+                    let cells = [
+                        csv_cell(&ts),
+                        csv_cell(&title),
+                        csv_cell(&artist),
+                        csv_cell(&album),
+                        csv_cell(&dur_str),
+                        csv_cell(&client),
+                    ];
+                    chunk.push_str(&cells.join(","));
+                    chunk.push_str("\r\n");
+                }
+
+                let done = (row_count as i64) < EXPORT_PAGE_SIZE;
+                Some((
+                    Ok(axum::body::Bytes::from(chunk)),
+                    (db, user_id, next_cursor, true, done),
+                ))
+            },
+        )
+    }
+
     /// Exports listening history for `user_id` as an RFC 4180 CSV document.
     pub async fn export_history_csv(&self, user_id: &str) -> String {
         let mut out = String::from(

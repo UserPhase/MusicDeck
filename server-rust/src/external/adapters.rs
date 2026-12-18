@@ -14,7 +14,7 @@
 //! opaque token `extart_<nanoid>` served through `/api/artwork/external/:artworkId`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,9 +26,82 @@ use url::Url;
 use crate::catalog::{CatalogEntityType, CatalogService};
 use crate::db::create_id;
 use crate::providers::IdentityHints;
+use crate::providers::circuit_breaker::ProviderCircuitBreaker;
+
+fn shared_deezer_breaker() -> Arc<ProviderCircuitBreaker> {
+    static BREAKER: OnceLock<Arc<ProviderCircuitBreaker>> = OnceLock::new();
+    Arc::clone(BREAKER.get_or_init(|| Arc::new(ProviderCircuitBreaker::new())))
+}
+
+fn shared_itunes_breaker() -> Arc<ProviderCircuitBreaker> {
+    static BREAKER: OnceLock<Arc<ProviderCircuitBreaker>> = OnceLock::new();
+    Arc::clone(BREAKER.get_or_init(|| Arc::new(ProviderCircuitBreaker::new())))
+}
+
+async fn send_external_with_breaker(
+    breaker: &ProviderCircuitBreaker,
+    provider: &'static str,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ExternalError> {
+    let Some(permit) = breaker.try_acquire() else {
+        return Err(ExternalError::Upstream {
+            provider,
+            message: format!("{provider} temporarily unavailable (circuit open)"),
+        });
+    };
+    let res = match request.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            permit.record_failure();
+            return Err(ExternalError::Upstream {
+                provider,
+                message: err.to_string(),
+            });
+        }
+    };
+    let status = res.status();
+    if status.is_server_error() || status.as_u16() == 429 {
+        permit.record_failure();
+    } else {
+        permit.record_success();
+    }
+    Ok(res)
+}
 
 /// Timeout (`4,500` ms) applied to external Deezer and iTunes search queries.
 pub const EXTERNAL_ADAPTER_TIMEOUT_MS: u64 = 4_500;
+
+/// Shared pooled HTTP client for outbound external metadata lookups (Deezer, iTunes).
+#[must_use]
+pub fn shared_external_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(EXTERNAL_ADAPTER_TIMEOUT_MS))
+                .connect_timeout(Duration::from_secs(3))
+                .pool_max_idle_per_host(16)
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
+/// Shared pooled HTTP client for proxying allowlisted external CDN artwork.
+#[must_use]
+pub fn shared_external_artwork_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .connect_timeout(Duration::from_secs(3))
+                .pool_max_idle_per_host(16)
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
 
 /// Lifetime (`10` minutes in milliseconds) of a minted `extart_<nanoid>` artwork token.
 pub const EXTERNAL_ARTWORK_TOKEN_TTL_MS: u64 = 10 * 60 * 1_000;
@@ -280,20 +353,33 @@ pub struct DeezerAdapter {
     http: reqwest::Client,
     artwork_tokens: ExternalArtworkTokenStore,
     limit: usize,
+    breaker: Arc<ProviderCircuitBreaker>,
 }
 
 impl DeezerAdapter {
-    /// Creates a new [`DeezerAdapter`].
+    /// Creates a new [`DeezerAdapter`] backed by the shared pooled external HTTP client.
     #[must_use]
     pub fn new(artwork_tokens: ExternalArtworkTokenStore, limit: usize) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(EXTERNAL_ADAPTER_TIMEOUT_MS))
-            .build()
-            .unwrap_or_default();
+        Self {
+            http: shared_external_http_client(),
+            artwork_tokens,
+            limit: limit.clamp(1, 50),
+            breaker: shared_deezer_breaker(),
+        }
+    }
+
+    /// Creates a new [`DeezerAdapter`] with an explicit [`reqwest::Client`].
+    #[must_use]
+    pub fn with_client(
+        http: reqwest::Client,
+        artwork_tokens: ExternalArtworkTokenStore,
+        limit: usize,
+    ) -> Self {
         Self {
             http,
             artwork_tokens,
             limit: limit.clamp(1, 50),
+            breaker: Arc::new(ProviderCircuitBreaker::new()),
         }
     }
 
@@ -304,15 +390,7 @@ impl DeezerAdapter {
             .append_pair("q", query)
             .append_pair("limit", &self.limit.to_string());
 
-        let res = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| ExternalError::Upstream {
-                provider: "Deezer",
-                message: err.to_string(),
-            })?;
+        let res = send_external_with_breaker(&self.breaker, "Deezer", self.http.get(url)).await?;
 
         if !res.status().is_success() {
             return Err(ExternalError::Upstream {
@@ -357,7 +435,9 @@ impl DeezerAdapter {
             return None;
         }
         let url = format!("https://api.deezer.com/album/{deezer_id}");
-        let res = self.http.get(&url).send().await.ok()?;
+        let res = send_external_with_breaker(&self.breaker, "Deezer", self.http.get(&url))
+            .await
+            .ok()?;
         if !res.status().is_success() {
             return None;
         }
@@ -501,9 +581,9 @@ impl DeezerAdapter {
         let top_url = format!("https://api.deezer.com/artist/{deezer_id}/top?limit=25");
 
         let (artist_res, albums_res, top_res) = tokio::join!(
-            self.http.get(&artist_url).send(),
-            self.http.get(&albums_url).send(),
-            self.http.get(&top_url).send()
+            send_external_with_breaker(&self.breaker, "Deezer", self.http.get(&artist_url)),
+            send_external_with_breaker(&self.breaker, "Deezer", self.http.get(&albums_url)),
+            send_external_with_breaker(&self.breaker, "Deezer", self.http.get(&top_url))
         );
 
         let artist_payload: Value = artist_res.ok()?.json().await.ok()?;
@@ -586,18 +666,20 @@ impl DeezerAdapter {
             .strip_prefix("external_deezer_artist_")?
             .parse::<u64>()
             .ok()?;
-        self.http
-            .get(format!(
+        send_external_with_breaker(
+            &self.breaker,
+            "Deezer",
+            self.http.get(format!(
                 "https://api.deezer.com/artist/{id}/{resource}?limit={limit}"
-            ))
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()
+            )),
+        )
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()
     }
 
     pub(crate) async fn related_artists(&self, external_id: &str) -> Vec<(String, String)> {
@@ -891,20 +973,33 @@ pub struct ItunesAdapter {
     http: reqwest::Client,
     artwork_tokens: ExternalArtworkTokenStore,
     limit: usize,
+    breaker: Arc<ProviderCircuitBreaker>,
 }
 
 impl ItunesAdapter {
-    /// Creates a new [`ItunesAdapter`].
+    /// Creates a new [`ItunesAdapter`] backed by the shared pooled external HTTP client.
     #[must_use]
     pub fn new(artwork_tokens: ExternalArtworkTokenStore, limit: usize) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(EXTERNAL_ADAPTER_TIMEOUT_MS))
-            .build()
-            .unwrap_or_default();
+        Self {
+            http: shared_external_http_client(),
+            artwork_tokens,
+            limit: limit.clamp(1, 50),
+            breaker: shared_itunes_breaker(),
+        }
+    }
+
+    /// Creates a new [`ItunesAdapter`] with an explicit [`reqwest::Client`].
+    #[must_use]
+    pub fn with_client(
+        http: reqwest::Client,
+        artwork_tokens: ExternalArtworkTokenStore,
+        limit: usize,
+    ) -> Self {
         Self {
             http,
             artwork_tokens,
             limit: limit.clamp(1, 50),
+            breaker: Arc::new(ProviderCircuitBreaker::new()),
         }
     }
 
@@ -923,15 +1018,7 @@ impl ItunesAdapter {
             .append_pair("entity", entity)
             .append_pair("limit", &self.limit.to_string());
 
-        let res = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| ExternalError::Upstream {
-                provider: "iTunes",
-                message: err.to_string(),
-            })?;
+        let res = send_external_with_breaker(&self.breaker, "iTunes", self.http.get(url)).await?;
 
         if !res.status().is_success() {
             return Err(ExternalError::Upstream {
@@ -967,7 +1054,9 @@ impl ItunesAdapter {
             .append_pair("entity", "song")
             .append_pair("limit", "200");
 
-        let res = self.http.get(url).send().await.ok()?;
+        let res = send_external_with_breaker(&self.breaker, "iTunes", self.http.get(url))
+            .await
+            .ok()?;
         if !res.status().is_success() {
             return None;
         }
@@ -1106,7 +1195,10 @@ impl ItunesAdapter {
             .append_pair("entity", "song")
             .append_pair("limit", "25");
 
-        let (alb_res, song_res) = tokio::join!(self.http.get(alb_url).send(), self.http.get(song_url).send());
+        let (alb_res, song_res) = tokio::join!(
+            send_external_with_breaker(&self.breaker, "iTunes", self.http.get(alb_url)),
+            send_external_with_breaker(&self.breaker, "iTunes", self.http.get(song_url))
+        );
 
         let alb_payload: Value = alb_res.ok()?.json().await.ok()?;
         let alb_results = alb_payload.get("results")?.as_array()?;

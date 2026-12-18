@@ -82,6 +82,10 @@ pub trait MusicBackend: Send + Sync + std::fmt::Debug {
     /// Returns the provider kind identifier (`"navidrome"` or `"jellyfin"`).
     fn provider_kind(&self) -> &'static str;
 
+    /// Resets any transient circuit-breaker state so an explicit manual scan can
+    /// immediately probe a previously degraded provider.
+    fn reset_circuit_breaker(&self) {}
+
     // ------------------------------------------------------------------------
     // Catalog Capabilities (`CatalogProvider`)
     // ------------------------------------------------------------------------
@@ -128,6 +132,17 @@ pub trait MusicBackend: Send + Sync + std::fmt::Debug {
 
     /// Enumerates all tracks in the library across paginated batches.
     async fn list_tracks(&self) -> Result<Vec<Track>, ProviderError>;
+
+    /// Returns recently added tracks using provider-native newest sorting when supported.
+    ///
+    /// Returns `Ok(None)` when the backend does not expose a dedicated newest-tracks query
+    /// and the caller should fall back to the full catalog snapshot.
+    async fn list_recently_added_tracks(
+        &self,
+        _limit: usize,
+    ) -> Result<Option<Vec<Track>>, ProviderError> {
+        Ok(None)
+    }
 
     /// Fetches a single track by its provider-native ID.
     async fn get_track(&self, track_id: &str) -> Result<Option<Track>, ProviderError>;

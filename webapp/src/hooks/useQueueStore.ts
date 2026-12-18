@@ -410,15 +410,16 @@ export function queueReducer<T extends QueueTrackLike>(
 
     case "APPEND": {
       if (action.generation !== undefined && action.generation !== state.generation) return state;
-      const seen = new Set(state.entries.map((entry) => String(entry.track.id)));
-      const tracks = action.dedupe
-        ? action.tracks.filter((track) => {
+      let tracks = action.tracks;
+      if (action.dedupe && action.tracks.length > 0) {
+        const seen = new Set(state.entries.map((entry) => String(entry.track.id)));
+        tracks = action.tracks.filter((track) => {
           const id = String(track.id);
           if (seen.has(id)) return false;
           seen.add(id);
           return true;
-        })
-        : action.tracks;
+        });
+      }
       if (tracks.length === 0) return state;
       const appended = tracks.map((track, offset) => ({
         entryId: `q${state.nextEntrySequence + offset}`,

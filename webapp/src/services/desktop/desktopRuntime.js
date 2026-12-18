@@ -34,10 +34,19 @@ function isBinaryOrStreamApiPath(path) {
     /^\/api\/playlists\/[^/?]+\/artwork(?:\?|$)/.test(path) ||
     /^\/api\/metadata\/album-artwork(?:\?|$)/.test(path) ||
     /^\/api\/users\/[^/?]+\/avatar(?:\?|$)/.test(path) ||
+    /^\/api\/v1\/user\/queue-session\/content(?:\/|\?|$)/.test(path) ||
+    /^\/api\/v1\/admin\/system\/(?:backup|restore)(?:\?|$)/.test(path) ||
+    /^\/api\/(?:v1\/)?playlists(?:\/|\?|$)/.test(path) ||
+    /^\/api\/v1\/smart-playlists(?:\/|\?|$)/.test(path) ||
+    /^\/api\/(?:tracks|albums|artists)(?:\/|\?|$)/.test(path) ||
     (/^\/api\/v1\/user\/export\//.test(path) &&
       !/^\/api\/v1\/user\/export\/summary(?:\?|$)/.test(path)) ||
     /\/(?:stream|events)(?:\?|$)/.test(path)
   );
+}
+
+export function getDesktopProxyUrl() {
+  return activeDesktopProxyUrl;
 }
 
 export function isDesktopRuntime(win = typeof window !== "undefined" ? window : undefined) {

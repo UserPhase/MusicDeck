@@ -65,6 +65,10 @@ impl MusicBackend for LocalUserDataSyncAdapter {
         self.inner.provider_kind()
     }
 
+    fn reset_circuit_breaker(&self) {
+        self.inner.reset_circuit_breaker();
+    }
+
     async fn list_albums(&self, limit: Option<u32>) -> Result<Vec<Album>, ProviderError> {
         self.inner.list_albums(limit).await
     }
@@ -111,6 +115,13 @@ impl MusicBackend for LocalUserDataSyncAdapter {
 
     async fn list_tracks(&self) -> Result<Vec<Track>, ProviderError> {
         self.inner.list_tracks().await
+    }
+
+    async fn list_recently_added_tracks(
+        &self,
+        limit: usize,
+    ) -> Result<Option<Vec<Track>>, ProviderError> {
+        self.inner.list_recently_added_tracks(limit).await
     }
 
     async fn get_track(&self, track_id: &str) -> Result<Option<Track>, ProviderError> {

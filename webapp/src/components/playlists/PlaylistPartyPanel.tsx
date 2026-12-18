@@ -18,6 +18,7 @@ export default function PlaylistPartyPanel(props: { playlistId: string; canManag
 function PartyPanel({ playlistId, canManage, selectedTracks, ownerId }: { playlistId: string; canManage: boolean; selectedTracks: { id: string | number; title?: string }[]; ownerId: string }) {
   const player = usePlayer(), hosting = useSyncExternalStore(partyHost.subscribe, partyHost.getSnapshot);
   const [state, setState] = useState<PartyState>({ party: null, requests: [] }), [error, setError] = useState(""), [notice, setNotice] = useState(""), [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
   const loadRequest = useRef<AbortController | null>(null), action = useRef<AbortController | null>(null);
   const alive = useRef(true), attempts = useRef(new Map<string, string>()), queued = useRef(new Set<string>());
   const refresh = useCallback(() => {
@@ -26,11 +27,12 @@ function PartyPanel({ playlistId, canManage, selectedTracks, ownerId }: { playli
       .catch(reason => { if (!active.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not check party requests."); });
   }, [playlistId]);
   useEffect(() => {
-    alive.current = true; const stopPolling = startVisualPolling(refresh, 10_000);
+    alive.current = true;
+    const stopPolling = startVisualPolling(refresh, open ? 2_000 : 10_000, { immediate: true, refreshOnWindowFocus: true });
     try { const ids: unknown = JSON.parse(sessionStorage.getItem(`musicdeck:party-added:${ownerId}`) || "[]");
       if (Array.isArray(ids)) queued.current = new Set(ids.filter((id): id is string => typeof id === "string")); } catch { /* Start with no local acknowledgements. */ }
     return () => { alive.current = false; stopPolling(); loadRequest.current?.abort(); action.current?.abort(); };
-  }, [refresh, ownerId]);
+  }, [refresh, ownerId, open]);
   const operate = async (work: (signal: AbortSignal) => Promise<void>) => {
     if (action.current) return; const active = new AbortController(); action.current = active; setBusy(true); setError(""); setNotice("");
     try { await work(active.signal); if (!active.signal.aborted) refresh(); }
@@ -46,7 +48,11 @@ function PartyPanel({ playlistId, canManage, selectedTracks, ownerId }: { playli
     await controlPlaylistParty(playlistId, ownerId, partyDeviceId(), "QUEUED", row.id, signal);
     if (!signal.aborted) setNotice("Request added to the playback queue.");
   };
-  return <details className="playlist-party-panel" data-track-selection-menu><summary>Party request queue{state.party ? ` · ${state.requests.length} pending` : ""}</summary>
+  return <details className="playlist-party-panel" data-track-selection-menu onToggle={event => {
+    const next = event.currentTarget.open;
+    setOpen(next);
+    if (next) refresh();
+  }}><summary>Party request queue{state.party ? ` · ${state.requests.length} pending` : ""}</summary>
     <p>Collaborators can request library tracks. The hosting player reviews requests before adding them to playback.</p>
     {canManage && !state.party && <button type="button" disabled={busy || !player?.currentSong} onClick={() => void operate(async signal => {
       await partyHost.start(playlistId, ownerId, signal); if (!signal.aborted) setNotice("Party requests are open on this player.");

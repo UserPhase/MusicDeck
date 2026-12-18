@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -66,6 +68,7 @@ internal class AndroidPlaybackBridge(
     private val offlineWorker = Executors.newSingleThreadExecutor()
     private val queueWorker = Executors.newSingleThreadExecutor()
     private val appContext = host.applicationContext
+    private val remoteVolume = AndroidRemoteVolumeState()
     private val tick = Runnable { pushSnapshot() }
 
     fun install(view: WebView) {
@@ -140,6 +143,41 @@ internal class AndroidPlaybackBridge(
             val payload = runCatching { JSONObject(data) }.getOrNull() ?: return@addWebMessageListener
             handleDownloadStatus(payload)
         }
+        WebViewCompat.addWebMessageListener(view, "musicdeckAndroidRemoteVolume", setOf(origin)) { _, message, _, mainFrame, _ ->
+            if (!mainFrame || closed || message.type != WebMessageCompat.TYPE_STRING) return@addWebMessageListener
+            val data = message.data ?: return@addWebMessageListener
+            if (data.length > MAX_DOWNLOAD_STATUS_MESSAGE) return@addWebMessageListener
+            val payload = runCatching { JSONObject(data) }.getOrNull() ?: return@addWebMessageListener
+            val active = payload.optBoolean("active", false)
+            val reportedVolume = if (payload.has("volume") && !payload.isNull("volume")) {
+                payload.optDouble("volume", Double.NaN).takeIf { it.isFinite() }
+            } else {
+                null
+            }
+            val deviceName = if (payload.isNull("deviceName")) null else payload.optString("deviceName")
+            remoteVolume.syncFromWeb(active, reportedVolume, deviceName, SystemClock.elapsedRealtime())
+        }
+    }
+
+    fun handleHardwareVolumeKey(keyCode: Int, action: Int): Boolean {
+        val direction = when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> 1
+            KeyEvent.KEYCODE_VOLUME_DOWN -> -1
+            else -> return false
+        }
+        if (closed || !remoteVolume.remoteActive) return false
+        if (action == KeyEvent.ACTION_UP) return true
+        if (action != KeyEvent.ACTION_DOWN) return false
+        val nextVolume = remoteVolume.step(direction, SystemClock.elapsedRealtime()) ?: return false
+        val targetView = view ?: return false
+        val detail = JSONObject()
+            .put("volume", nextVolume)
+            .put("direction", direction)
+        targetView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('musicdeck:android-remote-volume', { detail: $detail }))",
+            null,
+        )
+        return true
     }
 
     private fun handleDownloadStatus(payload: JSONObject) {
@@ -436,6 +474,7 @@ internal class AndroidPlaybackBridge(
     private fun detachDocument() {
         ++documentGeneration
         detachRemote()
+        remoteVolume.reset()
         stopBackgroundDownloads()
         main.removeCallbacks(tick)
         target = null
@@ -469,6 +508,7 @@ internal class AndroidPlaybackBridge(
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidOffline")
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidRemote")
             WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidDownloads")
+            WebViewCompat.removeWebMessageListener(it, "musicdeckAndroidRemoteVolume")
         }
         view = null
     }

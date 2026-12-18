@@ -46,6 +46,7 @@ const scope = new URL(self.registration.scope);
 const shellUrl = new URL("index.html", scope).href;
 const staticUrls = new Set(manifest.map((entry) => new URL(entry.url, scope).href));
 const TIMESTAMP_HEADER = "x-musicdeck-cached-at";
+const CATALOG_MAX_ENTRY_BYTES = 512 * 1024;
 let owner: string | null = null;
 let externalArtwork = false;
 let metadataMode: boolean | null = null;
@@ -117,15 +118,25 @@ async function accountCache(request: Request, event: FetchEvent, kind: "artwork"
   const contentType = response.headers.get("content-type") || "";
   if (acceptable(response) && (kind === "artwork" ? contentType.startsWith("image/") : contentType.includes("application/json")) &&
       (kind === "artwork" || !/\bno-store\b/i.test(response.headers.get("cache-control") || ""))) {
-    const copy = response.clone();
-    event.waitUntil(serialize(async () => {
-      if (epoch !== generation || account !== owner) return;
-      const headers = new Headers(copy.headers);
-      headers.set(TIMESTAMP_HEADER, String(Date.now()));
-      await cache.put(request, new Response(copy.body, { status: copy.status, statusText: copy.statusText, headers }));
-      const keys = await cache.keys();
-      for (const key of keys.slice(0, Math.max(0, keys.length - ARTWORK_MAX_ITEMS))) await cache.delete(key);
-    }));
+    const declaredLength = Number(response.headers.get("content-length"));
+    const exceedsCatalogBudget = kind === "catalog" && Number.isFinite(declaredLength) && declaredLength > CATALOG_MAX_ENTRY_BYTES;
+    if (!exceedsCatalogBudget) {
+      const copy = response.clone();
+      event.waitUntil(serialize(async () => {
+        if (epoch !== generation || account !== owner) return;
+        const headers = new Headers(copy.headers);
+        headers.set(TIMESTAMP_HEADER, String(Date.now()));
+        if (kind === "catalog") {
+          const bytes = await copy.arrayBuffer();
+          if (bytes.byteLength > CATALOG_MAX_ENTRY_BYTES) return;
+          await cache.put(request, new Response(bytes, { status: copy.status, statusText: copy.statusText, headers }));
+        } else {
+          await cache.put(request, new Response(copy.body, { status: copy.status, statusText: copy.statusText, headers }));
+        }
+        const keys = await cache.keys();
+        for (const key of keys.slice(0, Math.max(0, keys.length - ARTWORK_MAX_ITEMS))) await cache.delete(key);
+      }));
+    }
   }
   return response;
 }

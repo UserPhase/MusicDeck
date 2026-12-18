@@ -925,6 +925,52 @@ impl TasteProfileManager {
         Some(taste_recording_key(title, artist))
     }
 
+    /// Builds a [`TasteFeedbackFilter`] for `user_id` against library tracks without
+    /// allocating a full-catalog target vector when the user has no negative feedback rows.
+    pub async fn feedback_filter_for_tracks(
+        &self,
+        user_id: &str,
+        tracks: &[crate::catalog::Available<crate::providers::Track>],
+    ) -> TasteFeedbackFilter {
+        let rows = self.negative_rows(user_id).await;
+        if rows.is_empty() {
+            return TasteFeedbackFilter::default();
+        }
+        let needed_track_ids: HashSet<&str> = rows
+            .iter()
+            .filter(|row| row.item_type == "track")
+            .map(|row| row.item_id.as_str())
+            .collect();
+        let needed_artist_ids: HashSet<&str> = rows
+            .iter()
+            .filter(|row| row.item_type == "artist")
+            .map(|row| row.item_id.as_str())
+            .collect();
+        let needed_album_ids: HashSet<&str> = rows
+            .iter()
+            .filter(|row| row.item_type == "album")
+            .map(|row| row.item_id.as_str())
+            .collect();
+
+        let targets: Vec<TasteTarget> = tracks
+            .iter()
+            .filter(|avail| {
+                let track = &avail.item;
+                needed_track_ids.contains(track.id.as_str())
+                    || track
+                        .artist_id
+                        .as_deref()
+                        .is_some_and(|id| needed_artist_ids.contains(id))
+                    || track
+                        .album_id
+                        .as_deref()
+                        .is_some_and(|id| needed_album_ids.contains(id))
+            })
+            .map(|avail| TasteTarget::from_track(&avail.item))
+            .collect();
+        self.feedback_filter(user_id, &targets).await
+    }
+
     /// Builds a [`TasteFeedbackFilter`] for `user_id`.
     pub async fn feedback_filter(
         &self,

@@ -91,25 +91,35 @@ function LyricLines({ lines, offsetMs, currentTime, positionSource, readPosition
     const container = scroller.current;
     const line = container?.querySelector<HTMLElement>('[aria-current="true"]');
     if (!container || !line) return;
+    const containerRect = container.getBoundingClientRect();
     const lineRect = line.getBoundingClientRect();
-    const top = container.scrollTop + lineRect.top - container.getBoundingClientRect().top
-      - (container.clientHeight - lineRect.height) / 2;
-    if (typeof container.scrollTo === "function") container.scrollTo({ top: Math.max(0, top), behavior });
-    else container.scrollTop = Math.max(0, top);
+    const top = container.scrollTop
+      + (lineRect.top + lineRect.bottom - containerRect.top - containerRect.bottom) / 2;
+    const clamped = Math.max(0, Math.round(top));
+    if (typeof container.scrollTo === "function") container.scrollTo({ top: clamped, behavior });
+    else container.scrollTop = clamped;
   }, [visualActive]);
 
   const timed = lines.length > 0;
   useEffect(() => {
     const container = scroller.current;
     if (!container || !timed) return;
+    let activeEffect = true;
     const resize = () => {
-      container.style.setProperty("--lyrics-center-space", `${container.clientHeight / 2}px`);
+      container.style.setProperty("--lyrics-center-space", `${Math.ceil(container.clientHeight / 2)}px`);
+      lastScroll.current = performance.now();
       center("auto");
     };
     resize();
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
     observer?.observe(container);
-    return () => observer?.disconnect();
+    void document.fonts?.ready?.then(() => {
+      if (activeEffect) center("auto");
+    });
+    return () => {
+      activeEffect = false;
+      observer?.disconnect();
+    };
   }, [timed, center]);
   useEffect(() => {
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;

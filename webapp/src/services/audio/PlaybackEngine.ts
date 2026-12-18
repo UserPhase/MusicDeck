@@ -110,6 +110,14 @@ export const PLAYBACK_BLOCKED_MESSAGE = "The browser blocked playback. Press pla
 const DEFAULT_PREFETCH_RATIO = 0.9;
 const DEFAULT_MAX_DECODE_SECONDS = 20 * 60;
 const DEFAULT_MAX_FETCH_BYTES = 150 * 1024 * 1024;
+const DESKTOP_MAX_DECODED_PCM_BYTES = 128 * 1024 * 1024;
+const MOBILE_MAX_DECODED_PCM_BYTES = 48 * 1024 * 1024;
+function defaultMaxDecodedPcmBytes(): number {
+  if (typeof navigator !== "undefined" && /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent)) {
+    return MOBILE_MAX_DECODED_PCM_BYTES;
+  }
+  return DESKTOP_MAX_DECODED_PCM_BYTES;
+}
 const GAPLESS_SCHEDULE_LEAD_SECONDS = 1.5;
 const CROSSFADE_PRELOAD_LEAD_SECONDS = 8;
 const MEDIA_ERR_ABORTED = 1;
@@ -289,6 +297,7 @@ export class PlaybackEngine implements QueuePlaybackEngine {
       prefetchRatio: options.gaplessPrefetchRatio ?? DEFAULT_PREFETCH_RATIO,
       maxDecodeSeconds: options.maxGaplessDecodeSeconds ?? DEFAULT_MAX_DECODE_SECONDS,
       maxFetchBytes: options.maxGaplessFetchBytes ?? DEFAULT_MAX_FETCH_BYTES,
+      maxDecodedPcmBytes: defaultMaxDecodedPcmBytes(),
       scheduleLeadSeconds: GAPLESS_SCHEDULE_LEAD_SECONDS,
       maxFetchRetries: options.maxRecoveryAttempts ?? MAX_STREAM_RECOVERY_ATTEMPTS,
       backoffMs: streamRecoveryBackoffMs,

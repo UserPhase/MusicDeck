@@ -6,6 +6,8 @@ import { deletePlaylist, getPlaylist, getPlaylists, getRecentlyPlayedPlaylists }
 import { usePlayer } from "../context/PlayerContext";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
+import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
+import { writeCachedPlaylists } from "../services/storage/offlineLibraryCache";
 import Playlists from "./Playlists";
 
 jest.mock("../api/playlists", () => ({
@@ -26,6 +28,9 @@ jest.mock("../hooks/useSmartPlaylists", () => ({
 }));
 
 beforeEach(() => {
+  jest.clearAllMocks();
+  localStorage.clear();
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
   usePlayer.mockReturnValue({ likedSongIds: new Set(), isPlaying: false });
   useMediaQuery.mockReturnValue(false);
 });
@@ -226,5 +231,38 @@ test("keeps filtered mobile playlist search intact when clicking a result and op
     await waitFor(() => expect(executeSpy).toHaveBeenCalledWith("deleted-1", { kind: "restore" }));
   } finally {
     executeSpy.mockRestore();
+  }
+});
+
+test("cold-opening mobile playlists in airplane mode shows downloaded playlists clearly and dims undownloaded playlists", async () => {
+  useMediaQuery.mockReturnValue(true);
+  localStorage.setItem("musicdeck:downloads-owner", "alice");
+  writeCachedPlaylists("alice", [
+    { id: "p-downloaded", name: "Flight Mix", songCount: 1 },
+    { id: "p-cloud", name: "Cloud Only Mix", songCount: 8 },
+  ]);
+  const snapshotSpy = jest.spyOn(offlineDownloadEngine, "getSnapshot").mockReturnValue({
+    tracks: [
+      { key: "alice:t1", owner: "alice", track_id: "t1", track: { id: "t1", title: "Saved" }, file_size: 100, checksum: "abc", status: "verified", quality: "320kbps" },
+    ],
+    jobs: [],
+    collections: [
+      { key: "alice:playlist:p-downloaded", kind: "playlist", id: "p-downloaded", name: "Flight Mix", trackIds: ["t1"] },
+    ],
+    error: null,
+  });
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+  try {
+    render(<MemoryRouter><Playlists /></MemoryRouter>);
+
+    const downloadedLink = await screen.findByRole("link", { name: "Flight Mix" });
+    const undownloadedLink = await screen.findByRole("link", { name: "Cloud Only Mix" });
+
+    expect(downloadedLink.closest("li")).not.toHaveAttribute("data-offline-unavailable");
+    expect(undownloadedLink.closest("li")).toHaveAttribute("data-offline-unavailable", "true");
+    expect(getPlaylists).not.toHaveBeenCalled();
+  } finally {
+    snapshotSpy.mockRestore();
+    Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
   }
 });

@@ -53,6 +53,9 @@ pub const MAX_ACCOUNT_STORAGE_BUDGET_BYTES: i64 = 128 * 1024 * 1024;
 /// Maximum concurrent queue content compression uploads across the process (`2`).
 pub const MAX_CONCURRENT_UPLOADS: usize = 2;
 
+/// Maximum concurrent queue content downloads across the process (`8`).
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 8;
+
 /// Maximum synced device sessions retained per user (`12`).
 pub const MAX_DEVICES_PER_USER: i64 = 12;
 
@@ -278,6 +281,7 @@ pub struct QueueSyncService {
     db: DbPool,
     library: LibraryService,
     upload_semaphore: Arc<Semaphore>,
+    download_semaphore: Arc<Semaphore>,
 }
 
 impl QueueSyncService {
@@ -288,6 +292,7 @@ impl QueueSyncService {
             db,
             library,
             upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            download_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
         }
     }
 
@@ -304,6 +309,19 @@ impl QueueSyncService {
             })
     }
 
+    /// Acquires a bounded download concurrency slot (`MAX_CONCURRENT_DOWNLOADS = 8`),
+    /// returning `Err(QueueSyncError(429))` if too many large queue downloads are in flight.
+    pub fn try_acquire_download_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, QueueSyncError> {
+        Arc::clone(&self.download_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| {
+                QueueSyncError::new(
+                    "Queue sync is busy. Retry loading the saved queue shortly.",
+                    429,
+                )
+            })
+    }
+
     /// Validates, hashes, gzip-compresses (level 1), and persists a [`QueueContent`] v2 blob
     /// while enforcing the 32 MiB payload cap and 128 MiB per-user storage budget.
     pub async fn store_content(
@@ -312,7 +330,18 @@ impl QueueSyncService {
         raw_input: &Value,
         now_ms: i64,
     ) -> Result<(String, usize), QueueSyncError> {
-        let content = validate_queue_content(raw_input)?;
+        self.store_content_owned(user_id, raw_input.clone(), now_ms)
+            .await
+    }
+
+    /// Zero-clone variant of [`Self::store_content`] consuming the parsed JSON [`Value`] by value.
+    pub async fn store_content_owned(
+        &self,
+        user_id: &str,
+        raw_input: Value,
+        now_ms: i64,
+    ) -> Result<(String, usize), QueueSyncError> {
+        let content = validate_queue_content_owned(raw_input)?;
         let serialized = serde_json::to_string(&content).map_err(|_| {
             QueueSyncError::new(
                 "The queue contains invalid tracks or duplicate occurrence IDs.",
@@ -840,13 +869,20 @@ impl QueueSyncService {
         .execute(&mut *tx)
         .await?;
 
+        let queue_track_ids: Vec<String> = content
+            .entries
+            .iter()
+            .filter_map(|e| e.track.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let pre_resolved_sources = self.library.get_primary_sources(&queue_track_ids).await?;
+
         for (pos, entry) in content.entries.iter().enumerate() {
             let track_id = entry
                 .track
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let source = self.library.get_primary_source(track_id).await?;
+            let source = pre_resolved_sources.get(track_id).cloned();
             let is_external = entry
                 .track
                 .get("external")
@@ -1034,7 +1070,7 @@ fn decode_stored_checkpoint(raw: &str, count: i64, id: &str) -> Option<QueueChec
     checkpoint
 }
 
-fn validate_queue_content(raw_input: &Value) -> Result<QueueContent, QueueSyncError> {
+fn validate_queue_content_owned(raw_input: Value) -> Result<QueueContent, QueueSyncError> {
     let invalid = || {
         QueueSyncError::new(
             "The queue contains invalid tracks or duplicate occurrence IDs.",
@@ -1042,7 +1078,7 @@ fn validate_queue_content(raw_input: &Value) -> Result<QueueContent, QueueSyncEr
         )
     };
 
-    let content: QueueContent = serde_json::from_value(raw_input.clone()).map_err(|_| invalid())?;
+    let content: QueueContent = serde_json::from_value(raw_input).map_err(|_| invalid())?;
     if content.version != 2 {
         return Err(invalid());
     }
@@ -1136,7 +1172,7 @@ fn decompress_and_verify(
     }
 
     let parsed_val: Value = serde_json::from_slice(&decoded).map_err(|_| integrity_err())?;
-    let content = validate_queue_content(&parsed_val).map_err(|_| integrity_err())?;
+    let content = validate_queue_content_owned(parsed_val).map_err(|_| integrity_err())?;
     if content.entries.len() != expected_track_count {
         return Err(integrity_err());
     }

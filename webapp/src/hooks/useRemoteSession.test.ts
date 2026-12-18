@@ -975,3 +975,39 @@ test("target playback failure pauses before reporting failure; registry errors r
     expect(result.current.error).toBe("Invalid remote device registry");
   } finally { log.mockRestore(); }
 });
+
+test("losing desktop focus keeps leased playback running when background output can be fenced", async () => {
+  const player = {
+    ...adapter(),
+    setPlaybackLeaseDeadline: jest.fn(),
+    canFenceBackgroundOutput: jest.fn(() => true),
+  };
+  player.state.mockReturnValue({ ...initial, playing: true });
+  const { result, unmount } = renderHook(() => useRemoteSession("user", player));
+  const ws = FakeSocket.instances[0];
+  try {
+    act(() => ws.open());
+    const device = result.current.deviceId;
+    await receive(ws, {
+      type: "INITIAL_STATE",
+      server_time: Date.now(),
+      playbackLeaseProtocol: 1,
+      playbackLeaseMs: 5_000,
+      leaseGeneration: "desk-1",
+      state: ownedState(device, Date.now()),
+    });
+    await acknowledgeLease(ws);
+
+    act(() => setDesktopForeground(false));
+    expect(player.pause).not.toHaveBeenCalled();
+
+    // Background lease renewal continues while unfocused.
+    act(() => jest.advanceTimersByTime(2_000));
+    await acknowledgeLease(ws);
+    act(() => jest.advanceTimersByTime(2_000));
+    expect(player.pause).not.toHaveBeenCalled();
+  } finally {
+    unmount();
+    setDesktopForeground(null);
+  }
+});

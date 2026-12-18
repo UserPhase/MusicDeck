@@ -2,7 +2,8 @@ export type PlaylistEdit = { kind: "reorder"; itemIds: string[]; expectedItemIds
   | { kind: "remove"; itemIds: string[]; expectedItemIds?: string[] } | { kind: "add"; trackIds: string[] }
   | { kind: "details"; name?: string; description?: string | null } | { kind: "trash" } | { kind: "restore" };
 export interface PlaylistCommand { id: string; playlistId: string; label: string }
-export interface CommandResponse { command: PlaylistCommand | null; revision: number; deletedAt: string | null; playlist: any }
+export interface PlaylistWindow { offset: number; nextOffset: number | null }
+export interface CommandResponse { command: PlaylistCommand | null; revision: number; deletedAt: string | null; playlist: any; window?: PlaylistWindow | null }
 export interface UndoSnapshot { owner: string | null; busy: boolean; undo: readonly PlaylistCommand[]; redo: readonly PlaylistCommand[]; message: string; error: string | null }
 export class PlaylistCommandRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); }

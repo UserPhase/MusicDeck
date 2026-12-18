@@ -10,12 +10,12 @@ import { resumeTrackIndex } from "../services/mediaSessions";
 import type { MediaCheckpoint } from "../services/mediaSessions";
 import "../styles/media-sessions.css";
 
-function resumeTime(seconds: number): string {
+export function resumeTime(seconds: number): string {
   const value = Math.floor(seconds);
   return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
 }
 
-function ProgressRing({ progress }: { progress: number }) {
+export function ProgressRing({ progress }: { progress: number }) {
   const percent = Math.min(100, Math.max(0, Math.round(progress * 100)));
   return <span className="resume-ring" role="img" aria-label={`${percent}% complete`}>
     <svg viewBox="0 0 48 48" aria-hidden="true">

@@ -15,7 +15,8 @@ import java.security.MessageDigest
 internal class OfflinePlaybackFiles(context: Context, private val origin: String) {
     companion object {
         private val digestPattern = Regex("[a-f0-9]{64}")
-        private val maxBytes = 512L * 1024 * 1024
+        private val maxBytes = 2L * 1024 * 1024 * 1024
+        private const val MAX_CACHE_BYTES = 1536L * 1024 * 1024
         private const val MAX_ARTWORK_BYTES = 512 * 1024
         private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
         private fun directory(context: Context) = File(context.cacheDir, "offline-playback")
@@ -129,6 +130,7 @@ internal class OfflinePlaybackFiles(context: Context, private val origin: String
             check(current.temporary.renameTo(current.destination))
             stamp(current.destination)?.let { verified[current.destination] = it }
             upload = null
+            evictCacheOverflow(current.destination)
             true
         }
         "artwork" -> {
@@ -155,6 +157,22 @@ internal class OfflinePlaybackFiles(context: Context, private val origin: String
         }
         digest.digest().hex() == checksum
     }.getOrDefault(false)
+
+    private fun evictCacheOverflow(keep: File) {
+        val dir = directory(app)
+        val audioFiles = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".audio") } ?: return
+        var total = audioFiles.sumOf { it.length() }
+        if (total <= MAX_CACHE_BYTES) return
+        val candidates = audioFiles.filter { it != keep }.sortedBy { it.lastModified() }
+        for (file in candidates) {
+            if (total <= MAX_CACHE_BYTES) break
+            val len = file.length()
+            if (file.delete()) {
+                verified.remove(file)
+                total -= len
+            }
+        }
+    }
 
     fun abort() {
         val current = upload ?: return

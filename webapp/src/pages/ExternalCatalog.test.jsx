@@ -846,3 +846,43 @@ test("missing albums preview their first available song without searching the li
     expect.objectContaining({ type: "album", id: "external_deezer_album_777" })));
   expect(searchNavidrome).not.toHaveBeenCalled();
 });
+
+test("reuses cached Explore charts and personalized discovery on remount without skeleton flash or duplicate fetches", async () => {
+  const source = { kind: "external", count: 0 };
+  const personalizedTrack = {
+    id: "external_deezer_track_950",
+    title: "Cached Personalized Song",
+    artist: "Favourite Artist",
+    external: true,
+    source,
+    previewUrl: "https://cdns-preview-a.dzcdn.net/cached-personalized.mp3",
+    discoveryGroup: "favourite",
+    recommendationReason: "More from Favourite Artist",
+  };
+  getExternalCharts.mockResolvedValue({
+    ...chartData,
+    tracks: [{ ...chartData.tracks[0], previewUrl: "https://cdns-preview-a.dzcdn.net/chart.mp3" }],
+  });
+  getPersonalizedDiscovery.mockResolvedValue({
+    tracks: [personalizedTrack],
+    artists: [{ id: "external_deezer_artist_95", name: "Favourite Artist", external: true, source }],
+    albums: [{ id: "external_deezer_album_95", title: "Cached Personalized Album", artist: "Favourite Artist", external: true, source }],
+    personalized: true,
+    degraded: false,
+  });
+
+  const firstView = render(<MemoryRouter><Explore /></MemoryRouter>);
+  expect(await screen.findByText("Cached Personalized Song")).toBeInTheDocument();
+  expect(screen.getByText("Chart Song")).toBeInTheDocument();
+  expect(getExternalCharts).toHaveBeenCalledTimes(1);
+  expect(getPersonalizedDiscovery).toHaveBeenCalledTimes(1);
+  firstView.unmount();
+
+  // Remounting Explore immediately renders cached charts and personalized discovery without re-fetching.
+  render(<MemoryRouter><Explore /></MemoryRouter>);
+  expect(screen.getByText("Cached Personalized Song")).toBeInTheDocument();
+  expect(screen.getByText("Chart Song")).toBeInTheDocument();
+  expect(within(screen.getByRole("region", { name: "Discover Songs" })).queryByLabelText("Loading section")).not.toBeInTheDocument();
+  expect(getExternalCharts).toHaveBeenCalledTimes(1);
+  expect(getPersonalizedDiscovery).toHaveBeenCalledTimes(1);
+});

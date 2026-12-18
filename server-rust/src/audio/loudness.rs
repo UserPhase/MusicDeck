@@ -39,8 +39,8 @@ pub const LOUDNESS_TARGET: f64 = -16.0;
 pub const TRUE_PEAK_LIMIT: f64 = -1.0;
 pub(super) const MEASUREMENT_FILTER: &str = "loudnorm=dual_mono=true:print_format=json";
 const LOW_LEVEL_LUFS: f64 = -65.0;
-/// Maximum input audio size for loudness analysis (`256 MiB`).
-pub const MAX_LOUDNESS_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum input audio size for loudness/silence analysis (`1 GiB`, supporting large lossless `.wav` tracks).
+pub const MAX_LOUDNESS_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Cache TTL for loudness measurements and normalized streams (`7 days` in milliseconds).
 pub const LOUDNESS_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 

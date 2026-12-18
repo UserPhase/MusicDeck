@@ -189,6 +189,19 @@ struct TasteEntry {
     album_name: String,
 }
 
+struct PreparedRecommendationInputs {
+    allowed_indices: Vec<usize>,
+    taste_by_track: HashMap<String, TasteEntry>,
+    taste_empty: bool,
+    favorite_ids: HashSet<String>,
+    top_artist_ids: HashSet<String>,
+    top_album_ids: HashSet<String>,
+    fb_weights: HashMap<String, f64>,
+    provider_history_personal: bool,
+    local_lifetime: HashMap<String, i64>,
+    now_ms: i64,
+}
+
 fn clamp_limit(limit: usize) -> usize {
     if limit == 0 {
         12
@@ -292,6 +305,7 @@ pub struct RecommendationService {
     engine: RecommendationEngine,
     playback_engine: RecommendationEngine,
     playback_catalog: Arc<Mutex<Option<PlaybackCatalog>>>,
+    sections_cache: Arc<std::sync::Mutex<HashMap<String, (Instant, Vec<RecommendationSection>)>>>,
 }
 
 enum PlaybackCatalog {
@@ -313,6 +327,7 @@ impl RecommendationService {
         Self {
             playback_engine: RecommendationEngine::new(db.clone()),
             playback_catalog: Arc::new(Mutex::new(None)),
+            sections_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             db,
             engine,
         }
@@ -324,10 +339,14 @@ impl RecommendationService {
         &self.engine
     }
 
-    /// Invalidates cached listening taste profiles for `user_id`.
+    /// Invalidates cached listening taste profiles and cached recommendation sections for `user_id`.
     pub fn invalidate_listening_taste(&self, user_id: &str) {
         self.engine.invalidate(user_id);
         self.playback_engine.invalidate(user_id);
+        let prefix = format!("{user_id}:");
+        if let Ok(mut guard) = self.sections_cache.lock() {
+            guard.retain(|key, _| !key.starts_with(&prefix));
+        }
     }
 
     /// Refreshes the in-memory catalog snapshot from `catalog`.
@@ -538,25 +557,18 @@ impl RecommendationService {
         self.invalidate_listening_taste(user_id);
     }
 
-    async fn compute_taste_entries(
+    async fn compute_taste_entries_with_context(
         &self,
         user_id: &str,
         library_tracks: &[Available<Track>],
+        favorites: &HashSet<String>,
+        use_provider: bool,
+        filter: &crate::profile::TasteFeedbackFilter,
     ) -> Vec<TasteEntry> {
         let Some(pool) = &self.db else {
             return Vec::new();
         };
         let cutoff = listening_window_start_iso();
-
-        let fav_rows = sqlx::query("SELECT track_id FROM favorites WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_all(pool.inner())
-            .await
-            .unwrap_or_default();
-        let favorites: HashSet<String> = fav_rows
-            .into_iter()
-            .filter_map(|r| r.try_get("track_id").ok())
-            .collect();
 
         let recent_rows = sqlx::query(
             r"
@@ -634,10 +646,6 @@ impl RecommendationService {
             }
         }
 
-        let manager = TasteProfileManager::new(pool.clone());
-        let use_provider = can_use_provider_history(pool).await.unwrap_or(false)
-            && manager.can_use_provider_history(user_id).await;
-
         if use_provider {
             for avail in library_tracks {
                 let track = &avail.item;
@@ -663,7 +671,6 @@ impl RecommendationService {
             .iter()
             .map(|t| (t.item.id.as_str(), t))
             .collect();
-        let filter = manager.feedback_filter(user_id, &[]).await;
 
         let mut entries = Vec::new();
         for (tid, (score, play_count, favorite, last_played_at)) in by_track {
@@ -736,13 +743,22 @@ impl RecommendationService {
             entry.score += score;
         };
 
-        let allowed_tracks: Vec<Available<Track>> = tracks
-            .iter()
-            .filter(|t| filter.allows(&TasteTarget::from_track(&t.item)))
-            .cloned()
+        let fav_rows = sqlx::query("SELECT track_id FROM favorites WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(pool.inner())
+            .await
+            .unwrap_or_default();
+        let fav_ids: HashSet<String> = fav_rows
+            .into_iter()
+            .filter_map(|r| r.try_get("track_id").ok())
             .collect();
 
-        let entries = self.compute_taste_entries(user_id, &allowed_tracks).await;
+        let use_provider = can_use_provider_history(pool).await.unwrap_or(false)
+            && manager.can_use_provider_history(user_id).await;
+
+        let entries = self
+            .compute_taste_entries_with_context(user_id, tracks, &fav_ids, use_provider, &filter)
+            .await;
         let scored_ids: HashSet<_> = entries.iter().map(|entry| entry.track_id.as_str()).collect();
         for entry in &entries {
             add_seed(&entry.artist_name, entry.score);
@@ -750,7 +766,10 @@ impl RecommendationService {
 
         // The account can still have eligible history for recordings no longer in the
         // library. The saved snapshot carries the artist even when the catalog ID is gone.
-        let by_id: HashMap<_, _> = allowed_tracks.iter().map(|track| (track.item.id.as_str(), &track.item)).collect();
+        let by_id: HashMap<&str, &Track> = tracks
+            .iter()
+            .map(|track| (track.item.id.as_str(), &track.item))
+            .collect();
         let history = sqlx::query(
             r"
             SELECT track_id, track_json, MAX(created_at),
@@ -791,18 +810,10 @@ impl RecommendationService {
             }
         }
 
-        let fav_rows = sqlx::query("SELECT track_id FROM favorites WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_all(pool.inner())
-            .await
-            .unwrap_or_default();
-        let fav_ids: HashSet<String> = fav_rows
-            .into_iter()
-            .filter_map(|r| r.try_get("track_id").ok())
-            .collect();
-
-        for avail in &allowed_tracks {
-            if fav_ids.contains(&avail.item.id) {
+        for avail in tracks {
+            if fav_ids.contains(&avail.item.id)
+                && filter.allows(&TasteTarget::from_track(&avail.item))
+            {
                 add_seed(&avail.item.artist_name, 8.0);
             }
         }
@@ -821,33 +832,28 @@ impl RecommendationService {
         out
     }
 
-    /// Generates ranked recommendations for `context`.
-    pub async fn recommend(
+    async fn prepare_recommendation_inputs(
         &self,
-        catalog: &CatalogService,
-        context: &RecommendationContext,
-    ) -> Vec<UnifiedSearchResult> {
-        let Some(pool) = &self.db else {
-            return Vec::new();
-        };
-        let limit = clamp_limit(context.limit);
+        user_id: &str,
+        all_tracks: &[Available<Track>],
+        need_lifetime: bool,
+    ) -> Option<PreparedRecommendationInputs> {
+        let pool = self.db.as_ref()?;
         let manager = TasteProfileManager::new(pool.clone());
-        let filter = manager.feedback_filter(&context.user_id, &[]).await;
+        let filter = manager.feedback_filter(user_id, &[]).await;
 
-        let all_tracks = catalog.list_tracks().await.items;
-        let tracks: Vec<Available<Track>> = all_tracks
-            .into_iter()
-            .filter(|t| filter.allows(&TasteTarget::from_track(&t.item)))
-            .collect();
-
-        let taste = self.compute_taste_entries(&context.user_id, &tracks).await;
-        let taste_by_track: HashMap<String, TasteEntry> = taste
+        let allowed_indices: Vec<usize> = all_tracks
             .iter()
-            .map(|e| (e.track_id.clone(), e.clone()))
+            .enumerate()
+            .filter_map(|(index, avail)| {
+                filter
+                    .allows(&TasteTarget::from_track(&avail.item))
+                    .then_some(index)
+            })
             .collect();
 
         let fav_rows = sqlx::query("SELECT track_id FROM favorites WHERE user_id = ?")
-            .bind(&context.user_id)
+            .bind(user_id)
             .fetch_all(pool.inner())
             .await
             .unwrap_or_default();
@@ -855,6 +861,19 @@ impl RecommendationService {
             .into_iter()
             .filter_map(|r| r.try_get("track_id").ok())
             .collect();
+
+        let provider_history_personal = can_use_provider_history(pool).await.unwrap_or(false)
+            && manager.can_use_provider_history(user_id).await;
+
+        let taste = self
+            .compute_taste_entries_with_context(
+                user_id,
+                all_tracks,
+                &favorite_ids,
+                provider_history_personal,
+                &filter,
+            )
+            .await;
 
         let mut artist_totals: HashMap<String, f64> = HashMap::new();
         let mut album_totals: HashMap<String, f64> = HashMap::new();
@@ -877,10 +896,16 @@ impl RecommendationService {
         let top_album_ids: HashSet<String> =
             top_albums.into_iter().take(5).map(|(k, _)| k).collect();
 
+        let taste_by_track: HashMap<String, TasteEntry> = taste
+            .iter()
+            .map(|e| (e.track_id.clone(), e.clone()))
+            .collect();
+        let taste_empty = taste.is_empty();
+
         let fb_rows = sqlx::query(
             "SELECT item_id, SUM(weight) AS w FROM recommendation_feedback WHERE user_id = ? GROUP BY item_id",
         )
-        .bind(&context.user_id)
+        .bind(user_id)
         .fetch_all(pool.inner())
         .await
         .unwrap_or_default();
@@ -894,13 +919,7 @@ impl RecommendationService {
             })
             .collect();
 
-        let provider_history_personal = can_use_provider_history(pool).await.unwrap_or(false)
-            && manager.can_use_provider_history(&context.user_id).await;
-
-        let local_lifetime: HashMap<String, i64> = if matches!(
-            context.kind,
-            RecommendationKind::Discover | RecommendationKind::ForgottenFavorites
-        ) {
+        let local_lifetime: HashMap<String, i64> = if need_lifetime {
             sqlx::query(
                 r"
                 SELECT track_id, COUNT(*) AS play_count
@@ -909,7 +928,7 @@ impl RecommendationService {
                 GROUP BY track_id
                 ",
             )
-            .bind(&context.user_id)
+            .bind(user_id)
             .fetch_all(pool.inner())
             .await
             .unwrap_or_default()
@@ -925,39 +944,60 @@ impl RecommendationService {
             HashMap::new()
         };
 
-        let now_ms = Utc::now().timestamp_millis();
-        let mut candidates: Vec<(Available<Track>, Option<TasteEntry>, f64)> = Vec::new();
+        Some(PreparedRecommendationInputs {
+            allowed_indices,
+            taste_by_track,
+            taste_empty,
+            favorite_ids,
+            top_artist_ids,
+            top_album_ids,
+            fb_weights,
+            provider_history_personal,
+            local_lifetime,
+            now_ms: Utc::now().timestamp_millis(),
+        })
+    }
 
-        for avail in tracks {
-            let track = &avail.item;
-            let entry = taste_by_track.get(&track.id);
+    fn rank_kind(
+        inputs: &PreparedRecommendationInputs,
+        all_tracks: &[Available<Track>],
+        kind: RecommendationKind,
+        seed: Option<&RecommendationSeed>,
+        limit: usize,
+    ) -> Vec<UnifiedSearchResult> {
+        let limit = clamp_limit(limit);
+        let mut candidates: Vec<(usize, f64)> = Vec::new();
+
+        for &index in &inputs.allowed_indices {
+            let track = &all_tracks[index].item;
+            let entry = inputs.taste_by_track.get(&track.id);
             let age_days = entry
                 .and_then(|e| e.last_played_at.as_deref())
                 .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
                 .map_or(f64::INFINITY, |dt| {
-                    (now_ms - dt.timestamp_millis()) as f64 / 86_400_000.0
+                    (inputs.now_ms - dt.timestamp_millis()) as f64 / 86_400_000.0
                 });
 
             let mut score = entry.map_or(0.0, |e| e.score);
-            let provider_plays = if provider_history_personal {
+            let provider_plays = if inputs.provider_history_personal {
                 track.play_count.unwrap_or(0) as i64
             } else {
                 0
             };
             let lifetime_plays = provider_plays
-                .max(local_lifetime.get(&track.id).copied().unwrap_or(0))
+                .max(inputs.local_lifetime.get(&track.id).copied().unwrap_or(0))
                 .max(entry.map_or(0, |e| e.play_count));
 
             let matches_artist = track
                 .artist_id
                 .as_ref()
-                .is_some_and(|aid| top_artist_ids.contains(aid));
+                .is_some_and(|aid| inputs.top_artist_ids.contains(aid));
             let matches_album = track
                 .album_id
                 .as_ref()
-                .is_some_and(|alid| top_album_ids.contains(alid));
+                .is_some_and(|alid| inputs.top_album_ids.contains(alid));
 
-            match context.kind {
+            match kind {
                 RecommendationKind::ContinueListening => {
                     score = if entry.and_then(|e| e.last_played_at.as_ref()).is_some()
                         && age_days <= 45.0
@@ -968,7 +1008,7 @@ impl RecommendationService {
                     };
                 }
                 RecommendationKind::FavoritesMix => {
-                    score = if favorite_ids.contains(&track.id) {
+                    score = if inputs.favorite_ids.contains(&track.id) {
                         20.0 + score
                     } else {
                         -100.0
@@ -979,7 +1019,7 @@ impl RecommendationService {
                         + (if matches_album { 3.0 } else { 0.0 });
                     score = if affinity > 0.0 && lifetime_plays <= 1 {
                         affinity + if lifetime_plays == 0 { 3.0 } else { 0.0 }
-                    } else if taste.is_empty() && lifetime_plays == 0 {
+                    } else if inputs.taste_empty && lifetime_plays == 0 {
                         1.0
                     } else {
                         -100.0
@@ -994,7 +1034,7 @@ impl RecommendationService {
                     };
                 }
                 RecommendationKind::RadioArtist | RecommendationKind::SimilarArtists => {
-                    let seed_artist_match = context.seed.as_ref().is_some_and(|s| {
+                    let seed_artist_match = seed.is_some_and(|s| {
                         (s.artist_id.is_some() && s.artist_id == track.artist_id)
                             || s.artist.as_deref() == Some(track.artist_name.as_str())
                     });
@@ -1007,7 +1047,7 @@ impl RecommendationService {
                     };
                 }
                 RecommendationKind::RadioAlbum => {
-                    let seed_album_match = context.seed.as_ref().is_some_and(|s| {
+                    let seed_album_match = seed.is_some_and(|s| {
                         (s.album_id.is_some() && s.album_id == track.album_id)
                             || s.album.as_deref() == Some(track.album_name.as_str())
                     });
@@ -1020,14 +1060,14 @@ impl RecommendationService {
                     };
                 }
                 RecommendationKind::RadioTrack | RecommendationKind::SimilarTracks => {
-                    if context.seed.as_ref().is_some_and(|s| s.id == track.id) {
+                    if seed.is_some_and(|s| s.id == track.id) {
                         continue;
                     }
-                    let same_artist = context.seed.as_ref().is_some_and(|s| {
+                    let same_artist = seed.is_some_and(|s| {
                         (s.artist_id.is_some() && s.artist_id == track.artist_id)
                             || s.artist.as_deref() == Some(track.artist_name.as_str())
                     });
-                    let same_album = context.seed.as_ref().is_some_and(|s| {
+                    let same_album = seed.is_some_and(|s| {
                         (s.album_id.is_some() && s.album_id == track.album_id)
                             || s.album.as_deref() == Some(track.album_name.as_str())
                     });
@@ -1043,53 +1083,204 @@ impl RecommendationService {
                 }
             }
 
-            score += fb_weights.get(&track.id).copied().unwrap_or(0.0);
+            score += inputs.fb_weights.get(&track.id).copied().unwrap_or(0.0);
             if let Some(ref aid) = track.artist_id {
-                score += fb_weights.get(aid).copied().unwrap_or(0.0) * 0.5;
+                score += inputs.fb_weights.get(aid).copied().unwrap_or(0.0) * 0.5;
             }
             if let Some(ref alid) = track.album_id {
-                score += fb_weights.get(alid).copied().unwrap_or(0.0) * 0.25;
+                score += inputs.fb_weights.get(alid).copied().unwrap_or(0.0) * 0.25;
             }
 
             if score > -50.0 {
-                candidates.push((avail, entry.cloned(), score));
+                candidates.push((index, score));
             }
         }
 
         candidates.sort_by(|a, b| {
-            b.2.partial_cmp(&a.2)
+            b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.item.title.cmp(&b.0.item.title))
+                .then_with(|| all_tracks[a.0].item.title.cmp(&all_tracks[b.0].item.title))
         });
 
+        // Deduplicate and diversify lazily over lightweight indices, materializing at most `limit` results.
         let mut seen = crate::catalog::track_dedup::TrackDedup::default();
-        candidates.retain(|(avail, _, _)| seen.insert_track(&avail.item));
+        let mut seen_artists: HashSet<&str> = HashSet::new();
+        let mut by_artist: HashMap<&str, usize> = HashMap::new();
+        let mut by_album: HashMap<&str, usize> = HashMap::new();
+        let mut selected_indices: Vec<usize> = Vec::with_capacity(limit);
+        let mut overflow_indices: Vec<usize> = Vec::new();
 
-        if context.kind == RecommendationKind::SimilarArtists {
-            let mut seen_artists = HashSet::new();
-            candidates.retain(|(avail, _, _)| {
-                let key = avail
-                    .item
+        for (index, _) in candidates {
+            let track = &all_tracks[index].item;
+            if !seen.insert_track(track) {
+                continue;
+            }
+            if kind == RecommendationKind::SimilarArtists {
+                let artist_dedup = track
                     .artist_id
-                    .clone()
-                    .unwrap_or_else(|| avail.item.artist_name.clone());
-                seen_artists.insert(key)
-            });
+                    .as_deref()
+                    .unwrap_or(track.artist_name.as_str());
+                if !seen_artists.insert(artist_dedup) {
+                    continue;
+                }
+            }
+            let artist_key = track
+                .artist_id
+                .as_deref()
+                .unwrap_or(track.artist_name.as_str());
+            let album_key = track
+                .album_id
+                .as_deref()
+                .unwrap_or(track.album_name.as_str());
+            let a_count = by_artist.get(artist_key).copied().unwrap_or(0);
+            let al_count = by_album.get(album_key).copied().unwrap_or(0);
+            if a_count >= 2 || al_count >= 2 {
+                if overflow_indices.len() < limit {
+                    overflow_indices.push(index);
+                }
+                continue;
+            }
+            by_artist.insert(artist_key, a_count + 1);
+            by_album.insert(album_key, al_count + 1);
+            selected_indices.push(index);
+            if selected_indices.len() >= limit {
+                break;
+            }
         }
 
-        let mapped: Vec<UnifiedSearchResult> = candidates
+        if selected_indices.len() < limit {
+            for index in overflow_indices {
+                selected_indices.push(index);
+                if selected_indices.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        selected_indices
             .into_iter()
-            .map(|(avail, entry, _)| {
+            .map(|index| {
+                let avail = &all_tracks[index];
+                let entry = inputs.taste_by_track.get(&avail.item.id);
                 let res = to_track_search_result(
                     &avail.item,
-                    Some(avail.availability),
-                    avail.sources,
+                    Some(avail.availability.clone()),
+                    avail.sources.clone(),
                 );
-                with_reason(res, reason_for(context.kind, entry.as_ref()))
+                with_reason(res, reason_for(kind, entry))
             })
-            .collect();
+            .collect()
+    }
 
-        diversify_results(mapped, limit, 2, 2)
+    async fn recommend_from_tracks(
+        &self,
+        all_tracks: &[Available<Track>],
+        context: &RecommendationContext,
+    ) -> Vec<UnifiedSearchResult> {
+        let need_lifetime = matches!(
+            context.kind,
+            RecommendationKind::Discover | RecommendationKind::ForgottenFavorites
+        );
+        let Some(inputs) = self
+            .prepare_recommendation_inputs(&context.user_id, all_tracks, need_lifetime)
+            .await
+        else {
+            return Vec::new();
+        };
+        Self::rank_kind(
+            &inputs,
+            all_tracks,
+            context.kind,
+            context.seed.as_ref(),
+            context.limit,
+        )
+    }
+
+    pub(super) async fn sections_from_tracks(
+        &self,
+        all_tracks: &[Available<Track>],
+        user_id: &str,
+        kinds: &[RecommendationKind],
+        limit: usize,
+    ) -> Vec<RecommendationSection> {
+        if kinds.is_empty() {
+            return Vec::new();
+        }
+        let need_lifetime = kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                RecommendationKind::Discover | RecommendationKind::ForgottenFavorites
+            )
+        });
+        let Some(inputs) = self
+            .prepare_recommendation_inputs(user_id, all_tracks, need_lifetime)
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut sections = Vec::with_capacity(kinds.len());
+        for &kind in kinds {
+            let items = Self::rank_kind(&inputs, all_tracks, kind, None, limit);
+            if !items.is_empty() {
+                sections.push(RecommendationSection {
+                    id: kind,
+                    title: kind.title().to_owned(),
+                    items,
+                });
+            }
+        }
+        sections
+    }
+
+    /// Generates ranked recommendations for `context` using the shared [`CatalogSnapshots`] cache.
+    pub(crate) async fn recommend_with_snapshots(
+        &self,
+        catalog: &CatalogService,
+        snapshots: &CatalogSnapshots,
+        context: &RecommendationContext,
+    ) -> Vec<UnifiedSearchResult> {
+        let snapshot = snapshots.tracks(catalog).await;
+        self.recommend_from_tracks(&snapshot.items, context).await
+    }
+
+    /// Generates ranked recommendations for `context`.
+    pub async fn recommend(
+        &self,
+        catalog: &CatalogService,
+        context: &RecommendationContext,
+    ) -> Vec<UnifiedSearchResult> {
+        let all_tracks = catalog.list_tracks().await.items;
+        self.recommend_from_tracks(&all_tracks, context).await
+    }
+
+    /// Generates radio tracks for a track, artist, or album seed using [`CatalogSnapshots`].
+    pub(crate) async fn radio_with_snapshots(
+        &self,
+        catalog: &CatalogService,
+        snapshots: &CatalogSnapshots,
+        user_id: &str,
+        seed: RecommendationSeed,
+        limit: usize,
+    ) -> Vec<UnifiedSearchResult> {
+        if seed.seed_type == "track" {
+            return self.autoplay(catalog, user_id, &seed.id, limit, &[]).await;
+        }
+        let kind = match seed.seed_type.as_str() {
+            "artist" => RecommendationKind::RadioArtist,
+            "album" => RecommendationKind::RadioAlbum,
+            _ => RecommendationKind::RadioTrack,
+        };
+        self.recommend_with_snapshots(
+            catalog,
+            snapshots,
+            &RecommendationContext {
+                user_id: user_id.to_owned(),
+                kind,
+                limit,
+                seed: Some(seed),
+            },
+        )
+        .await
     }
 
     /// Generates radio tracks for a track, artist, or album seed.
@@ -1120,6 +1311,139 @@ impl RecommendationService {
         .await
     }
 
+    /// Builds multiple recommendation sections using a single shared [`CatalogSnapshots`] read,
+    /// caching the result per `(user_id, snapshot.revision, kinds, limit)` for 5 minutes so
+    /// repeated Home visits do not re-score the entire catalog.
+    /// Builds a lightweight per-user state fingerprint covering taste revision, privacy settings,
+    /// favorites, feedback, and listening history so section caching never serves stale hidden items.
+    pub(super) async fn sections_user_fingerprint(&self, user_id: &str) -> String {
+        let Some(pool) = &self.db else {
+            return String::from("no-db");
+        };
+        let taste_state = TasteProfileManager::new(pool.clone()).state(user_id).await;
+        let row = sqlx::query(
+            r"
+            SELECT
+                (SELECT COUNT(*) FROM favorites WHERE user_id = ?) AS fav_cnt,
+                (SELECT COALESCE(MAX(created_at), '') FROM favorites WHERE user_id = ?) AS fav_max,
+                (SELECT COUNT(*) FROM listening_events WHERE user_id = ?) AS ev_cnt,
+                (SELECT COALESCE(MAX(created_at), '') FROM listening_events WHERE user_id = ?) AS ev_max,
+                (SELECT COUNT(*) FROM recently_played WHERE user_id = ?) AS rp_cnt,
+                (SELECT COALESCE(MAX(played_at), '') FROM recently_played WHERE user_id = ?) AS rp_max,
+                (SELECT COUNT(*) FROM recommendation_feedback WHERE user_id = ?) AS fb_cnt,
+                (SELECT COALESCE(MAX(updated_at), '') FROM recommendation_feedback WHERE user_id = ?) AS fb_max
+            ",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_optional(pool.inner())
+        .await
+        .ok()
+        .flatten();
+        let (fav_cnt, fav_max, ev_cnt, ev_max, rp_cnt, rp_max, fb_cnt, fb_max) = row.map_or_else(
+            || {
+                (
+                    0_i64,
+                    String::new(),
+                    0_i64,
+                    String::new(),
+                    0_i64,
+                    String::new(),
+                    0_i64,
+                    String::new(),
+                )
+            },
+            |r| {
+                (
+                    r.try_get("fav_cnt").unwrap_or(0),
+                    r.try_get("fav_max").unwrap_or_default(),
+                    r.try_get("ev_cnt").unwrap_or(0),
+                    r.try_get("ev_max").unwrap_or_default(),
+                    r.try_get("rp_cnt").unwrap_or(0),
+                    r.try_get("rp_max").unwrap_or_default(),
+                    r.try_get("fb_cnt").unwrap_or(0),
+                    r.try_get("fb_max").unwrap_or_default(),
+                )
+            },
+        );
+        format!(
+            "t{}:p{}:h{}:r{}:f{}/{}:e{}/{}:rp{}/{}:fb{}/{}",
+            taste_state.revision,
+            u8::from(taste_state.private_listening),
+            u8::from(taste_state.provider_history_disabled),
+            taste_state.reset_before.as_deref().unwrap_or(""),
+            fav_cnt,
+            fav_max,
+            ev_cnt,
+            ev_max,
+            rp_cnt,
+            rp_max,
+            fb_cnt,
+            fb_max,
+        )
+    }
+
+    pub(crate) async fn sections_with_snapshots(
+        &self,
+        catalog: &CatalogService,
+        snapshots: &CatalogSnapshots,
+        user_id: &str,
+        kinds: &[RecommendationKind],
+        limit: usize,
+    ) -> Vec<RecommendationSection> {
+        const SECTIONS_CACHE_TTL: Duration = Duration::from_secs(300);
+        const SECTIONS_CACHE_MAX: usize = 256;
+
+        let snapshot = snapshots.tracks(catalog).await;
+        let user_fingerprint = self.sections_user_fingerprint(user_id).await;
+        let kind_key: String = kinds
+            .iter()
+            .map(|k| format!("{k:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cache_key = format!(
+            "{user_id}:{}:{user_fingerprint}:{kind_key}:{limit}",
+            snapshot.revision
+        );
+        let now = Instant::now();
+        if let Ok(guard) = self.sections_cache.lock() {
+            if let Some((cached_at, sections)) = guard.get(&cache_key) {
+                if now.duration_since(*cached_at) < SECTIONS_CACHE_TTL {
+                    return sections.clone();
+                }
+            }
+        }
+
+        let sections = self
+            .sections_from_tracks(&snapshot.items, user_id, kinds, limit)
+            .await;
+
+        if !snapshot.degraded {
+            if let Ok(mut guard) = self.sections_cache.lock() {
+                if guard.len() >= SECTIONS_CACHE_MAX {
+                    guard.retain(|_, (ts, _)| now.duration_since(*ts) < SECTIONS_CACHE_TTL);
+                    if guard.len() >= SECTIONS_CACHE_MAX {
+                        if let Some(oldest) = guard
+                            .iter()
+                            .min_by_key(|(_, (ts, _))| *ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            guard.remove(&oldest);
+                        }
+                    }
+                }
+                guard.insert(cache_key, (now, sections.clone()));
+            }
+        }
+        sections
+    }
+
     /// Builds multiple recommendation sections (`continue-listening`, `favorites-mix`,
     /// `forgotten-favorites`, `discover`, `similar-artists`) for `/api/recommendations`.
     pub async fn sections(
@@ -1129,28 +1453,51 @@ impl RecommendationService {
         kinds: &[RecommendationKind],
         limit: usize,
     ) -> Vec<RecommendationSection> {
-        let mut sections = Vec::new();
-        for &kind in kinds {
-            let items = self
-                .recommend(
-                    catalog,
-                    &RecommendationContext {
-                        user_id: user_id.to_owned(),
-                        kind,
-                        limit,
-                        seed: None,
-                    },
-                )
-                .await;
-            if !items.is_empty() {
-                sections.push(RecommendationSection {
-                    id: kind,
-                    title: kind.title().to_owned(),
-                    items,
-                });
-            }
+        let all_tracks = catalog.list_tracks().await.items;
+        self.sections_from_tracks(&all_tracks, user_id, kinds, limit)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_sections_cache_for_test(
+        &self,
+        user_id: &str,
+        snapshot_revision: &str,
+        user_fingerprint: &str,
+        kinds: &[RecommendationKind],
+        limit: usize,
+        sections: Vec<RecommendationSection>,
+    ) {
+        let kind_key: String = kinds
+            .iter()
+            .map(|k| format!("{k:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let key = format!("{user_id}:{snapshot_revision}:{user_fingerprint}:{kind_key}:{limit}");
+        if let Ok(mut guard) = self.sections_cache.lock() {
+            guard.insert(key, (Instant::now(), sections));
         }
-        sections
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_sections_for_test(
+        &self,
+        user_id: &str,
+        snapshot_revision: &str,
+        user_fingerprint: &str,
+        kinds: &[RecommendationKind],
+        limit: usize,
+    ) -> Option<Vec<RecommendationSection>> {
+        let kind_key: String = kinds
+            .iter()
+            .map(|k| format!("{k:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let key = format!("{user_id}:{snapshot_revision}:{user_fingerprint}:{kind_key}:{limit}");
+        self.sections_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).map(|(_, sections)| sections.clone()))
     }
 }
 

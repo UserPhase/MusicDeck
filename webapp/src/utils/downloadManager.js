@@ -78,6 +78,9 @@ function isQuotaError(error) {
  */
 export function describeOfflineRecordProblem(record) {
   if (!record) return "missing";
+  if (record.nativeVerified === true) {
+    return typeof record.size === "number" && record.size > 0 ? null : "corrupt";
+  }
   const blob = record.blob;
   if (!blob) return "missing";
   if (typeof blob.size !== "number" || typeof blob.slice !== "function") return "corrupt";
@@ -85,6 +88,13 @@ export function describeOfflineRecordProblem(record) {
   if (typeof record.size === "number" && record.size !== blob.size) return "corrupt";
   if (typeof record.expectedSize === "number" && record.expectedSize !== blob.size) return "corrupt";
   return null;
+}
+
+export async function readOfflineTrackForAudit(trackId) {
+  if (offlineDownloadEngine.getOwner() && typeof offlineDownloadEngine.readTrackForAudit === "function") {
+    return offlineDownloadEngine.readTrackForAudit(String(trackId));
+  }
+  return readOfflineTrack(trackId);
 }
 
 export async function readOfflineTrack(trackId) {

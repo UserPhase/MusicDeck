@@ -15,7 +15,6 @@ use serde_json::json;
 
 use crate::auth::AuthenticatedUser;
 use crate::catalog::CatalogService;
-use crate::catalog::merge::TrackRecordingMatcher;
 use crate::db::DbPool;
 use crate::error::ServerError;
 use crate::external::{
@@ -186,10 +185,9 @@ async fn get_saved_discoveries_handler(
             if discoveries.iter().any(|item| item.item_type == "track") {
                 let catalog = CatalogService::from_pool(db.clone(), state.providers().clone());
                 let tracks = state.catalog_snapshots().tracks(&catalog).await;
-                let matcher =
-                    TrackRecordingMatcher::new(tracks.items.iter().map(|track| &track.item));
+                let matcher = tracks.recording_matcher();
                 for item in &mut discoveries {
-                    item.annotate_track_match(&matcher);
+                    item.annotate_track_match(matcher);
                 }
             }
             with_no_store(
@@ -241,7 +239,11 @@ async fn external_artwork_response(state: &AppState, artwork_id: &str) -> Respon
         return send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND");
     };
 
-    let Ok(upstream) = reqwest::get(&cdn_url).await else {
+    let Ok(upstream) = crate::external::adapters::shared_external_artwork_client()
+        .get(&cdn_url)
+        .send()
+        .await
+    else {
         return send_error_response(StatusCode::BAD_GATEWAY, "Artwork unavailable", "BACKEND_ERROR");
     };
 
@@ -297,7 +299,11 @@ async fn get_itunes_preview_handler(
         .append_pair("entity", "song")
         .append_pair("limit", "1");
 
-    let Ok(res) = reqwest::get(url).await else {
+    let Ok(res) = crate::external::adapters::shared_external_http_client()
+        .get(url)
+        .send()
+        .await
+    else {
         return send_error_response(
             StatusCode::BAD_GATEWAY,
             "iTunes preview lookup unavailable",
@@ -335,32 +341,77 @@ async fn post_external_previews_handler(
     };
 
     let deezer = crate::external::DeezerAdapter::new(state.artwork_tokens().clone(), 5);
-    let mut out = Vec::with_capacity(tracks_arr.len());
-
-    for tr in tracks_arr.iter().take(20) {
-        let id = tr.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let existing_preview = tr
-            .get("previewUrl")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if existing_preview.is_some() {
-            out.push(json!({ "id": id, "previewUrl": existing_preview }));
-            continue;
+    let out = hydrate_external_preview_entries(tracks_arr, move |query| {
+        let deezer = deezer.clone();
+        async move {
+            crate::external::ExternalProvider::search_tracks(&deezer, &query)
+                .await
+                .ok()
+                .and_then(|found| found.into_iter().find_map(|item| item.preview_url))
         }
-        let title = tr.get("title").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let artist = tr.get("artist").and_then(serde_json::Value::as_str).unwrap_or_default();
-        let query = format!("{artist} {title}").trim().to_owned();
-        let mut resolved = None;
-        if !query.is_empty() {
-            if let Ok(found) = crate::external::ExternalProvider::search_tracks(&deezer, &query).await {
-                resolved = found.into_iter().find_map(|item| item.preview_url);
-            }
-        }
-        out.push(json!({ "id": id, "previewUrl": resolved }));
-    }
+    })
+    .await;
 
     Json(json!({ "tracks": out })).into_response()
+}
+
+const EXTERNAL_PREVIEW_CONCURRENCY: usize = 6;
+
+async fn hydrate_external_preview_entries<F, Fut>(
+    tracks_arr: &[serde_json::Value],
+    lookup_preview: F,
+) -> Vec<serde_json::Value>
+where
+    F: Fn(String) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    use futures_util::StreamExt as _;
+
+    let items: Vec<(String, Option<String>, String)> = tracks_arr
+        .iter()
+        .take(20)
+        .map(|tr| {
+            let id = tr
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let existing_preview = tr
+                .get("previewUrl")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let title = tr
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let artist = tr
+                .get("artist")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let query = format!("{artist} {title}").trim().to_owned();
+            (id, existing_preview, query)
+        })
+        .collect();
+
+    futures_util::stream::iter(items)
+        .map(move |(id, existing_preview, query)| {
+            let lookup_preview = lookup_preview.clone();
+            async move {
+                if existing_preview.is_some() {
+                    return json!({ "id": id, "previewUrl": existing_preview });
+                }
+                let resolved = if query.is_empty() {
+                    None
+                } else {
+                    lookup_preview(query).await
+                };
+                json!({ "id": id, "previewUrl": resolved })
+            }
+        })
+        .buffered(EXTERNAL_PREVIEW_CONCURRENCY)
+        .collect()
+        .await
 }
 
 async fn get_track_lyrics_handler(
@@ -1113,4 +1164,76 @@ async fn post_artist_portrait_purge_handler(
             ServerError::Internal("Could not clear artist portrait cache".into())
         })?;
     Ok(Json(json!({ "ok": true, "purged": true, "artistId": artist_id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn hydrate_external_preview_entries_runs_with_bounded_concurrency_and_preserves_order() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let lookups = Arc::new(AtomicUsize::new(0));
+
+        let input: Vec<serde_json::Value> = (0..12)
+            .map(|index| {
+                if index % 4 == 0 {
+                    json!({
+                        "id": format!("track-{index}"),
+                        "title": format!("Song {index}"),
+                        "artist": "Artist",
+                        "previewUrl": format!("https://cdn.example/existing-{index}.mp3"),
+                    })
+                } else {
+                    json!({
+                        "id": format!("track-{index}"),
+                        "title": format!("Song {index}"),
+                        "artist": "Artist",
+                    })
+                }
+            })
+            .collect();
+
+        let results = hydrate_external_preview_entries(&input, {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let lookups = Arc::clone(&lookups);
+            move |query| {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let lookups = Arc::clone(&lookups);
+                async move {
+                    lookups.fetch_add(1, Ordering::SeqCst);
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Some(format!("https://cdn.example/{}", query.replace(' ', "_")))
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(results.len(), 12);
+        assert_eq!(lookups.load(Ordering::SeqCst), 9);
+        assert!(max_active.load(Ordering::SeqCst) > 1);
+        assert!(max_active.load(Ordering::SeqCst) <= EXTERNAL_PREVIEW_CONCURRENCY);
+        for (index, item) in results.iter().enumerate() {
+            assert_eq!(item["id"], format!("track-{index}"));
+            if index % 4 == 0 {
+                assert_eq!(
+                    item["previewUrl"],
+                    format!("https://cdn.example/existing-{index}.mp3")
+                );
+            } else {
+                assert_eq!(
+                    item["previewUrl"],
+                    format!("https://cdn.example/Artist_Song_{index}")
+                );
+            }
+        }
+    }
 }

@@ -108,9 +108,10 @@ pub fn playlist_routes() -> Router<AppState> {
             "/api/playlists/:playlist_id/artwork",
             put(put_playlist_artwork_handler),
         )
-        .layer(DefaultBodyLimit::max(MAX_ARTWORK_REQUEST_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_ARTWORK_REQUEST_BYTES))
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest));
 
-    Router::new()
+    let json_routes = Router::new()
         .route(
             "/api/playlists",
             get(list_playlists_handler).post(create_playlist_handler),
@@ -122,7 +123,6 @@ pub fn playlist_routes() -> Router<AppState> {
         .route(
             "/api/playlists/:playlist_id",
             get(get_playlist_handler)
-                .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
                 .patch(patch_playlist_handler)
                 .delete(delete_playlist_handler),
         )
@@ -148,8 +148,16 @@ pub fn playlist_routes() -> Router<AppState> {
         )
         .route(
             "/api/playlists/:playlist_id/artwork",
-            get(get_playlist_artwork_handler).delete(delete_playlist_artwork_handler),
+            delete(delete_playlist_artwork_handler),
         )
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest));
+
+    Router::new()
+        .route(
+            "/api/playlists/:playlist_id/artwork",
+            get(get_playlist_artwork_handler),
+        )
+        .merge(json_routes)
         .merge(artwork_upload_route)
 }
 
@@ -279,6 +287,11 @@ async fn create_playlist_handler(
     }
 }
 
+/// Default safety cap applied to unwindowed `GET /api/playlists/:playlist_id` requests.
+/// Playlists larger than this return the first window plus `window.nextOffset` instead
+/// of hydrating up to `MAX_PLAYLIST_ITEMS` (20,000) tracks in one request.
+const DEFAULT_UNWINDOWED_PLAYLIST_LIMIT: u32 = 2_000;
+
 /// `GET /api/playlists/:playlist_id`
 async fn get_playlist_handler(
     State(state): State<AppState>,
@@ -292,21 +305,55 @@ async fn get_playlist_handler(
     };
 
     let revision = params.edit_revision.zip(params.sharing_revision);
-    let window = match (params.limit, params.offset.unwrap_or_default(), revision) {
-        (None, 0, None) if params.offset.is_none() && params.edit_revision.is_none() && params.sharing_revision.is_none() => None,
-        (Some(limit @ 1..=200), offset, revision)
-            if (offset == 0 || revision.is_some()) && params.edit_revision.is_some() == params.sharing_revision.is_some() =>
-        {
-            Some(PlaylistWindow { limit, offset, revision })
-        }
-        _ => return send_error_response(StatusCode::BAD_REQUEST, "Invalid playlist window or missing playlist revision", "VALIDATION_ERROR"),
-    };
-    match service.get_with_timing(&playlist_id, &auth.user, window).await {
+    let (explicit_window, effective_window) =
+        match (params.limit, params.offset.unwrap_or_default(), revision) {
+            (None, 0, None)
+                if params.offset.is_none()
+                    && params.edit_revision.is_none()
+                    && params.sharing_revision.is_none() =>
+            {
+                (
+                    false,
+                    PlaylistWindow {
+                        limit: DEFAULT_UNWINDOWED_PLAYLIST_LIMIT,
+                        offset: 0,
+                        revision: None,
+                    },
+                )
+            }
+            (Some(limit @ 1..=200), offset, revision)
+                if (offset == 0 || revision.is_some())
+                    && params.edit_revision.is_some() == params.sharing_revision.is_some() =>
+            {
+                (
+                    true,
+                    PlaylistWindow {
+                        limit,
+                        offset,
+                        revision,
+                    },
+                )
+            }
+            _ => {
+                return send_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid playlist window or missing playlist revision",
+                    "VALIDATION_ERROR",
+                );
+            }
+        };
+    match service
+        .get_with_timing(&playlist_id, &auth.user, Some(effective_window))
+        .await
+    {
         Ok(Some((playlist, timing))) => {
             let started = Instant::now();
-            let window = window.map(|window| {
-                let end = window.offset as usize + playlist.item_ids.as_ref().map_or(0, Vec::len);
-                PlaylistWindowResponse { offset: window.offset, next_offset: (end < playlist.song_count).then_some(end) }
+            let end = effective_window.offset as usize
+                + playlist.item_ids.as_ref().map_or(0, Vec::len);
+            let truncated = end < playlist.song_count;
+            let window = (explicit_window || truncated).then_some(PlaylistWindowResponse {
+                offset: effective_window.offset,
+                next_offset: truncated.then_some(end),
             });
             let mut response = Json(PlaylistDetailResponse { playlist, window }).into_response();
             let millis = |elapsed: Duration| elapsed.as_secs_f64() * 1000.0;

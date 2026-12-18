@@ -83,9 +83,9 @@ export function sanitizeQueueTrack(input: { id: string | number }): PersistedQue
   if (isMediaResumeContext(value.mediaResume)) track.mediaResume = { ...value.mediaResume };
   return track;
 }
-/** The array and occurrence IDs are retained directly; hydration does not clone or normalize every track again. */
-export function decodeQueueContent(serialized: string): QueueContent {
-  let value = JSON.parse(serialized);
+/** Validates an already-parsed queue content payload without round-tripping through JSON.stringify. */
+export function validateQueueContent(raw: unknown): QueueContent {
+  let value = raw as Record<string, unknown> | null;
   if (value?.version === 3) {
     const { tracks, occurrences } = value;
     if (!Array.isArray(tracks) || !Array.isArray(occurrences)) throw new Error("The saved queue format is invalid.");
@@ -96,14 +96,18 @@ export function decodeQueueContent(serialized: string): QueueContent {
   }
   if (value?.version !== 2 || !Array.isArray(value.entries)) throw new Error("The saved queue format is invalid.");
   const seen = new Set<string>();
-  for (const entry of value.entries) {
+  for (const entry of value.entries as PersistedQueueEntry[]) {
     if (!entry || typeof entry.entryId !== "string" || !entry.entryId || entry.entryId.length > 160 || seen.has(entry.entryId) || !entry.track || typeof entry.track.id !== "string" || !entry.track.id)
       throw new Error("The saved queue contains an invalid or duplicate occurrence.");
     if (entry.unshuffledIndex !== undefined && (!Number.isSafeInteger(entry.unshuffledIndex) || entry.unshuffledIndex < 0))
       throw new Error("The saved queue shuffle order is invalid.");
     seen.add(entry.entryId);
   }
-  return value;
+  return value as unknown as QueueContent;
+}
+/** The array and occurrence IDs are retained directly; hydration does not clone or normalize every track again. */
+export function decodeQueueContent(serialized: string): QueueContent {
+  return validateQueueContent(JSON.parse(serialized));
 }
 export function validateCheckpoint(raw: QueueCheckpoint, count: number): QueueCheckpoint {
   if (!raw || !Number.isInteger(raw.index) || (count ? raw.index < 0 || raw.index >= count : raw.index !== -1)) throw new Error("The saved queue position is invalid.");
@@ -113,6 +117,15 @@ export function validateCheckpoint(raw: QueueCheckpoint, count: number): QueueCh
     position: Math.max(0, finite(raw.position, 0)), volume: Math.min(1, Math.max(0, finite(raw.volume, 1))),
     wasPlaying: raw.wasPlaying === true, repeatOne: raw.repeatOne === true, shuffle: raw.shuffle === true, albumAware: raw.albumAware === true,
     shuffleMode: raw.shuffleMode === "smart" ? "smart" : "standard", shuffleSeed: Number.isInteger(raw.shuffleSeed) ? raw.shuffleSeed : null };
+}
+/** Reads only the small metadata head record without loading or decoding the full queue contents blob. */
+export async function readLocalQueueHead(owner: string): Promise<QueueHead | null> {
+  const db = await openQueueDatabase();
+  const tx = db.transaction("heads", "readonly"), done = finished(tx);
+  const head = await result(tx.objectStore("heads").get(owner)) as QueueHead | undefined;
+  await done;
+  if (!head || head.owner !== owner) return null;
+  return head;
 }
 export async function readLocalQueue(owner: string, migrate = true): Promise<LocalQueue | null> {
   const db = await openQueueDatabase(), start = performance.now();

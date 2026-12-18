@@ -126,7 +126,7 @@ class MusicDeckPlaybackService : MediaSessionService() {
     private var crossfadeMs = 0L
     private var equalPower = false
     private var albumAware = false
-    private data class Fade(val next: ExoPlayer, val key: String, var duration: Long = 0, var start: Long = 0)
+    private data class Fade(val next: ExoPlayer, val key: String, val index: Int, var duration: Long = 0, var start: Long = 0)
     private var fade: Fade? = null
     private var sleepPlan: JSONObject? = null
     private var sleepEnded = false
@@ -572,12 +572,14 @@ class MusicDeckPlaybackService : MediaSessionService() {
 
     private fun prepareFade(item: JSONObject, index: Int): Fade? {
         val media = queue?.media ?: return null
+        val target = media.getOrNull(index) ?: return null
         val next = createPlayer(focus = false)
         next.volume = 0f
         next.repeatMode = player.repeatMode
-        next.setMediaItems(media, index, 0)
+        // Preload only the single crossfade target instead of duplicating the entire queue timeline.
+        next.setMediaItem(target)
         next.prepare()
-        return Fade(next, item.getString("key")).also { fade = it }
+        return Fade(next, item.getString("key"), index).also { fade = it }
     }
 
     private fun completeFade() {
@@ -586,6 +588,15 @@ class MusicDeckPlaybackService : MediaSessionService() {
         val previous = player
         previous.pause()
         player = transition.next
+        val media = queue?.media
+        if (media != null && transition.index in media.indices && player.mediaItemCount == 1) {
+            if (transition.index > 0) {
+                player.addMediaItems(0, media.subList(0, transition.index))
+            }
+            if (transition.index + 1 < media.size) {
+                player.addMediaItems(media.subList(transition.index + 1, media.size))
+            }
+        }
         ++visit
         watchPlayer(player)
         previous.setAudioAttributes(attributes, false)

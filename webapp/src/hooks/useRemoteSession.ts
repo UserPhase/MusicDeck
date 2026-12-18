@@ -192,14 +192,30 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
     pause?: Promise<void>; readyAt?: number; deadline?: number; resumeAt?: { trackId: string; positionMs: number } } | null>(null);
   const leaseGeneration = useRef<string | null>(null);
   const leaseServerId = useRef<string | null>(null);
-  const send = useCallback((payload: object) => {
+  const sendEncoded = useCallback((encoded: string) => {
     const ws = socket.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("Device control is disconnected. Reconnect and retry.");
     if (ws.bufferedAmount > 1024 * 1024) throw new Error("Device control is congested. Wait and retry.");
-    const encoded = JSON.stringify(payload);
-    if (new Blob([encoded]).size > 1024 * 1024) throw new Error("This queue is too large to transfer. Use a smaller library queue.");
+    const byteSize = encoded.length * 3 <= 1024 * 1024 ? encoded.length : new Blob([encoded]).size;
+    if (byteSize > 1024 * 1024) throw new Error("This queue is too large to transfer. Use a smaller library queue.");
     ws.send(encoded);
   }, []);
+  const send = useCallback((payload: object) => {
+    sendEncoded(JSON.stringify(payload));
+  }, [sendEncoded]);
+  const sendWithOptionalQueue = useCallback((basePayload: Record<string, unknown>, wireQueue: unknown, fallbackPatch?: Record<string, unknown>) => {
+    if (wireQueue !== undefined) {
+      const encodedWithQueue = JSON.stringify({ ...basePayload, queue: wireQueue });
+      const byteSize = encodedWithQueue.length * 3 <= 1024 * 1024 ? encodedWithQueue.length : new Blob([encodedWithQueue]).size;
+      if (byteSize < 1000 * 1024) {
+        sendEncoded(encodedWithQueue);
+        return;
+      }
+      send(fallbackPatch ? { ...basePayload, ...fallbackPatch } : basePayload);
+      return;
+    }
+    send(basePayload);
+  }, [send, sendEncoded]);
   const registration = useCallback(() => {
     const state = adapterRef.current.state();
     send({ type: "REGISTER", device_id: deviceId, device_name: metadata.current.name, queue_device_id: queueDeviceId(),
@@ -415,7 +431,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         send({ type: "RENEW_PLAYBACK_LEASE", sequence: leaseSequence, device_id: deviceId, leaseGeneration: generation });
       }
       catch { /* The output keeps its existing deadline until a renewal is confirmed. */ }
-      leaseRenewal = window.setTimeout(renewLease, LEASE_RENEWAL_MS);
+      const interval = leaseDuration === PLAYBACK_LEASE_MS ? LEASE_RENEWAL_MS : Math.max(1_000, Math.floor(leaseDuration * 0.4));
+      leaseRenewal = window.setTimeout(renewLease, interval);
     };
     const armWatchdog = () => {
       window.clearTimeout(watchdog);
@@ -475,7 +492,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
           const sentAt = renewals.get(message.sequence);
           if (sentAt !== undefined) {
             for (const sequence of renewals.keys()) if (sequence <= message.sequence) renewals.delete(sequence);
-            const deadline = sentAt + PLAYBACK_LEASE_MS - LEASE_CLOCK_MARGIN_MS;
+            const deadline = sentAt + (leaseDuration ?? PLAYBACK_LEASE_MS) - LEASE_CLOCK_MARGIN_MS;
             if (deadline > performance.now()) armLease(deadline);
           }
         }
@@ -526,8 +543,9 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
             void cancelPreparation(false).catch(fail);
           }
           controlTimeout = message.controlTimeoutMs === 25_000 ? 25_000 : 0;
-          leaseDuration = message.playbackLeaseProtocol === 1 && message.playbackLeaseMs === PLAYBACK_LEASE_MS
-            ? PLAYBACK_LEASE_MS : 0;
+          leaseDuration = message.playbackLeaseProtocol === 1 && typeof message.playbackLeaseMs === "number" &&
+            Number.isFinite(message.playbackLeaseMs) && message.playbackLeaseMs >= 2_000 && message.playbackLeaseMs <= 60_000
+            ? message.playbackLeaseMs : 0;
           leaseServerId.current = typeof message.leaseServerId === "string" ? message.leaseServerId : null;
           armWatchdog();
           markConnected();
@@ -721,8 +739,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
           if (signal.aborted || prepared.current !== transfer || !onTransferSocket()) return;
           const localQueue = adapterRef.current.queue?.();
           const queue = localQueue && queueForServer(localQueue);
-          send({ type: "STARTED", transferId,
-            queue: queue && new Blob([JSON.stringify(queue)]).size < 1000 * 1024 ? queue : undefined });
+          sendWithOptionalQueue({ type: "STARTED", transferId }, queue);
         } catch (failure) {
           if (signal.aborted || prepared.current !== transfer || !onTransferSocket()) return;
           void cancelPreparation().catch(fail);
@@ -893,6 +910,8 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       // WebView can suspend timers while the device is locked.
       if (ws && heartbeatDeadline !== undefined && Date.now() >= heartbeatDeadline) {
         disconnect(ws, 4003, "Device control heartbeat timed out");
+      } else if (ws?.readyState === WebSocket.OPEN && leaseGeneration.current && leaseDuration) {
+        renewLease();
       }
       // Expedite transient retries without reopening an ended session.
       if (!socket.current && reconnect !== undefined) connect();
@@ -924,8 +943,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
         if (state.playing && claim) reportPlayingOwnership();
         // Very large queues can still be followed through the saved account queue.
         const wireQueue = updatedQueue && queueForServer(updatedQueue);
-        const fits = wireQueue && new Blob([JSON.stringify(wireQueue)]).size < 1000 * 1024;
-        send(fits ? { ...payload, queue: wireQueue } : updatedQueue ? { ...payload, clear_queue: true } : payload);
+        sendWithOptionalQueue(payload, wireQueue, updatedQueue ? { clear_queue: true } : undefined);
         if (updatedQueue) reportedQueue = updatedQueue;
         queueDirty.current = false;
         lastState = serialized;
@@ -958,6 +976,10 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       if (!visible && (leaseDeadline !== undefined || androidLeaseObserved) &&
           adapterRef.current.canFenceBackgroundOutput?.() === false) void pauseOutput();
       if (visible) recoverTransport();
+      else if (leaseGeneration.current && leaseDuration && socket.current?.readyState === WebSocket.OPEN) {
+        // Renew immediately before browser background timer throttling clamps setTimeout.
+        renewLease();
+      }
       if (visible && ownsPlayingOutput()) publishState();
       else schedulePositionSample();
     });
@@ -991,7 +1013,7 @@ export function useRemoteSession(userId: string | null, adapter: RemotePlayerAda
       }
       controlWindows.clear();
     };
-  }, [userId, deviceId, registration, send]);
+  }, [userId, deviceId, registration, send, sendWithOptionalQueue]);
   useEffect(() => {
     if (socket.current?.readyState !== WebSocket.OPEN) return;
     try { registration(); } catch { /* The next connection registers the latest name. */ }

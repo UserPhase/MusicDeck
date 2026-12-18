@@ -22,6 +22,10 @@ function validateDesktopProject() {
   assert.equal(tauriConf.build.frontendDist, "../../webapp/build");
   assert.equal(tauriConf.app.withGlobalTauri, true);
   assert.equal(tauriConf.app.windows[0].decorations, false, "Main window must use decorations: false for seamless titlebar");
+  const browserArgs = tauriConf.app.windows[0].additionalBrowserArgs || "";
+  assert.match(browserArgs, /--disable-background-timer-throttling/, "Desktop WebView2 must disable background timer throttling for unfocused/tray playback");
+  assert.match(browserArgs, /--disable-backgrounding-occluded-windows/, "Desktop WebView2 must disable occluded-window backgrounding for unfocused/tray playback");
+  assert.match(browserArgs, /--disable-renderer-backgrounding/, "Desktop WebView2 must disable renderer backgrounding for unfocused/tray playback");
   assert.deepEqual(tauriConf.bundle.targets, ["nsis"]);
   assert.equal(tauriConf.bundle.windows.nsis.installMode, "currentUser");
   assert.equal(tauriConf.plugins.updater.windows.installMode, "quiet");

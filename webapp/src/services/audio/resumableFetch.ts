@@ -133,6 +133,9 @@ export async function fetchWithRangeResume(
       const reader = response.body?.getReader();
       if (!reader) {
         const bytes = new Uint8Array(await response.arrayBuffer());
+        if (received + bytes.byteLength > maxBytes) {
+          throw new NonRetryableFetchError("Track is too large to decode for gapless playback");
+        }
         chunks.push(bytes);
         received += bytes.byteLength;
       } else {

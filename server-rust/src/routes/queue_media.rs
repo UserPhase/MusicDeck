@@ -16,6 +16,7 @@ use axum::routing::{delete, get, post};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tower_http::compression::CompressionLayer;
 
 use crate::auth::AuthenticatedUser;
 use crate::db::DbPool;
@@ -103,7 +104,7 @@ pub fn queue_and_media_session_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/user/queue-session/content/:content_id",
-            get(get_queue_content_handler),
+            get(get_queue_content_handler).layer(CompressionLayer::new()),
         )
         .route(
             "/api/v1/user/queue-session/named",
@@ -391,7 +392,7 @@ async fn post_queue_content_handler(
     };
 
     let now_ms = Utc::now().timestamp_millis();
-    match service.store_content(&auth.user.id, &raw_body, now_ms).await {
+    match service.store_content_owned(&auth.user.id, raw_body, now_ms).await {
         Ok((content_id, track_count)) => Json(json!({
             "contentId": content_id,
             "trackCount": track_count,
@@ -418,6 +419,10 @@ async fn get_queue_content_handler(
         return ServerError::Internal(String::from("Database unavailable")).into_response();
     };
     let service = state.queue_sync_service(db.clone());
+    let _permit = match service.try_acquire_download_slot() {
+        Ok(p) => p,
+        Err(err) => return map_queue_error(err),
+    };
 
     match service.get_content(&auth.user.id, &content_id).await {
         Ok(content) => with_no_store(Json(content).into_response()),

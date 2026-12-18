@@ -3,6 +3,7 @@ import {
   deleteOfflineTrack,
   describeOfflineRecordProblem,
   readOfflineTrack,
+  readOfflineTrackForAudit,
 } from "../../utils/downloadManager";
 
 /**
@@ -32,6 +33,7 @@ export interface StoredOfflineRecord {
   size?: number;
   expectedSize?: number;
   blob?: Blob;
+  nativeVerified?: boolean;
 }
 
 export interface OfflineAuditorStorage {
@@ -56,7 +58,9 @@ const HEAD_PROBE_BYTES = 16;
 const UNCHECKED: OfflineAuditResult = Object.freeze({ status: "unchecked", checkedAt: 0 });
 
 const defaultStorage: OfflineAuditorStorage = {
-  read: (trackId) => readOfflineTrack(trackId),
+  read: (trackId) => typeof readOfflineTrackForAudit === "function"
+    ? readOfflineTrackForAudit(trackId)
+    : readOfflineTrack(trackId),
   remove: (trackId) => deleteOfflineTrack(trackId),
 };
 
@@ -214,7 +218,7 @@ export class OfflineAuditor {
     }
 
     this.remember(key, true);
-    return { status: "verified", checkedAt, size: record.blob?.size, quality: record.quality };
+    return { status: "verified", checkedAt, size: record.blob?.size ?? record.size, quality: record.quality };
   }
 
   private async withSlot<T>(task: () => Promise<T>): Promise<T> {

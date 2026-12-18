@@ -295,7 +295,8 @@ impl LibraryHealthScanService {
             }
         }
 
-        let mut catalog_issues = audit_catalog(&tracks_res.items, &albums_res.items, true);
+        let albums_complete = !albums_res.degraded && albums_res.items.len() < 10_000;
+        let mut catalog_issues = audit_catalog(&tracks_res.items, &albums_res.items, albums_complete);
 
         if let Ok(mut guard) = self.status.write() {
             if guard.id.as_deref() == Some(run_id) {
@@ -464,54 +465,73 @@ impl LibraryHealthScanService {
             return Ok((summary, kept));
         }
 
-        let mut tx = pool.inner().begin().await?;
+        for chunk in orphans.chunks(400) {
+            let mut tx = pool.inner().begin().await?;
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let pl_sql = format!(
+                "SELECT DISTINCT library_track_id FROM playlist_items WHERE library_track_id IN ({placeholders});"
+            );
+            let mut pl_q = sqlx::query_scalar::<_, String>(&pl_sql);
+            for id in chunk {
+                pl_q = pl_q.bind(id);
+            }
+            let in_playlists: HashSet<String> = pl_q.fetch_all(&mut *tx).await?.into_iter().collect();
 
-        for id in orphans {
-            let in_playlist = sqlx::query(
-                "SELECT 1 FROM playlist_items WHERE library_track_id = ? LIMIT 1",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
-
-            if in_playlist {
-                summary.kept_in_playlists += 1;
-                kept.push(id.clone());
-                continue;
+            let mut to_delete: Vec<&String> = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                if in_playlists.contains(id) {
+                    summary.kept_in_playlists += 1;
+                    kept.push(id.clone());
+                } else {
+                    to_delete.push(id);
+                }
             }
 
-            let fav_del = sqlx::query("DELETE FROM favorites WHERE track_id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected() as usize;
-            let mfav_del = sqlx::query(
-                "DELETE FROM media_favorites WHERE item_type = 'track' AND item_id = ?",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected() as usize;
-            let rat_del = sqlx::query(
-                "DELETE FROM media_ratings WHERE item_type = 'track' AND item_id = ?",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected() as usize;
-            // Require a deleted row before committing the associated cleanup.
-            sqlx::query("DELETE FROM library_items WHERE id = ? AND type = 'track' RETURNING id")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+            if !to_delete.is_empty() {
+                let del_ph = vec!["?"; to_delete.len()].join(",");
 
-            summary.removed_favorites += fav_del + mfav_del;
-            summary.removed_ratings += rat_del;
-            summary.pruned_tracks += 1;
+                let fav_sql = format!("DELETE FROM favorites WHERE track_id IN ({del_ph});");
+                let mut q1 = sqlx::query(&fav_sql);
+                for id in &to_delete {
+                    q1 = q1.bind(*id);
+                }
+                let fav_del = q1.execute(&mut *tx).await?.rows_affected() as usize;
+
+                let mfav_sql = format!(
+                    "DELETE FROM media_favorites WHERE item_type = 'track' AND item_id IN ({del_ph});"
+                );
+                let mut q2 = sqlx::query(&mfav_sql);
+                for id in &to_delete {
+                    q2 = q2.bind(*id);
+                }
+                let mfav_del = q2.execute(&mut *tx).await?.rows_affected() as usize;
+
+                let rat_sql = format!(
+                    "DELETE FROM media_ratings WHERE item_type = 'track' AND item_id IN ({del_ph});"
+                );
+                let mut q3 = sqlx::query(&rat_sql);
+                for id in &to_delete {
+                    q3 = q3.bind(*id);
+                }
+                let rat_del = q3.execute(&mut *tx).await?.rows_affected() as usize;
+
+                let item_sql = format!(
+                    "DELETE FROM library_items WHERE type = 'track' AND id IN ({del_ph});"
+                );
+                let mut q4 = sqlx::query(&item_sql);
+                for id in &to_delete {
+                    q4 = q4.bind(*id);
+                }
+                let pruned = q4.execute(&mut *tx).await?.rows_affected() as usize;
+
+                summary.removed_favorites += fav_del + mfav_del;
+                summary.removed_ratings += rat_del;
+                summary.pruned_tracks += pruned;
+            }
+
+            tx.commit().await?;
         }
 
-        tx.commit().await?;
         Ok((summary, kept))
     }
 

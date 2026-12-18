@@ -170,6 +170,57 @@ test("removes the first playlist window if access is revoked before the next pag
   expect(screen.queryByRole("row", { name: "First by Artist" })).not.toBeInTheDocument();
 });
 
+test("large playlists avoid eager full-playlist draining, play immediately, and page on demand", async () => {
+  const first = {
+    ...editablePlaylist,
+    editRevision: 11,
+    sharingRevision: 4,
+    songCount: 1200,
+    itemIds: ["first", "second"],
+    entry: editablePlaylist.entry.slice(0, 2),
+    window: { offset: 0, nextOffset: 2 },
+  };
+  const second = {
+    ...first,
+    itemIds: ["third"],
+    entry: editablePlaylist.entry.slice(2, 3),
+    window: { offset: 2, nextOffset: 3 },
+  };
+  const playQueue = jest.fn();
+  renderPlaylist(first, { playQueue });
+
+  expect(await screen.findByRole("heading", { name: "Evening Drive" })).toBeInTheDocument();
+  expect(screen.getByRole("row", { name: "First by Artist" })).toBeInTheDocument();
+  expect(screen.getByText("Showing 2 of 1200 tracks.")).toBeInTheDocument();
+  // Initial load must stop after page 1 instead of draining all 1,200 tracks eagerly.
+  expect(getPlaylist).toHaveBeenCalledTimes(1);
+
+  // Playback starts immediately from loaded tracks without waiting for a full drain.
+  fireEvent.click(screen.getByRole("button", { name: "Play playlist" }));
+  expect(playQueue).toHaveBeenCalledTimes(1);
+  expect(playQueue.mock.calls[0][0].map(song => song.playlistItemId)).toEqual(["first", "second"]);
+
+  // Metadata-only command updates preserve loaded tracks and window state.
+  act(() => window.dispatchEvent(new CustomEvent("playlistsChanged", {
+    detail: {
+      playlistId: first.id,
+      summaryOnly: true,
+      playlist: { ...first, name: "Renamed Drive", entry: [], itemIds: undefined, editRevision: 12 },
+    },
+  })));
+  expect(screen.getByRole("heading", { name: "Renamed Drive" })).toBeInTheDocument();
+  expect(screen.getByRole("row", { name: "First by Artist" })).toBeInTheDocument();
+
+  // Explicit on-demand paging fetches the next 200-track window.
+  getPlaylist.mockResolvedValueOnce({ ...second, editRevision: 12 });
+  fireEvent.click(screen.getByRole("button", { name: "Load more tracks" }));
+  expect(await screen.findByRole("row", { name: "Third by Artist" })).toBeInTheDocument();
+  expect(getPlaylist).toHaveBeenLastCalledWith(first.id, expect.any(AbortSignal), {
+    cache: "no-store",
+    window: { offset: 2, limit: 200, editRevision: 12, sharingRevision: 4 },
+  });
+});
+
 test("unavailable occurrences leave consecutive rows and return in their saved order", async () => {
   renderPlaylist(editablePlaylist);
   const grid = await screen.findByRole("grid", { name: "Playlist tracks" });
@@ -524,8 +575,8 @@ test("adds every playlist track to the end of the queue from the options menu", 
   fireEvent.click(await screen.findByRole("button", { name: "More options" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "Add 2 tracks to queue" }));
 
-  expect(addToQueue).toHaveBeenNthCalledWith(1, playlist.entry[0], 0, playlist.entry);
-  expect(addToQueue).toHaveBeenNthCalledWith(2, playlist.entry[1], 1, playlist.entry);
+  expect(queueTracks).toHaveBeenCalledTimes(1);
+  expect(queueTracks).toHaveBeenCalledWith(playlist.entry);
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   expect(playContext).not.toHaveBeenCalled();
 });

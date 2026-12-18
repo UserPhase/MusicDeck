@@ -4,14 +4,15 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
     State, WebviewWindow,
 };
 
-const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_STREAM_OFFLINE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_IPC_FILE_BYTES: usize = 512 * 1024 * 1024;
 const FOLDER_NAME: &str = "MusicDeck Offline";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -23,8 +24,8 @@ struct Locations {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OfflineFile {
-    folder_id: String,
-    file_id: String,
+    pub(crate) folder_id: String,
+    pub(crate) file_id: String,
 }
 
 #[derive(Serialize)]
@@ -37,7 +38,7 @@ pub(crate) struct OfflineStorage {
     settings_path: PathBuf,
     locations: Mutex<Locations>,
 }
-type StorageState = Result<OfflineStorage, String>;
+pub(crate) type StorageState = Arc<Result<OfflineStorage, String>>;
 
 fn storage_error(error: impl std::fmt::Display) -> String {
     format!("Could not access MusicDeck offline storage. {error}")
@@ -123,7 +124,7 @@ impl OfflineStorage {
         Ok(())
     }
 
-    fn path_for(&self, file: &OfflineFile) -> Result<PathBuf, String> {
+    pub(crate) fn path_for(&self, file: &OfflineFile) -> Result<PathBuf, String> {
         if !valid_identifier(&file.folder_id) || !valid_identifier(&file.file_id) {
             return Err("Invalid offline audio reference.".into());
         }
@@ -138,19 +139,26 @@ impl OfflineStorage {
         Ok(folder.join(format!("{}.audio", file.file_id)))
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<Option<OfflineFile>, String> {
+    pub(crate) fn reserve_write_target(&self) -> Result<Option<(OfflineFile, PathBuf)>, String> {
         let folder_id = self.locations.lock().map_err(storage_error)?.active.clone();
         let Some(folder_id) = folder_id else {
             return Ok(None);
         };
-        if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
-            return Err("The offline audio file is empty or over 512 MiB.".into());
-        }
         let file = OfflineFile {
             folder_id,
             file_id: identifier()?,
         };
         let path = self.path_for(&file)?;
+        Ok(Some((file, path)))
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<Option<OfflineFile>, String> {
+        let Some((file, path)) = self.reserve_write_target()? else {
+            return Ok(None);
+        };
+        if bytes.is_empty() || bytes.len() > MAX_IPC_FILE_BYTES {
+            return Err("The offline audio file is empty or over 512 MiB.".into());
+        }
         let folder = path.parent().ok_or("Missing offline audio folder.")?;
         let mut temporary = tempfile::NamedTempFile::new_in(folder).map_err(storage_error)?;
         temporary
@@ -166,16 +174,16 @@ impl OfflineStorage {
         let Some(stat) = existing_file(&path)? else {
             return Ok(Vec::new());
         };
-        if stat.len() > MAX_FILE_BYTES as u64 {
+        if stat.len() > MAX_IPC_FILE_BYTES as u64 {
             return Err("The offline audio file is over 512 MiB.".into());
         }
         let mut bytes = Vec::new();
         fs::File::open(path)
             .map_err(storage_error)?
-            .take(MAX_FILE_BYTES as u64 + 1)
+            .take(MAX_IPC_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(storage_error)?;
-        if bytes.len() > MAX_FILE_BYTES {
+        if bytes.len() > MAX_IPC_FILE_BYTES {
             return Err("The offline audio file is over 512 MiB.".into());
         }
         Ok(bytes)
@@ -271,11 +279,18 @@ fn pick_folder(parent: isize) -> Result<Option<PathBuf>, String> {
     }
 }
 
+fn storage_ref<'a>(storage: &'a State<'_, StorageState>) -> Result<&'a OfflineStorage, String> {
+    match storage.inner().as_ref() {
+        Ok(storage) => Ok(storage),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 #[tauri::command]
 pub(crate) fn desktop_offline_location(
     storage: State<'_, StorageState>,
 ) -> Result<LocationStatus, String> {
-    storage.inner().as_ref().map_err(Clone::clone)?.location()
+    storage_ref(&storage)?.location()
 }
 
 #[tauri::command]
@@ -283,7 +298,7 @@ pub(crate) async fn desktop_choose_offline_location(
     _window: WebviewWindow,
     storage: State<'_, StorageState>,
 ) -> Result<LocationStatus, String> {
-    let storage = storage.inner().as_ref().map_err(Clone::clone)?;
+    let storage = storage_ref(&storage)?;
     #[cfg(target_os = "windows")]
     {
         let parent = _window.hwnd().map_err(storage_error)?.0 as isize;
@@ -305,7 +320,7 @@ pub(crate) async fn desktop_write_offline_file(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("Expected binary offline audio.".into());
     };
-    storage.inner().as_ref().map_err(Clone::clone)?.write(bytes)
+    storage_ref(&storage)?.write(bytes)
 }
 
 #[tauri::command]
@@ -313,13 +328,7 @@ pub(crate) async fn desktop_read_offline_file(
     file: OfflineFile,
     storage: State<'_, StorageState>,
 ) -> Result<Response, String> {
-    Ok(Response::new(
-        storage
-            .inner()
-            .as_ref()
-            .map_err(Clone::clone)?
-            .read(&file)?,
-    ))
+    Ok(Response::new(storage_ref(&storage)?.read(&file)?))
 }
 
 #[tauri::command]
@@ -327,7 +336,7 @@ pub(crate) async fn desktop_offline_file_version(
     file: OfflineFile,
     storage: State<'_, StorageState>,
 ) -> Result<Option<String>, String> {
-    storage.inner().as_ref().map_err(Clone::clone)?.file_version(&file)
+    storage_ref(&storage)?.file_version(&file)
 }
 
 #[tauri::command]
@@ -335,11 +344,7 @@ pub(crate) async fn desktop_remove_offline_file(
     file: OfflineFile,
     storage: State<'_, StorageState>,
 ) -> Result<(), String> {
-    storage
-        .inner()
-        .as_ref()
-        .map_err(Clone::clone)?
-        .remove(&file)
+    storage_ref(&storage)?.remove(&file)
 }
 
 #[cfg(test)]

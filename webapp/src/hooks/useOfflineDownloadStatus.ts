@@ -18,49 +18,102 @@ function collectionKey(kind: CollectionKind, id: string | number) {
   return `${kind}:${kind === "album" ? toAlbumRouteIdFromApiId(id) : id}`;
 }
 
-function indexSnapshot(snapshot: DownloadSnapshot) {
+type BaseTrackIndex = {
+  tracksRef: DownloadSnapshot["tracks"];
+  tracks: Map<string, TrackDownload>;
+  albums: Map<string, Set<string>>;
+  equivalentVerified: TrackEquivalenceIndex<{ trackId: string; download: TrackDownload }>;
+};
+
+type CollectionsIndex = {
+  collectionsRef: DownloadSnapshot["collections"];
+  collections: Map<string, OfflineCollection>;
+  collectionIdSets: Map<string, Set<string>>;
+};
+
+type JobsOverlay = {
+  jobsRef: DownloadSnapshot["jobs"];
+  jobs: Map<string, TrackDownload>;
+  albums: Map<string, Set<string>>;
+};
+
+function addAlbumTrack(map: Map<string, Set<string>>, track: DownloadTrack) {
+  const albumId = toTrackAlbumRouteId(track);
+  if (!albumId) return;
+  const ids = map.get(albumId) ?? new Set<string>();
+  ids.add(String(track.id));
+  map.set(albumId, ids);
+}
+
+function buildBaseTrackIndex(snapshotTracks: DownloadSnapshot["tracks"]): BaseTrackIndex {
   const tracks = new Map<string, TrackDownload>();
   const albums = new Map<string, Set<string>>();
   const equivalentVerified = new TrackEquivalenceIndex<{ trackId: string; download: TrackDownload }>();
-  function rememberAlbum(track: DownloadTrack) {
-    const albumId = toTrackAlbumRouteId(track);
-    if (!albumId) return;
-    const ids = albums.get(albumId) ?? new Set<string>();
-    ids.add(String(track.id));
-    albums.set(albumId, ids);
-  }
-  for (const track of snapshot.tracks) {
+  for (const track of snapshotTracks) {
     const verified = track.status === "verified";
     const entry: TrackDownload = verified
       ? { status: "downloaded", progress: 1, savedAt: Date.parse(track.downloaded_at) }
       : { status: "needs-redownload", progress: 0 };
     tracks.set(track.track_id, entry);
     if (verified) {
-      rememberAlbum(track.track);
+      addAlbumTrack(albums, track.track);
       equivalentVerified.add({ ...track.track, id: track.track_id }, { trackId: track.track_id, download: entry });
     }
   }
-  for (const job of snapshot.jobs) {
+  return { tracksRef: snapshotTracks, tracks, albums, equivalentVerified };
+}
+
+function buildCollectionsIndex(snapshotCollections: DownloadSnapshot["collections"]): CollectionsIndex {
+  const collections = new Map<string, OfflineCollection>();
+  const collectionIdSets = new Map<string, Set<string>>();
+  for (const item of snapshotCollections) {
+    const key = collectionKey(item.kind, item.id);
+    collections.set(key, item);
+    if (item.trackIds?.length) {
+      collectionIdSets.set(key, new Set(item.trackIds));
+    }
+  }
+  return { collectionsRef: snapshotCollections, collections, collectionIdSets };
+}
+
+function buildJobsOverlay(snapshotJobs: DownloadSnapshot["jobs"]): JobsOverlay {
+  const jobs = new Map<string, TrackDownload>();
+  const albums = new Map<string, Set<string>>();
+  for (const job of snapshotJobs) {
     if (job.state === "failed") continue;
-    tracks.set(String(job.track.id), {
+    jobs.set(String(job.track.id), {
       status: job.state,
       progress: job.total ? Math.min(1, job.received / job.total) : 0,
     });
-    rememberAlbum(job.track);
+    addAlbumTrack(albums, job.track);
   }
-  const collections = new Map(snapshot.collections.map((item) => [collectionKey(item.kind, item.id), item]));
-  return { tracks, albums, collections, equivalentVerified };
+  return { jobsRef: snapshotJobs, jobs, albums };
 }
 
-let indexedSnapshot: DownloadSnapshot | undefined;
-let index: ReturnType<typeof indexSnapshot>;
+let cachedBase: BaseTrackIndex | undefined;
+let cachedCollections: CollectionsIndex | undefined;
+let cachedJobs: JobsOverlay | undefined;
+
 function getIndex() {
   const snapshot = offlineDownloadEngine.getSnapshot();
-  if (indexedSnapshot !== snapshot) {
-    index = indexSnapshot(snapshot);
-    indexedSnapshot = snapshot;
+  if (!cachedBase || cachedBase.tracksRef !== snapshot.tracks) {
+    cachedBase = buildBaseTrackIndex(snapshot.tracks);
   }
-  return index;
+  if (!cachedCollections || cachedCollections.collectionsRef !== snapshot.collections) {
+    cachedCollections = buildCollectionsIndex(snapshot.collections);
+  }
+  if (!cachedJobs || cachedJobs.jobsRef !== snapshot.jobs) {
+    cachedJobs = buildJobsOverlay(snapshot.jobs);
+  }
+  return {
+    baseTracks: cachedBase.tracks,
+    baseAlbums: cachedBase.albums,
+    equivalentVerified: cachedBase.equivalentVerified,
+    collections: cachedCollections.collections,
+    collectionIdSets: cachedCollections.collectionIdSets,
+    jobTracks: cachedJobs.jobs,
+    jobAlbums: cachedJobs.albums,
+  };
 }
 
 const noSubscription = () => () => undefined;
@@ -68,7 +121,7 @@ const notPending = () => false;
 
 function resolveTrackDownload(id: string, track?: TrackLike | null) {
   const current = getIndex();
-  const direct = current.tracks.get(id);
+  const direct = current.jobTracks.get(id) ?? current.baseTracks.get(id);
   if (direct && (direct.status === "downloaded" || direct.status === "downloading" || direct.status === "queued")) {
     return { trackId: id, download: direct };
   }
@@ -105,7 +158,8 @@ export function useTrackOfflineStatus(trackId: string | number, track?: TrackLik
 }
 
 function summarize(
-  tracks: Map<string, TrackDownload>,
+  baseTracks: Map<string, TrackDownload>,
+  jobTracks: Map<string, TrackDownload>,
   ids: Set<string>,
   total: number,
   equivalentVerified?: TrackEquivalenceIndex<{ trackId: string; download: TrackDownload }>,
@@ -116,7 +170,7 @@ function summarize(
   let queued = false;
   let downloading = false;
   for (const id of ids) {
-    let track = tracks.get(id);
+    let track = jobTracks.get(id) ?? baseTracks.get(id);
     if ((!track || track.status !== "downloaded") && equivalentVerified && trackLookup) {
       const candidate = trackLookup.get(id);
       const matched = candidate ? equivalentVerified.find(candidate) : undefined;
@@ -153,18 +207,27 @@ export function useCollectionDownloadStatus(
   const albumId = kind === "album" && id != null ? toAlbumRouteIdFromApiId(id) : null;
   const last = useRef(EMPTY);
   const getStatus = useCallback(() => {
-    const { collections, albums, tracks, equivalentVerified } = getIndex();
+    const { collections, collectionIdSets, baseAlbums, jobAlbums, baseTracks, jobTracks, equivalentVerified } = getIndex();
     const saved = key ? collections.get(key) : undefined;
-    const observed = albumId ? albums.get(albumId) : undefined;
+    const baseObserved = albumId ? baseAlbums.get(albumId) : undefined;
+    const jobObserved = albumId ? jobAlbums.get(albumId) : undefined;
+    let observed = baseObserved;
+    if (jobObserved && jobObserved.size > 0) {
+      if (!baseObserved) observed = jobObserved;
+      else {
+        observed = new Set(baseObserved);
+        jobObserved.forEach((tid) => observed!.add(tid));
+      }
+    }
     const membership = trackIds ?? saved?.trackIds;
-    const ids = explicitIds ?? (membership ? new Set(membership) : observed);
+    const ids = explicitIds ?? (key && !trackIds ? collectionIdSets.get(key) : undefined) ?? observed;
     if (!ids?.size) return EMPTY;
     const count = trackCount ?? (trackIds ? undefined : saved?.trackCount);
     // Unknown album size is sufficient for partial status, never for a completed badge.
     const total = ids.size + (membership
       ? Math.max(0, (count ?? 0) - membership.length)
       : Math.max(0, (count || ids.size + 1) - ids.size));
-    const next = summarize(tracks, ids, total, equivalentVerified, trackLookup);
+    const next = summarize(baseTracks, jobTracks, ids, total, equivalentVerified, trackLookup);
     const previous = last.current;
     if (next.status === previous.status && next.downloaded === previous.downloaded
       && next.total === previous.total && next.progress === previous.progress) return previous;

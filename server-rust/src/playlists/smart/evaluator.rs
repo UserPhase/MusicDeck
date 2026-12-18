@@ -277,12 +277,29 @@ fn escape_like(raw: &str) -> String {
 }
 
 /// Deterministic 32-bit FNV-1a rank matching `musicdeck_mix_rank(value, seed)`
-/// in `server/src/services/SmartPlaylistEvaluator.ts`.
+/// in `server/src/services/SmartPlaylistEvaluator.ts` with zero heap allocations.
 #[must_use]
 pub fn fnv1a_mix_rank(track_id: &str, seed: u32) -> u32 {
-    let input = format!("{seed}:{track_id}");
     let mut hash: u32 = 2_166_136_261;
-    for unit in input.encode_utf16() {
+    let mut seed_buf = [0u8; 10];
+    let mut seed_len = 0usize;
+    let mut n = seed;
+    if n == 0 {
+        seed_buf[0] = b'0';
+        seed_len = 1;
+    } else {
+        while n > 0 {
+            seed_buf[seed_len] = b'0' + (n % 10) as u8;
+            seed_len += 1;
+            n /= 10;
+        }
+        seed_buf[..seed_len].reverse();
+    }
+    for &b in &seed_buf[..seed_len] {
+        hash = (hash ^ u32::from(b)).wrapping_mul(16_777_619);
+    }
+    hash = (hash ^ u32::from(b':')).wrapping_mul(16_777_619);
+    for unit in track_id.encode_utf16() {
         hash = (hash ^ u32::from(unit)).wrapping_mul(16_777_619);
     }
     hash
@@ -536,74 +553,100 @@ impl SmartPlaylistEvaluator {
             "0"
         };
 
-        let sql = format!(
-            r"
-            SELECT
-              t.id AS track_id,
-              t.title AS track_title,
-              payload.track_json AS track_json,
-              {last_played_expr} AS last_played_val,
-              {similarity_expr} AS sim_score
-            FROM smart_playlist_tracks t
-            JOIN smart_playlist_track_payloads payload ON payload.track_id = t.id
-            {}
-            {}
-            WHERE {}
-            ORDER BY t.title COLLATE NOCASE ASC, t.id ASC;
-            ",
+        let activity_join = if needs_activity {
+            "LEFT JOIN smart_playlist_activity s ON s.track_id = t.id AND s.user_id = ?"
+        } else {
+            ""
+        };
+        let favorite_join = if needs_favorite {
+            "LEFT JOIN favorites f ON f.track_id = t.id AND f.user_id = ?"
+        } else {
+            ""
+        };
+
+        let fetch_payloads_for_ids = |ids: Vec<String>| async move {
+            if ids.is_empty() {
+                return Ok::<Vec<Value>, SmartPlaylistError>(Vec::new());
+            }
+            let mut by_id: std::collections::HashMap<String, Value> =
+                std::collections::HashMap::with_capacity(ids.len());
+            for chunk in ids.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT track_id, track_json FROM smart_playlist_track_payloads WHERE track_id IN ({placeholders});"
+                );
+                let mut q = sqlx::query(&sql);
+                for id in chunk {
+                    q = q.bind(id);
+                }
+                let rows = q.fetch_all(self.db.inner()).await?;
+                for r in rows {
+                    let tid: String = r.try_get("track_id")?;
+                    let raw: String = r.try_get("track_json")?;
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        by_id.insert(tid, val);
+                    }
+                }
+            }
+            Ok(ids.into_iter().filter_map(|id| by_id.remove(&id)).collect())
+        };
+
+        let (available, total, selection_token, page_ids) = if let Some(mix_opts) = mix {
+            let sql = format!(
+                r"
+                SELECT
+                  t.id AS track_id,
+                  {last_played_expr} AS last_played_val,
+                  {similarity_expr} AS sim_score
+                FROM smart_playlist_tracks t
+                {activity_join}
+                {favorite_join}
+                WHERE {}
+                ",
+                compiled.where_sql
+            );
+
+            let mut query_builder = sqlx::query(&sql);
+            if let Some(ref seed) = similar_seed {
+                query_builder = query_builder.bind(seed);
+            }
             if needs_activity {
-                "LEFT JOIN smart_playlist_activity s ON s.track_id = t.id AND s.user_id = ?"
-            } else {
-                ""
-            },
+                query_builder = query_builder.bind(user_id);
+            }
             if needs_favorite {
-                "LEFT JOIN favorites f ON f.track_id = t.id AND f.user_id = ?"
-            } else {
-                ""
-            },
-            compiled.where_sql
-        );
+                query_builder = query_builder.bind(user_id);
+            }
+            for param in &compiled.params {
+                query_builder = match param {
+                    SqlParam::Text(s) => query_builder.bind(s),
+                    SqlParam::Int(i) => query_builder.bind(*i),
+                    SqlParam::Float(f) => query_builder.bind(*f),
+                };
+            }
 
-        let mut query_builder = sqlx::query(&sql);
-        if let Some(ref seed) = similar_seed {
-            query_builder = query_builder.bind(seed);
-        }
-        if needs_activity {
-            query_builder = query_builder.bind(user_id);
-        }
-        if needs_favorite {
-            query_builder = query_builder.bind(user_id);
-        }
-        for param in &compiled.params {
-            query_builder = match param {
-                SqlParam::Text(s) => query_builder.bind(s),
-                SqlParam::Int(i) => query_builder.bind(*i),
-                SqlParam::Float(f) => query_builder.bind(*f),
-            };
-        }
+            let raw_rows = query_builder.fetch_all(self.db.inner()).await?;
+            let available = raw_rows.len();
 
-        let raw_rows = query_builder.fetch_all(self.db.inner()).await?;
-        let available = raw_rows.len();
+            struct CandidateRow {
+                id: String,
+                last_played: i64,
+                sim_score: f64,
+                mix_rank: u32,
+            }
 
-        struct CandidateRow {
-            id: String,
-            track_json: String,
-            last_played: i64,
-            sim_score: f64,
-        }
+            let mut candidates: Vec<CandidateRow> = Vec::with_capacity(available);
+            for r in raw_rows {
+                let id: String = r.try_get("track_id")?;
+                let mix_rank = fnv1a_mix_rank(&id, mix_opts.seed);
+                candidates.push(CandidateRow {
+                    id,
+                    last_played: r.try_get::<i64, _>("last_played_val").unwrap_or(0),
+                    sim_score: r.try_get::<f64, _>("sim_score").unwrap_or(0.0),
+                    mix_rank,
+                });
+            }
 
-        let mut candidates: Vec<CandidateRow> = Vec::with_capacity(available);
-        for r in raw_rows {
-            candidates.push(CandidateRow {
-                id: r.try_get("track_id")?,
-                track_json: r.try_get("track_json")?,
-                last_played: r.try_get::<i64, _>("last_played_val").unwrap_or(0),
-                sim_score: r.try_get::<f64, _>("sim_score").unwrap_or(0.0),
-            });
-        }
-
-        let (total, selection_token, sliced) = if let Some(mix_opts) = mix {
-            candidates.sort_by(|a, b| {
+            let cmp_candidate = |a: &CandidateRow, b: &CandidateRow| {
                 let primary_cmp = match mix_opts.order {
                     MixOrder::Similar if similar_seed.is_some() => b
                         .sim_score
@@ -613,20 +656,24 @@ impl SmartPlaylistEvaluator {
                     _ => std::cmp::Ordering::Equal,
                 };
                 primary_cmp
-                    .then_with(|| {
-                        fnv1a_mix_rank(&a.id, mix_opts.seed)
-                            .cmp(&fnv1a_mix_rank(&b.id, mix_opts.seed))
-                    })
+                    .then_with(|| a.mix_rank.cmp(&b.mix_rank))
                     .then_with(|| a.id.cmp(&b.id))
-            });
+            };
 
             let capped_total = available.min(mix_opts.size);
+            if capped_total > 0 && capped_total < candidates.len() {
+                candidates.select_nth_unstable_by(capped_total - 1, cmp_candidate);
+                candidates.truncate(capped_total);
+            }
+            candidates.sort_by(cmp_candidate);
+
             let token_rows: Vec<Value> = candidates
                 .iter()
-                .take(mix_opts.size)
+                .take(capped_total)
                 .map(|c| json!({ "id": c.id }))
                 .collect();
-            let digest = Sha256::digest(serde_json::to_string(&token_rows).unwrap_or_default().as_bytes());
+            let digest =
+                Sha256::digest(serde_json::to_string(&token_rows).unwrap_or_default().as_bytes());
             let mut token_hex = String::with_capacity(64);
             for b in digest {
                 use std::fmt::Write;
@@ -634,24 +681,70 @@ impl SmartPlaylistEvaluator {
             }
 
             let take_count = capped_total.saturating_sub(offset).min(limit);
-            let page: Vec<Value> = candidates
+            let ids: Vec<String> = candidates
                 .into_iter()
                 .skip(offset)
                 .take(take_count)
-                .filter_map(|c| serde_json::from_str::<Value>(&c.track_json).ok())
+                .map(|c| c.id)
                 .collect();
-
-            (capped_total, Some(token_hex), page)
+            (available, capped_total, Some(token_hex), ids)
         } else {
-            let take_count = available.saturating_sub(offset).min(limit);
-            let page: Vec<Value> = candidates
+            let count_sql = format!(
+                "SELECT COUNT(*) AS cnt FROM smart_playlist_tracks t {activity_join} {favorite_join} WHERE {};",
+                compiled.where_sql
+            );
+            let mut count_q = sqlx::query(&count_sql);
+            if needs_activity {
+                count_q = count_q.bind(user_id);
+            }
+            if needs_favorite {
+                count_q = count_q.bind(user_id);
+            }
+            for param in &compiled.params {
+                count_q = match param {
+                    SqlParam::Text(s) => count_q.bind(s),
+                    SqlParam::Int(i) => count_q.bind(*i),
+                    SqlParam::Float(f) => count_q.bind(*f),
+                };
+            }
+            let available: usize = count_q
+                .fetch_one(self.db.inner())
+                .await?
+                .try_get::<i64, _>("cnt")
+                .unwrap_or(0)
+                .max(0) as usize;
+
+            let page_sql = format!(
+                "SELECT t.id AS track_id FROM smart_playlist_tracks t {activity_join} {favorite_join} WHERE {} ORDER BY t.title COLLATE NOCASE ASC, t.id ASC LIMIT ? OFFSET ?;",
+                compiled.where_sql
+            );
+            let mut page_q = sqlx::query(&page_sql);
+            if needs_activity {
+                page_q = page_q.bind(user_id);
+            }
+            if needs_favorite {
+                page_q = page_q.bind(user_id);
+            }
+            for param in &compiled.params {
+                page_q = match param {
+                    SqlParam::Text(s) => page_q.bind(s),
+                    SqlParam::Int(i) => page_q.bind(*i),
+                    SqlParam::Float(f) => page_q.bind(*f),
+                };
+            }
+            page_q = page_q
+                .bind(i64::try_from(limit).unwrap_or(500))
+                .bind(i64::try_from(offset).unwrap_or(0));
+
+            let page_rows = page_q.fetch_all(self.db.inner()).await?;
+            let ids: Vec<String> = page_rows
                 .into_iter()
-                .skip(offset)
-                .take(take_count)
-                .filter_map(|c| serde_json::from_str::<Value>(&c.track_json).ok())
+                .filter_map(|r| r.try_get::<String, _>("track_id").ok())
                 .collect();
-            (available, None, page)
+            (available, available, None, ids)
         };
+
+        let sliced = fetch_payloads_for_ids(page_ids).await?;
 
         let state_row = sqlx::query(
             "SELECT refreshed_at, degraded FROM smart_playlist_catalog_state WHERE singleton = 1;",

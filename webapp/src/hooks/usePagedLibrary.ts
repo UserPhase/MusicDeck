@@ -143,6 +143,9 @@ export function usePagedLibrary<T>(loadPage: PageLoader<T>, excludeItem?: (item:
     pumpRef.current();
   }, []);
   const loadSelection = useCallback(async (indices: readonly number[], signal: AbortSignal): Promise<T[]> => {
+    if (indices.length > 2_000) {
+      throw new Error("Select 2,000 or fewer tracks at once for bulk actions.");
+    }
     const run = generation.current, revision = snapshotRevision.current, total = snapshotTotal.current;
     const hidden = [...omitted.current];
     const sources = indices.map((index) => sourceSlot(index, hidden));

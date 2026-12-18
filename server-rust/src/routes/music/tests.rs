@@ -224,11 +224,11 @@ async fn committed_playlist_changes_notify_subscribed_clients_on_the_same_accoun
     let commands = format!("/api/v1/playlists/{id}/commands");
     let reorder = format!("/api/v1/playlists/{id}/reorder");
 
-    let assert_notified = |desktop: &mut tokio::sync::mpsc::Receiver<Value>,
-                           web: &mut tokio::sync::mpsc::Receiver<Value>| {
+    let assert_notified = |desktop: &mut tokio::sync::mpsc::Receiver<std::sync::Arc<crate::remote::OutboundFrame>>,
+                           web: &mut tokio::sync::mpsc::Receiver<std::sync::Arc<crate::remote::OutboundFrame>>| {
         for receiver in [desktop, web] {
             assert_eq!(
-                receiver.try_recv().unwrap(),
+                **receiver.try_recv().unwrap(),
                 json!({"type": "PLAYLISTS_CHANGED"})
             );
             assert!(receiver.try_recv().is_err());
@@ -394,6 +394,126 @@ async fn large_playlist_load_preserves_occurrences_and_playable_ids() {
     assert_eq!(uncompressed.as_slice(), bytes.as_ref());
     eprintln!("1201 occurrences: {} gzip bytes", compressed_bytes.len());
     upstream.abort();
+}
+
+#[tokio::test]
+async fn unwindowed_playlist_get_caps_large_playlists_and_returns_window_cursor() {
+    let (db, state, session) = playback_state(true).await;
+    sqlx::raw_sql(
+        "INSERT INTO playlists (id, name, owner_user_id, created_at, updated_at)
+          VALUES ('huge', 'Huge playlist', 'listener', '2026-01-01', '2026-01-01');
+         WITH RECURSIVE seq(n) AS (VALUES (0) UNION ALL SELECT n + 1 FROM seq WHERE n < 2049)
+         INSERT INTO playlist_items (id, playlist_id, position, connection_id, provider_track_id, external_track_json, created_at)
+          SELECT 'huge-' || n, 'huge', n, 'external', 'ext-' || n,
+                 json_object('id', 'ext-' || n, 'title', 'Track ' || n, 'artist', 'Artist', 'duration', 180),
+                 '2026-01-01'
+          FROM seq;",
+    )
+    .execute(db.inner())
+    .await
+    .unwrap();
+
+    let (status, body) = json_response(request(&state, &session, "GET", "/api/playlists/huge", None).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["playlist"]["songCount"], 2050);
+    assert_eq!(body["playlist"]["tracks"].as_array().unwrap().len(), 2000);
+    assert_eq!(body["playlist"]["itemIds"].as_array().unwrap().len(), 2000);
+    assert_eq!(body["window"], json!({ "offset": 0, "nextOffset": 2000 }));
+
+    let edit_rev = body["playlist"]["editRevision"].as_i64().unwrap();
+    let sharing_rev = body["playlist"]["sharingRevision"].as_i64().unwrap();
+    let tail_path = format!(
+        "/api/playlists/huge?offset=2000&limit=200&editRevision={edit_rev}&sharingRevision={sharing_rev}"
+    );
+    let (tail_status, tail_body) = json_response(request(&state, &session, "GET", &tail_path, None).await).await;
+    assert_eq!(tail_status, StatusCode::OK, "{tail_body}");
+    assert_eq!(tail_body["playlist"]["songCount"], 2050);
+    assert_eq!(tail_body["playlist"]["tracks"].as_array().unwrap().len(), 50);
+    assert_eq!(tail_body["window"], json!({ "offset": 2000, "nextOffset": null }));
+}
+
+#[tokio::test]
+async fn playlist_collaboration_mutations_return_lean_summaries_and_windowed_slices() {
+    let (db, state, session) = playback_state(true).await;
+    sqlx::raw_sql(
+        "INSERT INTO playlists (id, name, owner_user_id, created_at, updated_at)
+          VALUES ('collab-large', 'Collab Large', 'listener', '2026-01-01', '2026-01-01');
+         WITH RECURSIVE seq(n) AS (VALUES (0) UNION ALL SELECT n + 1 FROM seq WHERE n < 249)
+         INSERT INTO playlist_items (id, playlist_id, position, connection_id, provider_track_id, external_track_json, created_at)
+          SELECT 'c-entry-' || n, 'collab-large', n, 'external', 'ext-' || n,
+                 json_object('id', 'ext-' || n, 'title', 'Track ' || n, 'artist', 'Artist', 'duration', 180),
+                 '2026-01-01'
+          FROM seq;",
+    )
+    .execute(db.inner())
+    .await
+    .unwrap();
+
+    // 1. Metadata-only details edit returns a lean summary without hydrating track rows.
+    let (status, renamed) = json_response(
+        request(
+            &state,
+            &session,
+            "POST",
+            "/api/v1/playlists/collab-large/commands",
+            Some(&json!({
+                "ownerId": "listener",
+                "revision": 0,
+                "edit": { "kind": "details", "name": "Renamed Large" }
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["playlist"]["name"], "Renamed Large");
+    assert_eq!(renamed["playlist"]["songCount"], 250);
+    assert!(renamed["playlist"].get("tracks").is_none());
+    assert!(renamed.get("window").is_none());
+
+    // 2. Track mutation returns at most 200 hydrated tracks plus a window cursor.
+    let rev1 = renamed["revision"].as_i64().unwrap();
+    let (status, removed) = json_response(
+        request(
+            &state,
+            &session,
+            "POST",
+            "/api/v1/playlists/collab-large/commands",
+            Some(&json!({
+                "ownerId": "listener",
+                "revision": rev1,
+                "edit": { "kind": "remove", "itemIds": ["c-entry-0"] }
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["playlist"]["songCount"], 249);
+    assert_eq!(removed["playlist"]["tracks"].as_array().unwrap().len(), 200);
+    assert_eq!(removed["window"], json!({ "offset": 0, "nextOffset": 200 }));
+
+    // 3. Undo also returns a bounded 200-track window rather than hydrating the full playlist.
+    let cmd_id = removed["command"]["id"].as_str().unwrap();
+    let rev2 = removed["revision"].as_i64().unwrap();
+    let (status, undone) = json_response(
+        request(
+            &state,
+            &session,
+            "POST",
+            &format!("/api/v1/playlist-commands/{cmd_id}/undo"),
+            Some(&json!({
+                "ownerId": "listener",
+                "revision": rev2
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["playlist"]["songCount"], 250);
+    assert_eq!(undone["playlist"]["tracks"].as_array().unwrap().len(), 200);
+    assert_eq!(undone["window"], json!({ "offset": 0, "nextOffset": 200 }));
 }
 
 #[tokio::test]
@@ -3923,4 +4043,415 @@ async fn background_worker_processes_pending_listens_and_shuts_down_without_netw
         .expect("delivery attempts");
     assert_eq!(attempts, 1);
     assert!(queue.start_worker().is_none());
+}
+
+#[tokio::test]
+async fn recently_played_respects_limit_and_hydrates_from_cached_track_snapshot() {
+    let (db, state, session) = playback_state(true).await;
+    let fixture = set_catalog_fixture(
+        &state,
+        vec![
+            catalog_test_track("rec-1", "First Recent"),
+            catalog_test_track("rec-2", "Second Recent"),
+            catalog_test_track("rec-3", "Third Recent"),
+        ],
+        vec![],
+    );
+
+    // Warm the catalog snapshot and register track IDs.
+    let (status, listed) =
+        json_response(request(&state, &session, "GET", "/api/tracks", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = listed["tracks"].as_array().unwrap();
+    let id_of = |provider_id: &str| {
+        rows.iter()
+            .find(|row| row["providerId"] == provider_id)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let id1 = id_of("rec-1");
+    let id2 = id_of("rec-2");
+    let id3 = id_of("rec-3");
+
+    add_recently_played(&db, "listener", &id1, Some("2026-12-10T01:00:00.000Z"), false, None, None)
+        .await
+        .unwrap();
+    add_recently_played(&db, "listener", &id2, Some("2026-12-10T02:00:00.000Z"), false, None, None)
+        .await
+        .unwrap();
+    add_recently_played(&db, "listener", &id3, Some("2026-12-10T03:00:00.000Z"), false, None, None)
+        .await
+        .unwrap();
+
+    // Clear upstream tracks so hydration MUST come from the cached track snapshot.
+    fixture.write().unwrap().tracks.clear();
+
+    let (status, recent) = json_response(
+        request(&state, &session, "GET", "/api/recently-played?limit=2", None).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tracks = recent["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0]["title"], "Third Recent");
+    assert_eq!(tracks[1]["title"], "Second Recent");
+}
+
+#[tokio::test]
+async fn recently_added_uses_fast_provider_newest_tracks_without_full_library_scrape() {
+    #[derive(Debug)]
+    struct FastNewestBackend {
+        newest: Vec<crate::providers::Track>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::MusicBackend for FastNewestBackend {
+        fn provider_kind(&self) -> &'static str { "navidrome" }
+        async fn list_albums(&self, _: Option<u32>) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn list_all_albums(&self) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_album(&self, _: &str) -> Result<Option<crate::providers::Album>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_album_tracks(&self, _: &str) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artists(&self) -> Result<Vec<crate::providers::Artist>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist(&self, _: &str, _: bool) -> Result<Option<crate::providers::Artist>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_artist_albums(&self, _: &str) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist_tracks(&self, _: &str) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist_top_tracks(&self, _: &str, _: usize) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn list_tracks(&self) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> {
+            panic!("list_tracks full library scrape must not be called when list_recently_added_tracks is supported");
+        }
+        async fn list_recently_added_tracks(
+            &self,
+            limit: usize,
+        ) -> Result<Option<Vec<crate::providers::Track>>, crate::providers::ProviderError> {
+            assert_eq!(limit, 6);
+            Ok(Some(self.newest.clone()))
+        }
+        async fn get_track(&self, _: &str) -> Result<Option<crate::providers::Track>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_track_file_path(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_lyrics(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_artist_biography_for_track(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn search(&self, _: &str, _: &[&str], _: Option<crate::providers::SearchPagination>) -> Result<crate::providers::SearchResult, crate::providers::ProviderError> { Ok(Default::default()) }
+        async fn get_random_tracks(&self, _: u32) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_random_albums(&self, _: u32) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn request_library_rescan(&self) -> Result<(), crate::providers::ProviderError> { Ok(()) }
+        async fn scan_library(&self) -> Result<crate::providers::LibraryScanResult, crate::providers::ProviderError> {
+            Ok(crate::providers::LibraryScanResult { scanning: false, count: None })
+        }
+        async fn fetch_stream(&self, _: &str, _: Option<&str>, _: Option<&str>, _: Option<u32>) -> Result<crate::providers::StreamResult, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotFound { provider: "FastNewest" })
+        }
+        async fn fetch_artwork(&self, _: &str, _: Option<u32>) -> Result<crate::providers::StreamResult, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotFound { provider: "FastNewest" })
+        }
+    }
+
+    let (_db, state, session) = playback_state(true).await;
+    let newest: Vec<_> = (1..=8)
+        .map(|index| {
+            let mut track = catalog_test_track(&format!("new-{index}"), &format!("Newest {index}"));
+            track.added_at = Some(format!("2026-12-{index:02}T00:00:00Z"));
+            track
+        })
+        .collect();
+    state.providers().replace_all(vec![crate::providers::RegisteredProvider {
+        connection_id: "fast-navidrome".into(),
+        name: "Fast Navidrome".into(),
+        provider_type: "navidrome".into(),
+        enabled: true,
+        provider: Arc::new(FastNewestBackend { newest }),
+    }]);
+
+    let (status, recent) = json_response(
+        request(&state, &session, "GET", "/api/tracks/recently-added?limit=6", None).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tracks = recent["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 6);
+    assert_eq!(tracks[0]["title"], "Newest 8");
+    assert_eq!(tracks[5]["title"], "Newest 3");
+}
+
+#[tokio::test]
+async fn recommendations_multi_kind_reuses_single_snapshot_and_respects_invalidation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingCatalogBackend {
+        tracks: std::sync::RwLock<Vec<crate::providers::Track>>,
+        track_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::MusicBackend for CountingCatalogBackend {
+        fn provider_kind(&self) -> &'static str { "navidrome" }
+        async fn list_albums(&self, _: Option<u32>) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn list_all_albums(&self) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_album(&self, _: &str) -> Result<Option<crate::providers::Album>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_album_tracks(&self, _: &str) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artists(&self) -> Result<Vec<crate::providers::Artist>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist(&self, _: &str, _: bool) -> Result<Option<crate::providers::Artist>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_artist_albums(&self, _: &str) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist_tracks(&self, _: &str) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist_top_tracks(&self, _: &str, _: usize) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn list_tracks(&self) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> {
+            self.track_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.tracks.read().unwrap().clone())
+        }
+        async fn get_track(&self, _: &str) -> Result<Option<crate::providers::Track>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_track_file_path(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_lyrics(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_artist_biography_for_track(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn search(&self, _: &str, _: &[&str], _: Option<crate::providers::SearchPagination>) -> Result<crate::providers::SearchResult, crate::providers::ProviderError> { Ok(Default::default()) }
+        async fn get_random_tracks(&self, _: u32) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_random_albums(&self, _: u32) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn request_library_rescan(&self) -> Result<(), crate::providers::ProviderError> { Ok(()) }
+        async fn scan_library(&self) -> Result<crate::providers::LibraryScanResult, crate::providers::ProviderError> {
+            Ok(crate::providers::LibraryScanResult { scanning: false, count: None })
+        }
+        async fn fetch_stream(&self, _: &str, _: Option<&str>, _: Option<&str>, _: Option<u32>) -> Result<crate::providers::StreamResult, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotFound { provider: "Counting" })
+        }
+        async fn fetch_artwork(&self, _: &str, _: Option<u32>) -> Result<crate::providers::StreamResult, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotFound { provider: "Counting" })
+        }
+    }
+
+    let (_db, state, session) = playback_state(true).await;
+    let backend = Arc::new(CountingCatalogBackend {
+        tracks: std::sync::RwLock::new(vec![
+            catalog_test_track("t1", "Alpha Track"),
+            catalog_test_track("t2", "Beta Track"),
+        ]),
+        track_calls: AtomicUsize::new(0),
+    });
+    state.providers().replace_all(vec![crate::providers::RegisteredProvider {
+        connection_id: "counting".into(),
+        name: "Counting".into(),
+        provider_type: "navidrome".into(),
+        enabled: true,
+        provider: backend.clone(),
+    }]);
+
+    let (status, first) = json_response(
+        request(
+            &state,
+            &session,
+            "GET",
+            "/api/recommendations?kinds=discover,forgotten-favorites&limit=14",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sections = first["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[0]["id"], "discover");
+    assert_eq!(sections[1]["id"], "forgotten-favorites");
+    assert_eq!(backend.track_calls.load(Ordering::SeqCst), 1);
+
+    // Repeat request reuses the cached snapshot without calling list_tracks again.
+    let (status, _) = json_response(
+        request(
+            &state,
+            &session,
+            "GET",
+            "/api/recommendations?kinds=discover,forgotten-favorites&limit=14",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(backend.track_calls.load(Ordering::SeqCst), 1);
+
+    // Aging the snapshot to stale serves the cached snapshot immediately and triggers background refresh.
+    backend
+        .tracks
+        .write()
+        .unwrap()
+        .push(catalog_test_track("t3", "Gamma Track"));
+    state.catalog_snapshots().age_tracks_to_stale().await;
+    let (status, stale_res) = json_response(
+        request(
+            &state,
+            &session,
+            "GET",
+            "/api/recommendations?kinds=discover&limit=14",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        stale_res["sections"][0]["items"].as_array().unwrap().len(),
+        2
+    );
+    tokio::time::timeout(Timeout::from_secs(2), async {
+        while backend.track_calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Timeout::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background stale-while-revalidate refresh completed");
+
+    // Explicit invalidation forces an immediate synchronous reload on the next request.
+    backend
+        .tracks
+        .write()
+        .unwrap()
+        .push(catalog_test_track("t4", "Delta Track"));
+    state.catalog_snapshots().invalidate().await;
+    let (status, refreshed) = json_response(
+        request(
+            &state,
+            &session,
+            "GET",
+            "/api/recommendations?kinds=discover&limit=14",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(backend.track_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        refreshed["sections"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["title"] == "Delta Track")
+    );
+}
+
+#[tokio::test]
+async fn unpaginated_artists_reuses_snapshot_and_bulk_stamps_albums_and_artists() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct BulkCatalogBackend {
+        artists: Vec<crate::providers::Artist>,
+        albums: Vec<crate::providers::Album>,
+        artist_calls: AtomicUsize,
+        album_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::MusicBackend for BulkCatalogBackend {
+        fn provider_kind(&self) -> &'static str { "navidrome" }
+        async fn list_albums(&self, _: Option<u32>) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> {
+            self.album_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.albums.clone())
+        }
+        async fn list_all_albums(&self) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> {
+            self.album_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.albums.clone())
+        }
+        async fn get_album(&self, _: &str) -> Result<Option<crate::providers::Album>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_album_tracks(&self, _: &str) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artists(&self) -> Result<Vec<crate::providers::Artist>, crate::providers::ProviderError> {
+            self.artist_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.artists.clone())
+        }
+        async fn get_artist(&self, _: &str, _: bool) -> Result<Option<crate::providers::Artist>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_artist_albums(&self, _: &str) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist_tracks(&self, _: &str) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_artist_top_tracks(&self, _: &str, _: usize) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn list_tracks(&self) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_track(&self, _: &str) -> Result<Option<crate::providers::Track>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_track_file_path(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_lyrics(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn get_artist_biography_for_track(&self, _: &str) -> Result<Option<String>, crate::providers::ProviderError> { Ok(None) }
+        async fn search(&self, _: &str, _: &[&str], _: Option<crate::providers::SearchPagination>) -> Result<crate::providers::SearchResult, crate::providers::ProviderError> { Ok(Default::default()) }
+        async fn get_random_tracks(&self, _: u32) -> Result<Vec<crate::providers::Track>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn get_random_albums(&self, _: u32) -> Result<Vec<crate::providers::Album>, crate::providers::ProviderError> { Ok(vec![]) }
+        async fn request_library_rescan(&self) -> Result<(), crate::providers::ProviderError> { Ok(()) }
+        async fn scan_library(&self) -> Result<crate::providers::LibraryScanResult, crate::providers::ProviderError> {
+            Ok(crate::providers::LibraryScanResult { scanning: false, count: None })
+        }
+        async fn fetch_stream(&self, _: &str, _: Option<&str>, _: Option<&str>, _: Option<u32>) -> Result<crate::providers::StreamResult, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotFound { provider: "Bulk" })
+        }
+        async fn fetch_artwork(&self, _: &str, _: Option<u32>) -> Result<crate::providers::StreamResult, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotFound { provider: "Bulk" })
+        }
+    }
+
+    let (_db, state, session) = playback_state(true).await;
+    let artists: Vec<_> = (0..260)
+        .map(|index| crate::providers::Artist {
+            id: format!("prov-art-{index}"),
+            provider_id: format!("prov-art-{index}"),
+            name: format!("Artist {index:03}"),
+            artwork_id: Some(format!("art-img-{index}")),
+            artwork_url: None,
+            image_url: None,
+            album_count: 1,
+            song_count: Some(5),
+            identity_hints: None,
+        })
+        .collect();
+    let albums: Vec<_> = (0..260)
+        .map(|index| {
+            let mut album = catalog_test_album(&format!("prov-alb-{index}"), &format!("Album {index:03}"));
+            album.artist_id = Some(format!("prov-art-{index}"));
+            album.artwork_id = Some(format!("alb-img-{index}"));
+            album
+        })
+        .collect();
+
+    let backend = Arc::new(BulkCatalogBackend {
+        artists,
+        albums,
+        artist_calls: AtomicUsize::new(0),
+        album_calls: AtomicUsize::new(0),
+    });
+    state.providers().replace_all(vec![crate::providers::RegisteredProvider {
+        connection_id: "bulk".into(),
+        name: "Bulk".into(),
+        provider_type: "navidrome".into(),
+        enabled: true,
+        provider: backend.clone(),
+    }]);
+
+    // Unpaginated GET /api/artists stamps all 260 artists in bulk and caches the snapshot.
+    let (status, first_artists) =
+        json_response(request(&state, &session, "GET", "/api/artists", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let artist_rows = first_artists["artists"].as_array().unwrap();
+    assert_eq!(artist_rows.len(), 260);
+    assert!(artist_rows[0]["id"].as_str().unwrap().starts_with("md_"));
+    assert!(artist_rows[0]["artworkId"].as_str().unwrap().starts_with("mdart_"));
+    assert_eq!(backend.artist_calls.load(Ordering::SeqCst), 1);
+
+    // Second unpaginated GET /api/artists reuses the cached snapshot without hitting the provider.
+    let (status, second_artists) =
+        json_response(request(&state, &session, "GET", "/api/artists", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second_artists["artists"][0]["id"], artist_rows[0]["id"]);
+    assert_eq!(backend.artist_calls.load(Ordering::SeqCst), 1);
+
+    // Paged GET /api/albums bulk-stamps all 260 albums and reuses the artist identities.
+    let (status, album_page) = json_response(
+        request(&state, &session, "GET", "/api/albums?offset=0&limit=50", None).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(album_page["total"], 260);
+    let first_album = &album_page["albums"][0];
+    assert!(first_album["id"].as_str().unwrap().starts_with("md_"));
+    assert_eq!(first_album["artistId"], artist_rows[0]["id"]);
+    assert!(first_album["artworkId"].as_str().unwrap().starts_with("mdart_"));
+    assert_eq!(backend.album_calls.load(Ordering::SeqCst), 1);
+
+    // Invalidation clears the artist snapshot so the next call refreshes from the provider.
+    state.catalog_snapshots().invalidate().await;
+    let (status, _) =
+        json_response(request(&state, &session, "GET", "/api/artists", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(backend.artist_calls.load(Ordering::SeqCst), 2);
 }

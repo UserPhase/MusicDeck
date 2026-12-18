@@ -251,6 +251,9 @@ impl<'a> LibraryRecordingLookup<'a> {
     }
 }
 
+const MAX_ARTIST_SUBDIRS: usize = 250;
+const MAX_ARTIST_AUDIO_FILES: usize = 5_000;
+
 async fn artist_titles(root: &Path, artist: &Path) -> io::Result<AlbumTitles> {
     let mut titles = album_titles(root, artist).await?;
     let Ok(directory) = tokio::fs::canonicalize(root.join(artist)).await else {
@@ -260,10 +263,20 @@ async fn artist_titles(root: &Path, artist: &Path) -> io::Result<AlbumTitles> {
         return Ok(titles);
     }
     let mut entries = tokio::fs::read_dir(directory).await?;
+    let mut visited_dirs = 0usize;
+    let mut collected_files: usize = titles.values().map(Vec::len).sum();
     while let Some(entry) = entries.next_entry().await? {
+        if visited_dirs >= MAX_ARTIST_SUBDIRS || collected_files >= MAX_ARTIST_AUDIO_FILES {
+            break;
+        }
         if entry.file_type().await?.is_dir() {
+            visited_dirs += 1;
             for (title, paths) in album_titles(root, &artist.join(entry.file_name())).await? {
+                collected_files = collected_files.saturating_add(paths.len());
                 titles.entry(title).or_default().extend(paths);
+                if collected_files >= MAX_ARTIST_AUDIO_FILES {
+                    break;
+                }
             }
         }
     }

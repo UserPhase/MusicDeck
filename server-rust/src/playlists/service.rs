@@ -446,50 +446,132 @@ impl PlaylistService {
         Ok(playlists)
     }
 
-    /// Lists each playlist played during the listening window, newest play first.
+    /// Lists each playlist played during the listening window, newest play first (capped at 50).
     pub async fn list_recently_played(
         &self,
         user: &SessionUser,
     ) -> Result<Vec<RecentlyPlayedPlaylist>, PlaylistError> {
-        let ids = sqlx::query_scalar::<_, String>(
-            "SELECT context_playlist_id FROM taste_listening_events
-             WHERE user_id = ? AND created_at >= ? AND counted = 1 AND context_playlist_id IS NOT NULL
-             GROUP BY context_playlist_id
-             ORDER BY MAX(julianday(created_at)) DESC, context_playlist_id;",
+        let rows = sqlx::query(
+            r"
+            WITH recent AS (
+                SELECT context_playlist_id, MAX(julianday(created_at)) AS last_played
+                FROM taste_listening_events
+                WHERE user_id = ? AND created_at >= ? AND counted = 1 AND context_playlist_id IS NOT NULL
+                GROUP BY context_playlist_id
+                ORDER BY last_played DESC, context_playlist_id
+                LIMIT 50
+            )
+            SELECT
+                r.context_playlist_id AS id,
+                p.id AS pl_id,
+                p.name AS pl_name,
+                p.owner_user_id AS pl_owner,
+                p.sharing_mode AS pl_sharing_mode,
+                membership.role AS viewer_role,
+                cover.updated_at AS custom_updated_at,
+                CASE WHEN p.id IS NOT NULL AND cover.updated_at IS NULL THEN (
+                    SELECT json_group_array(leading.ref) FROM (
+                        SELECT COALESCE(library_track_id, connection_id || ':' || provider_track_id) AS ref
+                        FROM playlist_items WHERE playlist_id = p.id ORDER BY position, id LIMIT ?
+                    ) AS leading
+                ) END AS artwork_refs,
+                sp.name AS smart_name
+            FROM recent r
+            LEFT JOIN playlists p ON p.id = r.context_playlist_id AND p.deleted_at IS NULL
+            LEFT JOIN playlist_permissions membership ON membership.playlist_id = p.id AND membership.user_id = ?
+            LEFT JOIN playlist_artwork cover ON cover.playlist_id = p.id
+            LEFT JOIN smart_playlists sp ON sp.id = r.context_playlist_id AND sp.user_id = ?
+            ORDER BY r.last_played DESC, r.context_playlist_id;
+            ",
         )
         .bind(&user.id)
         .bind(crate::services::recently_played::listening_window_start_iso())
+        .bind(COLLAGE_TILE_COUNT as i64)
+        .bind(&user.id)
+        .bind(&user.id)
         .fetch_all(self.db.inner())
         .await?;
-        let mut playlists = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(row) = self.fetch_playlist_row(&id).await? {
-                if self.permissions_for_row(&row, user).await?.can_read {
-                    let cover_art = self.artwork.describe(&id).await?.artwork_id;
+
+        let mut playlists = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let id: String = raw.try_get("id")?;
+            let pl_id: Option<String> = raw.try_get("pl_id")?;
+            if pl_id.is_some() {
+                let owner_user_id: Option<String> = raw.try_get("pl_owner")?;
+                let sharing_mode = raw
+                    .try_get::<Option<String>, _>("pl_sharing_mode")?
+                    .as_deref()
+                    .map(PlaylistVisibility::parse_str)
+                    .unwrap_or(PlaylistVisibility::Private);
+                let role: Option<String> = raw.try_get("viewer_role")?;
+                let can_read = user.is_admin()
+                    || owner_user_id.as_deref().is_none_or(|o| o == user.id)
+                    || sharing_mode == PlaylistVisibility::PublicServer
+                    || (matches!(
+                        sharing_mode,
+                        PlaylistVisibility::SharedRead | PlaylistVisibility::Collaborative
+                    ) && matches!(role.as_deref(), Some("VIEWER" | "COLLABORATOR")));
+                if can_read {
+                    let name: String = raw.try_get("pl_name")?;
+                    let custom: Option<String> = raw.try_get("custom_updated_at")?;
+                    let refs: Option<String> = raw.try_get("artwork_refs")?;
+                    let refs = refs
+                        .as_deref()
+                        .map(serde_json::from_str::<Vec<String>>)
+                        .transpose()
+                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?
+                        .unwrap_or_default();
+                    let cover_art = describe_from_refs(&id, custom.as_deref(), &refs).artwork_id;
                     playlists.push(RecentlyPlayedPlaylist {
                         id,
-                        name: row.name,
+                        name,
                         cover_art,
                         is_smart: false,
                     });
                 }
-            } else if let Some(name) = sqlx::query_scalar::<_, String>(
-                "SELECT name FROM smart_playlists WHERE id = ? AND user_id = ?;",
-            )
-            .bind(&id)
-            .bind(&user.id)
-            .fetch_optional(self.db.inner())
-            .await?
-            {
+            } else if let Some(smart_name) = raw.try_get::<Option<String>, _>("smart_name")? {
                 playlists.push(RecentlyPlayedPlaylist {
                     id,
-                    name,
+                    name: smart_name,
                     cover_art: None,
                     is_smart: true,
                 });
             }
         }
         Ok(playlists)
+    }
+
+    /// Fetches playlist metadata, permissions, artwork descriptor, and song count without
+    /// hydrating all track rows via upstream providers (used by metadata/artwork mutations).
+    pub async fn get_summary(
+        &self,
+        playlist_id: &str,
+        user: &SessionUser,
+    ) -> Result<Option<PlaylistRecord>, PlaylistError> {
+        let mut tx = self.db.inner().begin().await?;
+        let Some(row) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
+            return Ok(None);
+        };
+        let perms = Self::read_permissions(&mut *tx, &row, user).await?;
+        if !perms.can_read {
+            return Ok(None);
+        }
+        let total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?;",
+        )
+        .bind(playlist_id)
+        .fetch_one(&mut *tx)
+        .await? as usize;
+        let artwork = describe_on_conn(&mut tx, playlist_id).await?;
+        tx.commit().await?;
+        Ok(Some(Self::make_record(
+            row,
+            artwork,
+            total,
+            None,
+            None,
+            Some(perms),
+        )))
     }
 
     /// Fetches a single playlist with its hydrated tracks and ordered `itemIds`.
@@ -672,7 +754,7 @@ impl PlaylistService {
         .execute(self.db.inner())
         .await?;
 
-        self.get(playlist_id, user).await
+        self.get_summary(playlist_id, user).await
     }
 
     /// Permanently deletes a playlist (cascading to `playlist_items` and `playlist_artwork`).
@@ -757,14 +839,49 @@ impl PlaylistService {
             }
         }
 
-        let resolved: Vec<Option<crate::providers::Track>> = stream::iter(lookup_ids)
-            .map(|id| async move { self.resolve_track_for_dedup(&id).await })
-            .buffer_unordered(PLAYLIST_LOOKUPS_PER_REQUEST)
-            .collect()
-            .await;
+        // Fast path: resolve existing tracks from local SQLite smart_playlist_track_payloads
+        // in batched IN (...) queries instead of firing up to 20,000 upstream provider RPCs.
+        let mut resolved_from_db = HashSet::new();
+        for chunk in lookup_ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT track_id, track_json FROM smart_playlist_track_payloads WHERE track_id IN ({placeholders});"
+            );
+            let mut q = sqlx::query(&sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            if let Ok(payload_rows) = q.fetch_all(self.db.inner()).await {
+                for pr in payload_rows {
+                    if let (Ok(tid), Ok(raw)) = (
+                        pr.try_get::<String, _>("track_id"),
+                        pr.try_get::<String, _>("track_json"),
+                    ) && let Ok(track) = serde_json::from_str::<crate::providers::Track>(&raw)
+                    {
+                        dedup.insert_track(&track);
+                        resolved_from_db.insert(tid);
+                    }
+                }
+            }
+        }
 
-        for track in resolved.into_iter().flatten() {
-            dedup.insert_track(&track);
+        // Bounded fallback for tracks not yet indexed in smart_playlist_track_payloads
+        // (e.g., unit tests or freshly added items before the catalog index runs).
+        let missing_ids: Vec<String> = lookup_ids
+            .into_iter()
+            .filter(|id| !resolved_from_db.contains(id))
+            .take(512)
+            .collect();
+        if !missing_ids.is_empty() {
+            let resolved: Vec<Option<crate::providers::Track>> = stream::iter(missing_ids)
+                .map(|id| async move { self.resolve_track_for_dedup(&id).await })
+                .buffer_unordered(PLAYLIST_LOOKUPS_PER_REQUEST)
+                .collect()
+                .await;
+
+            for track in resolved.into_iter().flatten() {
+                dedup.insert_track(&track);
+            }
         }
         Ok(dedup)
     }
@@ -826,15 +943,23 @@ impl PlaylistService {
             }
         }
 
-        let next_pos_row = sqlx::query(
-            "SELECT COALESCE(MAX(position) + 1, 0) AS next_pos FROM playlist_items WHERE playlist_id = ?;",
+        let count_row = sqlx::query(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(position) + 1, 0) AS next_pos FROM playlist_items WHERE playlist_id = ?;",
         )
         .bind(playlist_id)
         .fetch_one(self.db.inner())
         .await?;
-        let next_pos: i64 = next_pos_row.try_get("next_pos")?;
+        let current_count: i64 = count_row.try_get("cnt")?;
+        if current_count >= 20_000 {
+            return Err(PlaylistError::Validation(String::from(
+                "A playlist can contain at most 20,000 entries.",
+            )));
+        }
+        let next_pos: i64 = count_row.try_get("next_pos")?;
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
+        let mut conn = self.db.inner().acquire().await?;
+        let mut tx = conn.begin().await?;
         sqlx::query(
             r"
             INSERT INTO playlist_items
@@ -850,14 +975,17 @@ impl PlaylistService {
         .bind(library_track_id)
         .bind(&now_iso)
         .bind(&user.id)
-        .execute(self.db.inner())
+        .execute(&mut *tx)
         .await?;
 
-        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?;")
-            .bind(&now_iso)
-            .bind(playlist_id)
-            .execute(self.db.inner())
-            .await?;
+        sqlx::query(
+            "UPDATE playlists SET updated_at = ?, edit_revision = edit_revision + 1 WHERE id = ?;",
+        )
+        .bind(&now_iso)
+        .bind(playlist_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
         Ok(true)
     }
@@ -920,11 +1048,13 @@ impl PlaylistService {
         .await?;
 
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?;")
-            .bind(&now_iso)
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE playlists SET updated_at = ?, edit_revision = edit_revision + 1 WHERE id = ?;",
+        )
+        .bind(&now_iso)
+        .bind(playlist_id)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(true)
@@ -987,11 +1117,13 @@ impl PlaylistService {
             .await?;
         }
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?;")
-            .bind(&now_iso)
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE playlists SET updated_at = ?, edit_revision = edit_revision + 1 WHERE id = ?;",
+        )
+        .bind(&now_iso)
+        .bind(playlist_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         drop(conn);
 
@@ -1060,11 +1192,13 @@ impl PlaylistService {
         }
 
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?;")
-            .bind(&now_iso)
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE playlists SET updated_at = ?, edit_revision = edit_revision + 1 WHERE id = ?;",
+        )
+        .bind(&now_iso)
+        .bind(playlist_id)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         drop(conn);
@@ -1092,9 +1226,9 @@ impl PlaylistService {
         let mut pre_resolved_tracks: HashMap<String, crate::providers::Track> = HashMap::new();
         let mut canonical_dedup: Option<TrackDedup> = None;
         if let PlaylistBatchEdit::Add { ref track_ids } = edit {
+            let batched = self.library.get_primary_sources(track_ids).await?;
             for track_id in track_ids {
-                let source = self.library.get_primary_source(track_id).await?;
-                pre_resolved_sources.insert(track_id.clone(), source);
+                pre_resolved_sources.insert(track_id.clone(), batched.get(track_id).cloned());
             }
             let unique_incoming: Vec<String> = {
                 let mut seen = HashSet::new();
@@ -1212,6 +1346,12 @@ impl PlaylistService {
                 let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
                 for track_id in track_ids {
+                    if next_position >= 20_000 {
+                        tx.rollback().await?;
+                        return Err(PlaylistError::Validation(String::from(
+                            "A playlist can contain at most 20,000 entries.",
+                        )));
+                    }
                     let source = pre_resolved_sources.get(&track_id).cloned().flatten();
                     let conn_id = source
                         .as_ref()
@@ -1255,11 +1395,13 @@ impl PlaylistService {
         }
 
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?;")
-            .bind(&now_iso)
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE playlists SET updated_at = ?, edit_revision = edit_revision + 1 WHERE id = ?;",
+        )
+        .bind(&now_iso)
+        .bind(playlist_id)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         drop(conn);
@@ -1285,7 +1427,7 @@ impl PlaylistService {
         self.artwork
             .set_custom(playlist_id, data, content_type)
             .await?;
-        self.get(playlist_id, user).await
+        self.get_summary(playlist_id, user).await
     }
 
     /// Clears custom artwork for `playlist_id` (`DELETE /api/playlists/:playlistId/artwork`).
@@ -1303,7 +1445,7 @@ impl PlaylistService {
         }
 
         self.artwork.clear_custom(playlist_id).await?;
-        self.get(playlist_id, user).await
+        self.get_summary(playlist_id, user).await
     }
 
     /// Renders custom artwork or the dynamic 2x2 collage for `playlist_id`.

@@ -48,6 +48,9 @@ export default function DownloadsView() {
   const [unknownAllowed, setUnknownAllowed] = useState(false);
   const [tab, setTab] = useState<"tracks" | "albums" | "playlists">("tracks");
   const [filter, setFilter] = useState("");
+  const [visibleTrackLimit, setVisibleTrackLimit] = useState(100);
+  const [visibleJobLimit, setVisibleJobLimit] = useState(50);
+  const [visibleDamagedLimit, setVisibleDamagedLimit] = useState(50);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [legacyCount, setLegacyCount] = useState(0);
   const signature = snapshot.tracks.map((track) => `${track.key}:${track.checksum}:${track.status}`).join("|");
@@ -65,13 +68,19 @@ export default function DownloadsView() {
     let cancelled = false;
     setChecking(true);
     void (async () => {
-      const ids = new Set<string>();
-      const checkReadable = typeof engine.hasReadableTrack === "function"
-        ? (trackId: string) => engine.hasReadableTrack(trackId)
-        : async (trackId: string) => Boolean(await engine.readVerifiedTrack(trackId));
-      for (const track of engine.getSnapshot().tracks) {
-        if (cancelled) return;
-        if (track.status === "verified" && await checkReadable(track.track_id)) ids.add(track.track_id);
+      const verifiedCandidates = engine.getSnapshot().tracks.filter((track) => track.status === "verified");
+      let ids: Set<string>;
+      if (typeof engine.hasReadableTracks === "function") {
+        ids = await engine.hasReadableTracks(verifiedCandidates.map((track) => track.track_id));
+      } else {
+        ids = new Set<string>();
+        const checkReadable = typeof engine.hasReadableTrack === "function"
+          ? (trackId: string) => engine.hasReadableTrack(trackId)
+          : async (trackId: string) => Boolean(await engine.readVerifiedTrack(trackId));
+        for (const track of verifiedCandidates) {
+          if (cancelled) return;
+          if (await checkReadable(track.track_id)) ids.add(track.track_id);
+        }
       }
       if (!cancelled) { setVerified(ids); setChecking(false); }
     })().catch((reason) => { if (!cancelled) { setError(messageOf(reason)); setChecking(false); } });
@@ -193,21 +202,22 @@ export default function DownloadsView() {
     </details>
 
     {snapshot.jobs.length > 0 && <section className="downloads-queue" aria-label="Download queue"><h2>Download queue <span>{snapshot.jobs.length}</span></h2>
-      {snapshot.jobs.map((job) => <article key={job.key}><div><strong>{job.track.title || `Track ${job.track.id}`}</strong>
+      {snapshot.jobs.slice(0, visibleJobLimit).map((job) => <article key={job.key}><div><strong>{job.track.title || `Track ${job.track.id}`}</strong>
         <p>{job.state === "failed" ? "Needs attention" : !online ? "Waiting for connection" : job.automatic && !permitsAutomaticDownload(unknownAllowed) ? "Waiting for Wi-Fi or an unmetered connection" : job.state === "downloading" ? "Downloading" : job.attempts > 0 ? "Reconnecting…" : "Queued"} · {formatStorageSize(job.received)}{job.total ? ` / ${formatStorageSize(job.total)}` : ""}</p>
         {job.state === "failed" && job.error && <p className="downloads-error">{job.error}</p>}
         {job.total != null && <progress value={job.received} max={job.total} aria-label={`Download progress for ${job.track.title || job.track.id}`} />}</div>
         {job.state === "failed" && <button type="button" disabled={busy || !isAuthenticated} onClick={() => { void action(() => engine.enqueueDownload(job.track, job.quality)); }}>Retry</button>}
         <button type="button" disabled={busy} onClick={() => { void action(() => engine.cancelDownload(String(job.track.id))); }}>Cancel</button></article>)}
+      {snapshot.jobs.length > visibleJobLimit && <button type="button" onClick={() => setVisibleJobLimit((current) => current + 50)}>Show more queued ({snapshot.jobs.length - visibleJobLimit} remaining)</button>}
     </section>}
 
     <div className="downloads-toolbar"><div className="downloads-tabs" role="group" aria-label="Download type">
       {(["tracks", "albums", "playlists"] as const).map((type) => <button key={type} type="button" aria-pressed={tab === type} onClick={() => setTab(type)}>{type[0].toUpperCase() + type.slice(1)}</button>)}</div>
-      <input type="search" aria-label="Filter downloads" placeholder="Find saved music" value={filter} onChange={(event) => setFilter(event.target.value)} /></div>
+      <input type="search" aria-label="Filter downloads" placeholder="Find saved music" value={filter} onChange={(event) => { setFilter(event.target.value); setVisibleTrackLimit(100); }} /></div>
     {checking && <p role="status">Verifying audio on this device…</p>}
     {!checking && tab === "tracks" && !shown.length && <div className="downloads-empty"><span aria-hidden="true">↓</span><h2>{filter ? "No matching downloads" : "Take your music with you"}</h2><p>{filter ? "Try another title, artist, or album." : "Choose Download to device from a track menu, or download a whole album or playlist. Verified audio will appear here."}</p></div>}
     {tab === "tracks" && <div className={`downloads-tracks track-list${mobile ? " track-list--mobile" : ""}`} role="table" aria-label="Verified offline tracks">
-      {shown.map((item, index) => <TrackRow key={item.key} song={item.track} index={index} mobile={mobile}
+      {shown.slice(0, visibleTrackLimit).map((item, index) => <TrackRow key={item.key} song={item.track} index={index} mobile={mobile}
         onPlay={() => play(shown, index)} preserveDeleted showImportAction={false}
         action={mobile ? undefined : <>
           {item.processing && <small>{savedAudioLabel(item)}</small>}
@@ -216,6 +226,7 @@ export default function DownloadsView() {
         </>}
         menuAction={mobile ? (close) => <TrackMenuItem icon="removeDownload" label="Remove download" disabled={busy}
           onClick={() => { close(); setConfirmRemove(item.track_id); }} /> : undefined} />)}
+      {shown.length > visibleTrackLimit && <button type="button" onClick={() => setVisibleTrackLimit((current) => current + 100)}>Show more tracks ({shown.length - visibleTrackLimit} remaining)</button>}
     </div>}
     {tab !== "tracks" && <div className="downloads-collections">{collections.filter((collection) => collection.name.toLowerCase().includes(filter.toLowerCase())).map((collection) => {
       const available = collection.trackIds.map((id) => byId.get(id)).filter((item): item is OfflineManifest => Boolean(item));
@@ -231,11 +242,15 @@ export default function DownloadsView() {
           }}>Remove</button>
         </div></article>;
     })}{!collections.length && <p>No saved {tab} yet. Download a collection from its page.</p>}</div>}
-    {snapshot.tracks.some((track) => track.status !== "verified") && <section aria-label="Damaged downloads"><h2>Files needing attention</h2>
-      {snapshot.tracks.filter((track) => track.status !== "verified").map((track) => <article className="downloads-damaged" key={track.key}><span>{track.track.title || track.track_id} · {track.status}</span>
-        <button type="button" disabled={busy || !online || !isAuthenticated} onClick={() => { void action(() => engine.enqueueDownload(track.track, track.quality)); }}>Download again</button>
-        <button type="button" disabled={busy} onClick={() => setConfirmRemove(track.track_id)}>Remove</button></article>)}
-    </section>}
+    {snapshot.tracks.some((track) => track.status !== "verified") && (() => {
+      const damaged = snapshot.tracks.filter((track) => track.status !== "verified");
+      return <section aria-label="Damaged downloads"><h2>Files needing attention</h2>
+        {damaged.slice(0, visibleDamagedLimit).map((track) => <article className="downloads-damaged" key={track.key}><span>{track.track.title || track.track_id} · {track.status}</span>
+          <button type="button" disabled={busy || !online || !isAuthenticated} onClick={() => { void action(() => engine.enqueueDownload(track.track, track.quality)); }}>Download again</button>
+          <button type="button" disabled={busy} onClick={() => setConfirmRemove(track.track_id)}>Remove</button></article>)}
+        {damaged.length > visibleDamagedLimit && <button type="button" onClick={() => setVisibleDamagedLimit((current) => current + 50)}>Show more ({damaged.length - visibleDamagedLimit} remaining)</button>}
+      </section>;
+    })()}
     {confirmRemove && <div className="downloads-confirm" role="alert"><p>Remove this track’s audio from this device?</p><button type="button" disabled={busy} onClick={() => { const id = confirmRemove; setConfirmRemove(null); void action(() => engine.purgeDownloadedTrack(id), "Offline audio removed."); }}>Remove download</button><button type="button" onClick={() => setConfirmRemove(null)}>Keep download</button></div>}
   </main>;
 }

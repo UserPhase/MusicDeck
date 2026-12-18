@@ -24,19 +24,27 @@ restores the visible window without first flashing the top of the collection.
 Explore, search and album/playlist detail pages retain their scroll context too.
 Explicit search links override the remembered query.
 
-Continue Listening includes unfinished albums and playlists with a progress ring
-and a **Resume from Track X - m:ss** action, also available on their detail pages.
-Progress syncs to the account every five seconds during playback and on pause,
-navigation or leaving the app. Other devices refresh on opening/focus and every
-30 seconds while the shelf is visible. Resume restores the bookmarked track and
-fractional timestamp in ordered playback, turning shuffle off; regular Play
-retains its restart behavior. Playlist duplicate occurrences remain distinct
-after reordering; removed bookmarked entries show an error rather than playing
-another copy. Rings indicate position through the track sequence, not total
-listening-time coverage. Accurate resume requires a seekable stream.
+Home's **Jump Back In** prioritizes unfinished albums and playlists, then recent
+playlists and albums associated with recent listened tracks. It deduplicates
+collections and retains individual tracks as a fallback; additional recent
+playlists remain accessible. Artwork, track progress and explicit Resume/Play
+actions help listeners return to their music without autoplay. Cached recent
+history renders while checkpoint and playlist metadata revalidate independently;
+collection tracks load only on explicit playback. Progress syncs to the account
+every five seconds during playback and on pause, navigation or leaving the app.
+Other devices refresh on opening/focus and every 30 seconds while the shelf is
+visible. Resume restores the bookmarked track and fractional timestamp in ordered
+playback, turning shuffle off; regular Play retains normal playback/shuffle
+behavior. Playlist duplicate occurrences remain distinct after reordering;
+removed bookmarked entries or changed revisions show an error rather than
+playing another copy or an incomplete collection. Rings indicate sequence
+position, not total listening-time coverage. Accurate resume requires a seekable
+stream and a local supported player; remote/Cast resume reports a limitation
+rather than starting another audible player. Offline Home retains Downloads and
+the recent-track fallback without fetching online checkpoints.
 
 Finished checkpoints and checkpoints untouched for 30 days are removed
-automatically. Recent-track recommendations remain the fallback when there are no
+automatically. Recent collections and standalone tracks remain the fallback when there are no
 resumable collections. Offline checkpoint failures are shown explicitly; playback
 continues normally, and pausing again retries the save.
 
@@ -155,7 +163,11 @@ a conflict and a Reload playlist action instead of overwriting another edit.
 Unavailable library entries remain in the saved playlist. Batch removal asks
 for confirmation and never deletes library files.
 
-Library → Smart Playlists lets listeners define self-updating collections with
+Library Smart Playlists opens the guided Mix Maker by default: Similar Songs,
+Era and Rediscover, with optional refinements and a playlist size. A fixed
+playlist saves the previewed selection; Keep this mix updated explicitly creates
+a self-updating smart playlist. Advanced Rules is an optional creation path and
+existing complex playlists keep their original editor. It supports self-updating collections with
 nested “all”/“any” conditions over title, artist, album, genre, release year,
 BPM, MusicDeck play/skip counts, favorites and last-played time. The builder
 previews matching counts and sample tracks before saving. Collection membership

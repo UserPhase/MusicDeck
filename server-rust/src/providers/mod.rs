@@ -8,6 +8,7 @@
 //! - `local_sync`: [`LocalUserDataSyncAdapter`] and [`with_local_user_data_sync`].
 //! - `registry`: Thread-safe [`BackendRegistry`] (`ProviderRegistry`) and [`create_provider_registry`].
 
+pub mod circuit_breaker;
 pub mod jellyfin;
 pub mod local_sync;
 pub mod models;

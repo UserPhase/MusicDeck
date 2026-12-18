@@ -237,41 +237,77 @@ impl AnalysisScanService {
             .await
             .map_err(|error| self.storage_error(error))?;
             let recent: HashSet<_> = recent.into_iter().collect();
-            let catalog = CatalogService::new(
-                self.registry.clone(),
-                LibraryService::new(self.db.clone(), None),
-            );
-            let result = tokio::time::timeout(Duration::from_secs(180), catalog.list_tracks())
-                .await
-                .map_err(|_| {
-                    ServerError::ServiceUnavailable("Timed out discovering library tracks".into())
-                })?;
-            if result.degraded && result.items.is_empty() {
-                return Err(ServerError::ServiceUnavailable(
-                    "Could not load tracks from the library providers".into(),
-                ));
-            }
-            let tracks = result
-                .items
-                .into_iter()
-                .map(|track| {
-                    let track = track.item;
-                    let priority = if recent.contains(&track.id) {
-                        0
-                    } else if owned.contains(&track.id) {
-                        1
-                    } else {
-                        2
-                    };
-                    (track.id, track.title, priority)
-                })
-                .collect::<Vec<_>>();
-            (
-                tracks,
-                result
-                    .degraded
-                    .then_some("Some library providers could not be scanned."),
+            let indexed_rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, title FROM smart_playlist_tracks;",
             )
+            .fetch_all(self.db.inner())
+            .await
+            .unwrap_or_default();
+
+            if !indexed_rows.is_empty() {
+                let degraded_flag: i64 = sqlx::query_scalar(
+                    "SELECT degraded FROM smart_playlist_catalog_state WHERE singleton = 1;",
+                )
+                .fetch_optional(self.db.inner())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                let tracks = indexed_rows
+                    .into_iter()
+                    .map(|(track_id, title)| {
+                        let priority = if recent.contains(&track_id) {
+                            0
+                        } else if owned.contains(&track_id) {
+                            1
+                        } else {
+                            2
+                        };
+                        (track_id, title, priority)
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    tracks,
+                    (degraded_flag != 0)
+                        .then_some("Some library providers could not be scanned."),
+                )
+            } else {
+                let catalog = CatalogService::new(
+                    self.registry.clone(),
+                    LibraryService::new(self.db.clone(), None),
+                );
+                let result = tokio::time::timeout(Duration::from_secs(180), catalog.list_tracks())
+                    .await
+                    .map_err(|_| {
+                        ServerError::ServiceUnavailable("Timed out discovering library tracks".into())
+                    })?;
+                if result.degraded && result.items.is_empty() {
+                    return Err(ServerError::ServiceUnavailable(
+                        "Could not load tracks from the library providers".into(),
+                    ));
+                }
+                let tracks = result
+                    .items
+                    .into_iter()
+                    .map(|track| {
+                        let track = track.item;
+                        let priority = if recent.contains(&track.id) {
+                            0
+                        } else if owned.contains(&track.id) {
+                            1
+                        } else {
+                            2
+                        };
+                        (track.id, track.title, priority)
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    tracks,
+                    result
+                        .degraded
+                        .then_some("Some library providers could not be scanned."),
+                )
+            }
         } else {
             (
                 owned
@@ -281,19 +317,31 @@ impl AnalysisScanService {
                 None,
             )
         };
-        for chunk in tracks.chunks(100) {
-            let mut query = QueryBuilder::<Sqlite>::new(format!(
-                "INSERT OR IGNORE INTO {queue} (job_id, track_id, title, priority) "
-            ));
-            query.push_values(chunk, |mut row, (track, title, priority)| {
-                row.push_bind(id)
-                    .push_bind(track)
-                    .push_bind(title)
-                    .push_bind(priority);
-            });
-            query
-                .build()
-                .execute(self.db.inner())
+        // Batch queue inserts in 500-row transactions instead of 10,000 auto-commit transactions.
+        for tx_batch in tracks.chunks(500) {
+            let mut tx = self
+                .db
+                .inner()
+                .begin()
+                .await
+                .map_err(|error| self.storage_error(error))?;
+            for chunk in tx_batch.chunks(100) {
+                let mut query = QueryBuilder::<Sqlite>::new(format!(
+                    "INSERT OR IGNORE INTO {queue} (job_id, track_id, title, priority) "
+                ));
+                query.push_values(chunk, |mut row, (track, title, priority)| {
+                    row.push_bind(id)
+                        .push_bind(track)
+                        .push_bind(title)
+                        .push_bind(priority);
+                });
+                query
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| self.storage_error(error))?;
+            }
+            tx.commit()
                 .await
                 .map_err(|error| self.storage_error(error))?;
         }

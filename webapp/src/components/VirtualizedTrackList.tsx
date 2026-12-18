@@ -147,7 +147,11 @@ function VirtualizedTrackList({
     const chosen = selection?.selectedIds.has(key) ? selection.selectedIds : new Set([key]);
     if (!selection?.selectedIds.has(key)) selection?.select(source);
     const ids: string[] = [];
-    for (let index = 0; index < itemCount; index++) if (chosen.has(keyAt(index))) ids.push(keyAt(index));
+    if (chosen.size === 1 && chosen.has(key)) {
+      ids.push(key);
+    } else {
+      for (let index = 0; index < itemCount; index++) if (chosen.has(keyAt(index))) ids.push(keyAt(index));
+    }
     const label = `${ids.length} ${ids.length === 1 ? "track" : "tracks"}`;
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", label);
@@ -165,7 +169,11 @@ function VirtualizedTrackList({
     const key = keyAt(source);
     const chosen = selection?.selectedIds.has(key) ? selection.selectedIds : new Set([key]);
     const ids: string[] = [];
-    for (let index = 0; index < itemCount; index++) if (chosen.has(keyAt(index))) ids.push(keyAt(index));
+    if (chosen.size === 1 && chosen.has(key)) {
+      ids.push(key);
+    } else {
+      for (let index = 0; index < itemCount; index++) if (chosen.has(keyAt(index))) ids.push(keyAt(index));
+    }
     const label = `${ids.length} ${ids.length === 1 ? "track" : "tracks"}`;
     const pointerId = event.pointerId;
     pointer.current = event.clientY;
@@ -275,9 +283,14 @@ function VirtualizedTrackList({
         const slot = (event.target as HTMLElement).closest<HTMLElement>("[data-slot]");
         if (!slot) return;
         const index = Number(slot.dataset.slot);
-        const ids = selection?.selectedIds.has(keyAt(index)) ? selection.selectedIds : new Set([keyAt(index)]);
+        const key = keyAt(index);
+        const ids = selection?.selectedIds.has(key) ? selection.selectedIds : new Set([key]);
         const positions: number[] = [];
-        for (let offset = 0; offset < itemCount; offset++) if (ids.has(keyAt(offset))) positions.push(offset);
+        if (ids.size === 1 && ids.has(key)) {
+          positions.push(index);
+        } else {
+          for (let offset = 0; offset < itemCount; offset++) if (ids.has(keyAt(offset))) positions.push(offset);
+        }
         const target = event.key === "ArrowUp" ? Math.max(0, positions[0] - 1) : Math.min(itemCount, positions[positions.length - 1] + 2);
         event.preventDefault();
         onReorder([...ids], target);

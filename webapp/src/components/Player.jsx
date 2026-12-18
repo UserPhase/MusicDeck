@@ -15,6 +15,7 @@ import { usePrivacy } from "../context/PrivacyContext";
 
 import AudioQualityBadge from "./player/AudioQualityBadge";
 import DeviceSelectorButton from "./player/DeviceSelectorButton";
+import RemoteVolumeHud from "./RemoteVolumeHud";
 import UniversalTrackContextMenu from "./UniversalTrackContextMenu";
 
 
@@ -549,5 +550,10 @@ function DesktopPlayer({
 
 
 export default function Player({ mobile = false, ...props }) {
-  return mobile ? <MobilePlayer {...props} /> : <DesktopPlayer {...props} />;
+  return (
+    <>
+      <RemoteVolumeHud />
+      {mobile ? <MobilePlayer {...props} /> : <DesktopPlayer {...props} />}
+    </>
+  );
 }

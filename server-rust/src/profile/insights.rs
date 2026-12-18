@@ -393,6 +393,134 @@ impl LibraryInsightsService {
         }
     }
 
+    /// Runs a catalog health audit using shared [`CatalogSnapshots`] instead of uncached upstream walks.
+    pub(crate) async fn health_with_snapshots(
+        &self,
+        snapshots: &crate::catalog::snapshot::CatalogSnapshots,
+    ) -> Value {
+        let (tracks_snap, albums_res, artists_res) = tokio::join!(
+            snapshots.tracks(&self.catalog),
+            snapshots.albums(&self.catalog),
+            snapshots.artists(&self.catalog),
+        );
+        let (albums_items, albums_degraded) = match albums_res {
+            Ok(snap) => (snap.items.as_slice().to_vec(), snap.degraded),
+            Err(_) => (Vec::new(), true),
+        };
+        let (artists_count, artists_degraded) = match artists_res {
+            Ok(snap) => (snap.items.len(), snap.degraded),
+            Err(_) => (0, true),
+        };
+        let issues = audit_catalog(&tracks_snap.items, &albums_items, false);
+        let counts = count_issues(&issues);
+        let capped: Vec<LibraryHealthIssue> = issues.into_iter().take(200).collect();
+
+        json!({
+            "summary": {
+                "albums": albums_items.len(),
+                "tracks": tracks_snap.items.len(),
+                "artists": artists_count,
+                "missingArtwork": counts.missing_artwork,
+                "metadataIssues": counts.metadata_issues,
+                "duplicates": counts.duplicates,
+                "unavailable": counts.unavailable,
+                "incompleteAlbums": counts.incomplete_albums,
+            },
+            "issues": capped,
+            "degraded": tracks_snap.degraded || albums_degraded || artists_degraded,
+        })
+    }
+
+    /// Computes collection statistics using shared [`CatalogSnapshots`] instead of uncached upstream walks.
+    pub(crate) async fn statistics_with_snapshots(
+        &self,
+        user_id: &str,
+        snapshots: &crate::catalog::snapshot::CatalogSnapshots,
+    ) -> Value {
+        let (tracks_snap, albums_res, artists_res, (favs, plays)) = tokio::join!(
+            snapshots.tracks(&self.catalog),
+            snapshots.albums(&self.catalog),
+            snapshots.artists(&self.catalog),
+            self.load_user_annotations(user_id)
+        );
+        let (albums_items, albums_degraded) = match albums_res {
+            Ok(snap) => (Some(snap), false),
+            Err(_) => (None, true),
+        };
+        let (artists_count, artists_degraded) = match artists_res {
+            Ok(snap) => (snap.items.len(), snap.degraded),
+            Err(_) => (0, true),
+        };
+
+        let total_tracks = tracks_snap.items.len();
+        let mut total_duration = 0_u64;
+        let mut played_count = 0_usize;
+        let mut favorite_count = 0_usize;
+        let mut years: BTreeMap<i32, usize> = BTreeMap::new();
+        let mut by_artist: HashMap<String, usize> = HashMap::new();
+
+        if let Some(ref albums_snap) = albums_items {
+            for album in albums_snap.items.iter() {
+                if let Some(year) = album.item.year {
+                    *years.entry(year).or_insert(0) += 1;
+                }
+            }
+        }
+
+        for t in tracks_snap.items.iter() {
+            total_duration += u64::from(t.item.duration_seconds.unwrap_or(0));
+            if plays.contains_key(&t.item.id) {
+                played_count += 1;
+            }
+            if favs.contains(&format!("track:{}", t.item.id)) {
+                favorite_count += 1;
+            }
+            *by_artist.entry(t.item.artist_name.clone()).or_insert(0) += 1;
+        }
+
+        let mut top_artists: Vec<(String, usize)> = by_artist.into_iter().collect();
+        top_artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_artists.truncate(20);
+
+        let artist_dist_map: serde_json::Map<String, Value> = top_artists
+            .into_iter()
+            .map(|(k, v)| (k, json!(v)))
+            .collect();
+
+        let year_dist_map: serde_json::Map<String, Value> = years
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+
+        let played_pct = if total_tracks > 0 {
+            ((played_count as f64 / total_tracks as f64) * 100.0).round() as u32
+        } else {
+            0
+        };
+        let fav_pct = if total_tracks > 0 {
+            ((favorite_count as f64 / total_tracks as f64) * 100.0).round() as u32
+        } else {
+            0
+        };
+
+        let albums_len = albums_items.as_ref().map_or(0, |s| s.items.len());
+        let albums_deg = albums_items.as_ref().is_some_and(|s| s.degraded) || albums_degraded;
+        json!({
+            "totalTracks": total_tracks,
+            "totalAlbums": albums_len,
+            "totalArtists": artists_count,
+            "totalDurationSeconds": total_duration,
+            "playedCount": played_count,
+            "unplayedCount": total_tracks.saturating_sub(played_count),
+            "favoriteCount": favorite_count,
+            "playedPercentage": played_pct,
+            "favoritePercentage": fav_pct,
+            "artistDistribution": Value::Object(artist_dist_map),
+            "yearDistribution": Value::Object(year_dist_map),
+            "degraded": tracks_snap.degraded || albums_deg || artists_degraded,
+        })
+    }
+
     /// Runs a catalog health audit and returns a 200-issue capped summary.
     pub async fn health(&self) -> Value {
         let (tracks_res, albums_res, artists_res) = tokio::join!(

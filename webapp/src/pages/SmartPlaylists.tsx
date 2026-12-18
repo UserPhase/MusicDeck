@@ -61,26 +61,59 @@ export default function SmartPlaylists() {
   async function playMatches() {
     if (!selected || playing) return;
     const version = ++operation.current;
+    const playlistId = selected.id;
     setPlaying(true);
     setError("");
     try {
-      const tracks: SmartTrack[] = [];
+      const INITIAL_BATCH_LIMIT = 500;
+      const MAX_SMART_PLAYBACK_TRACKS = 5000;
       const ids = new Set<string>();
+      const initialTracks: SmartTrack[] = [];
       let offset = 0;
       let total = Infinity;
-      while (offset < total) {
-        const result: SmartPreview = await getSmartPlaylistTracks(selected.id, offset, 500);
+      while (offset < total && initialTracks.length < INITIAL_BATCH_LIMIT) {
+        const page: SmartPreview = await getSmartPlaylistTracks(playlistId, offset, 500);
         if (!alive.current || version !== operation.current) return;
-        if (!result.refreshedAt) throw new Error("The local catalog is still loading. Try again shortly.");
-        if (result.warning) setNotice(result.warning);
-        total = result.total;
-        for (const track of result.tracks) if (!ids.has(track.id)) { tracks.push(track); ids.add(track.id); }
-        if (!result.tracks.length) break;
-        offset += result.tracks.length;
+        if (!page.refreshedAt) throw new Error("The local catalog is still loading. Try again shortly.");
+        if (page.warning) setNotice(page.warning);
+        total = page.total;
+        for (const track of page.tracks) {
+          if (!ids.has(track.id)) {
+            initialTracks.push(track);
+            ids.add(track.id);
+          }
+        }
+        if (!page.tracks.length) break;
+        offset += page.tracks.length;
       }
-      if (!tracks.length) { setNotice("No tracks currently match this playlist."); return; }
+      if (!initialTracks.length) { setNotice("No tracks currently match this playlist."); return; }
       if (!player) throw new Error("The player is unavailable. Reload MusicDeck and try again.");
-      player.playQueue(tracks.map((track) => ({ ...track, tastePlaylistId: selected.id })), 0);
+      // Start playback immediately once the initial batch (up to 500 tracks) is ready.
+      player.playQueue(initialTracks.map((track) => ({ ...track, tastePlaylistId: playlistId })), 0);
+      setPlaying(false);
+
+      const targetTotal = Math.min(total, MAX_SMART_PLAYBACK_TRACKS);
+      if (offset < targetTotal && typeof player.queueTracks === "function") {
+        void (async () => {
+          while (offset < targetTotal) {
+            if (!alive.current || version !== operation.current) return;
+            const page: SmartPreview = await getSmartPlaylistTracks(playlistId, offset, 500);
+            if (!alive.current || version !== operation.current) return;
+            if (!page.tracks.length) break;
+            const nextBatch: SmartTrack[] = [];
+            for (const track of page.tracks) {
+              if (!ids.has(track.id)) {
+                ids.add(track.id);
+                nextBatch.push(track);
+              }
+            }
+            if (nextBatch.length > 0) {
+              player.queueTracks(nextBatch.map((track) => ({ ...track, tastePlaylistId: playlistId })));
+            }
+            offset += page.tracks.length;
+          }
+        })().catch(() => undefined);
+      }
     } catch (failure) {
       if (alive.current && version === operation.current) setError(failure instanceof TypeError
         ? "Can't reach MusicDeck. Your current playback has not been changed."

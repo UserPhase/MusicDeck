@@ -11,6 +11,8 @@ export interface GaplessOptions {
   /** Longer tracks are not decoded (≈ 21 MB per minute of stereo 44.1 kHz float PCM). */
   maxDecodeSeconds: number;
   maxFetchBytes: number;
+  /** Hard decoded Float32 PCM memory ceiling in bytes before falling back to HTMLAudioElement. */
+  maxDecodedPcmBytes?: number;
   /** When the active track is streamed, the next buffer is scheduled this close to the end. */
   scheduleLeadSeconds: number;
   maxFetchRetries: number;
@@ -186,9 +188,15 @@ export class GaplessTransition implements TransitionHandler {
 
     const graph = this.host.graph;
     const hint = typeof next.durationHint === "number" ? next.durationHint : null;
+    const pcmBudget = this.options.maxDecodedPcmBytes;
+    // Estimate decoded Float32 stereo PCM size at the active AudioContext sample rate.
+    const estimatedPcmBytes = graph && hint !== null && hint > 0
+      ? hint * (graph.ctx.sampleRate || 48_000) * 2 * 4
+      : null;
     const decodable = graph !== null &&
       !this.undecodable.has(next.key) &&
-      (hint === null || hint <= this.options.maxDecodeSeconds);
+      (hint === null || hint <= this.options.maxDecodeSeconds) &&
+      (pcmBudget === undefined || estimatedPcmBytes === null || estimatedPcmBytes <= pcmBudget);
     if (!graph || !decodable) {
       this.prepareElement(next);
       return;
@@ -210,7 +218,11 @@ export class GaplessTransition implements TransitionHandler {
       .then((buffer) => {
         if (this.inflight !== inflight) return;
         this.inflight = null;
-        if (buffer.duration > this.options.maxDecodeSeconds) {
+        const decodedPcmBytes = buffer.length * Math.max(1, buffer.numberOfChannels) * 4;
+        if (
+          buffer.duration > this.options.maxDecodeSeconds ||
+          (pcmBudget !== undefined && decodedPcmBytes > pcmBudget)
+        ) {
           this.markUndecodable(next.key);
           this.prepareElementIfStillNext(next);
           return;

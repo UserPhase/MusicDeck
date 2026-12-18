@@ -41,7 +41,9 @@ export default function RecommendationMenuItems({ song, onRequestClose, onComple
           setError("Preference saved. No eligible local tracks are available right now.");
           return;
         }
-        for (const track of tracks) player.addToQueue({ ...track, recommendationGenerated: true });
+        const generated = tracks.map((track) => ({ ...track, recommendationGenerated: true }));
+        if (typeof player.queueTracks === "function") player.queueTracks(generated);
+        else for (const track of generated) player.addToQueue(track);
       }
       if (onComplete) onComplete(action === "more-like-this" ? "Similar tracks added to the queue."
         : action === "hide" ? "Track hidden from recommendations." : "Artist hidden from recommendations.");

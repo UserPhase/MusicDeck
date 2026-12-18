@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{build_catalog_and_resolver, require_db};
 use crate::AppState;
 use crate::auth::AuthenticatedUser;
-use crate::catalog::merge::{TrackRecordingMatcher, title_key};
+use crate::catalog::merge::title_key;
 use crate::catalog::snapshot::{LibraryTrackSort, catalog_revision, library_search_text};
 use crate::catalog::track_dedup::TrackDedup;
 use crate::catalog::{
@@ -471,12 +471,7 @@ pub(super) async fn post_library_matches_handler(
     let (tracks, albums) = tokio::join!(tracks, albums);
     let albums = albums.map_err(|err| ServerError::BadGateway(err.to_string()))?;
 
-    let recordings = TrackRecordingMatcher::new(
-        tracks
-            .iter()
-            .flat_map(|snapshot| snapshot.items.iter())
-            .map(|track| &track.item),
-    );
+    let recordings = tracks.as_ref().map(|snapshot| snapshot.recording_matcher());
     let mut by_album = HashMap::new();
     for album in albums.iter().flat_map(|snapshot| snapshot.items.iter()) {
         if let Some(key) = album_key(&album.item.name, &album.item.artist_name) {
@@ -507,7 +502,7 @@ pub(super) async fn post_library_matches_handler(
                         }),
                         identity: None,
                     };
-                    (recordings.find(&candidate), None)
+                    (recordings.and_then(|m| m.find(&candidate)), None)
                 }
                 MatchKind::Album => {
                     let matched = album_key(&item.title, &item.artist)

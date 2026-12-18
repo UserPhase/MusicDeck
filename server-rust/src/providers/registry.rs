@@ -123,6 +123,14 @@ impl BackendRegistry {
             *guard = next_providers;
         }
     }
+
+    /// Resets transient circuit breakers on all registered providers so an explicit
+    /// admin scan can immediately probe recovered backends.
+    pub fn reset_circuit_breakers(&self) {
+        for entry in self.list() {
+            entry.provider.reset_circuit_breaker();
+        }
+    }
 }
 
 /// Instantiates a single [`MusicBackend`] from `provider_type` (`"navidrome"` or `"jellyfin"`),

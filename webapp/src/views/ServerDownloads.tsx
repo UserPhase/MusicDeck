@@ -78,6 +78,8 @@ function ServerDownloadRow({
 }) {
   const [pending, setPending] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [audioLimit, setAudioLimit] = useState(50);
+  const [errorLimit, setErrorLimit] = useState(50);
   const title = job.requestedTitle || job.files?.[0]?.title || (job.requestedAlbumId ? "Album download" : "Server download");
   const artist = job.requestedArtist || job.files?.[0]?.artist;
   const downloader = job.sourceProvider === "deezer-ytdlp" ? "Deezer / yt-dlp" : job.sourceProvider === "spotdl" ? "spotDL" : undefined;
@@ -113,7 +115,7 @@ function ServerDownloadRow({
       <p>{job.importedCount} {job.importedCount === 1 ? "track" : "tracks"} indexed in the library</p>}
     {audioFiles.length > 0 && <details>
       <summary>Audio formats</summary>
-      <ul>{audioFiles.map((file, index) => <li key={index}>
+      <ul>{audioFiles.slice(0, audioLimit).map((file, index) => <li key={index}>
         {file.title || `Track ${index + 1}`} · {file.audio?.format.toUpperCase()}
         {file.audio?.codec && ` (${file.audio.codec})`}
         {file.audio?.bitrateKbps && ` · ${file.audio.bitrateKbps} kbps`}
@@ -127,6 +129,7 @@ function ServerDownloadRow({
           ` · Source ${[file.audio.source.container?.toUpperCase(), file.audio.source.codec,
             file.audio.source.bitrateKbps && `${file.audio.source.bitrateKbps} kbps`].filter(Boolean).join(" / ")}`}
       </li>)}</ul>
+      {audioFiles.length > audioLimit && <button type="button" onClick={() => setAudioLimit((c) => c + 50)}>Show more ({audioFiles.length - audioLimit} remaining)</button>}
     </details>}
     {job.status === "downloading" && !waiting && <>
       <progress max={100} value={value} aria-label={`${title} download progress`} />
@@ -140,7 +143,8 @@ function ServerDownloadRow({
     {(job.status === "failed" || job.status === "partial") && job.errorMessage && <p className="downloads-error">{job.errorMessage}</p>}
     {Boolean(job.trackErrors?.length) && <details>
       <summary>Track errors ({job.trackErrors?.length})</summary>
-      <ul>{job.trackErrors?.map(({ position, title, message }) => <li key={position}>{title || `Track ${position}`} · {message}</li>)}</ul>
+      <ul>{job.trackErrors?.slice(0, errorLimit).map(({ position, title, message }) => <li key={position}>{title || `Track ${position}`} · {message}</li>)}</ul>
+      {(job.trackErrors?.length ?? 0) > errorLimit && <button type="button" onClick={() => setErrorLimit((c) => c + 50)}>Show more ({(job.trackErrors?.length ?? 0) - errorLimit} remaining)</button>}
     </details>}
     {(active || canRetry || (needsSignInFix && isAdmin)) && <div className="server-download-row-actions">
       {(active || canRetry) && <button type="button" disabled={pending || !online} onClick={updateJob}

@@ -352,6 +352,7 @@ pub mod state {
         /// Dynamic registry of enabled upstream media providers (`Navidrome`, `Jellyfin`).
         pub providers: BackendRegistry,
         catalog_snapshots: Arc<crate::catalog::snapshot::CatalogSnapshots>,
+        personalized_discovery_cache: crate::routes::personalized_discovery::PersonalizedDiscoveryCache,
         playlist_artwork_cache: crate::playlists::artwork::PlaylistArtworkCache,
         /// Zero-copy binary stream header and throughput inspector.
         pub inspector: AudioMetadataInspector,
@@ -636,6 +637,7 @@ pub mod state {
                     sessions: None,
                     providers,
                     catalog_snapshots: Default::default(),
+                    personalized_discovery_cache: Default::default(),
                     playlist_artwork_cache: Default::default(),
                     inspector: AudioMetadataInspector::new(),
                     party_hub: PartyBroadcastHub::new(),
@@ -843,6 +845,12 @@ pub mod state {
 
         pub(crate) fn catalog_snapshots(&self) -> &crate::catalog::snapshot::CatalogSnapshots {
             &self.inner.catalog_snapshots
+        }
+
+        pub(crate) fn personalized_discovery_cache(
+            &self,
+        ) -> &crate::routes::personalized_discovery::PersonalizedDiscoveryCache {
+            &self.inner.personalized_discovery_cache
         }
 
         pub(crate) fn playlist_artwork_cache(&self) -> &crate::playlists::artwork::PlaylistArtworkCache {

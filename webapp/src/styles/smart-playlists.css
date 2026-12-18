@@ -138,3 +138,5 @@
   .mix-save-fields { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { .mix-maker button { transition: none; } }
+.mix-advanced-link { margin: 10px 0; min-height: 36px; border: 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.mix-advanced-link:hover, .mix-advanced-link:focus-visible { color: var(--accent-text); }

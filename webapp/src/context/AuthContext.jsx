@@ -27,6 +27,7 @@ import {
   rememberOfflineProfile,
 } from "../services/storage/offlineIdentity";
 import { clearHomeMetadataCache } from "../services/storage/homeMetadataCache";
+import { clearOfflineLibraryCache } from "../services/storage/offlineLibraryCache";
 import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
 import {
   getDesktopServerUrl,
@@ -282,6 +283,7 @@ export function AuthProvider({
       tasteProfileStore.activate(null);
       saveOfflineProfile(null);
       clearHomeMetadataCache();
+      clearOfflineLibraryCache();
       setOfflineOwner(null);
       setOfflineProfile(null);
       setSession(null);
@@ -327,7 +329,10 @@ export function AuthProvider({
     setOfflineStorageLoading(false);
     playlistCommands.activate(null); tasteProfileStore.activate(null);
     const deactivate = offlineDownloadEngine.activate(null, false);
-    if (previousOwner || status !== "logout-pending") clearHomeMetadataCache(previousOwner);
+    if (previousOwner || status !== "logout-pending") {
+      clearHomeMetadataCache(previousOwner);
+      clearOfflineLibraryCache(previousOwner);
+    }
     await rememberDownloadOwner(null);
     saveOfflineProfile(null);
     await deactivate;

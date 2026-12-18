@@ -26,6 +26,7 @@ use crate::providers::models::{
     ReplayGainMetadata, SearchPagination, SearchResult, StreamResult, Track, TrackArtistCredit,
     format_artwork_url, format_stream_url,
 };
+use crate::providers::circuit_breaker::ProviderCircuitBreaker;
 use crate::providers::traits::{MusicBackend, ProviderError};
 
 /// Control-plane HTTP timeout (`15,000` ms) matching `JELLYFIN_REQUEST_TIMEOUT_MS`.
@@ -47,6 +48,7 @@ pub struct JellyfinClient {
     api_key: String,
     http: reqwest::Client,
     stream_http: reqwest::Client,
+    breaker: std::sync::Arc<ProviderCircuitBreaker>,
 }
 
 /// Alias matching the legacy TypeScript class name `JellyfinBackend`.
@@ -76,6 +78,7 @@ impl JellyfinClient {
             api_key: config.api_key,
             stream_http: http.clone(),
             http,
+            breaker: std::sync::Arc::new(ProviderCircuitBreaker::new()),
         }
     }
 
@@ -106,16 +109,25 @@ impl JellyfinClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Value, ProviderError> {
+        let Some(permit) = self.breaker.try_acquire() else {
+            return Err(ProviderError::Upstream {
+                provider: "Jellyfin",
+                message: String::from("Jellyfin temporarily unavailable (circuit open)"),
+            });
+        };
         let url = self.build_url(path, params)?;
-        let response = self
+        let response = match self
             .http
             .get(url)
             .header(AUTHORIZATION, jellyfin_authorization(&self.api_key))
             .timeout(Duration::from_millis(JELLYFIN_REQUEST_TIMEOUT_MS))
             .send()
             .await
-            .map_err(|err| {
-                if err.is_timeout() {
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                permit.record_failure();
+                return Err(if err.is_timeout() {
                     ProviderError::Timeout {
                         provider: "Jellyfin",
                     }
@@ -124,11 +136,17 @@ impl JellyfinClient {
                         provider: "Jellyfin",
                         message: String::from("Jellyfin connection failed"),
                     }
-                }
-            })?;
+                });
+            }
+        };
 
         let status = response.status();
         if !status.is_success() {
+            if status.is_server_error() {
+                permit.record_failure();
+            } else {
+                permit.record_success();
+            }
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 return Err(ProviderError::Authentication {
                     provider: "Jellyfin",
@@ -145,6 +163,7 @@ impl JellyfinClient {
                 message: format!("Jellyfin returned {}", status.as_u16()),
             });
         }
+        permit.record_success();
 
         response.json::<Value>().await.map_err(|_| ProviderError::Upstream {
             provider: "Jellyfin",
@@ -173,6 +192,10 @@ impl JellyfinClient {
 impl MusicBackend for JellyfinClient {
     fn provider_kind(&self) -> &'static str {
         "jellyfin"
+    }
+
+    fn reset_circuit_breaker(&self) {
+        self.breaker.reset();
     }
 
     async fn list_albums(&self, limit: Option<u32>) -> Result<Vec<Album>, ProviderError> {
@@ -366,7 +389,7 @@ impl MusicBackend for JellyfinClient {
                         (
                             "Fields",
                             String::from(
-                                "Genres,ArtistItems,AlbumArtists,ProductionYear,MediaSources,Path",
+                                "DateCreated,Genres,ArtistItems,AlbumArtists,ProductionYear,MediaSources,Path",
                             ),
                         ),
                     ],
@@ -412,6 +435,32 @@ impl MusicBackend for JellyfinClient {
             .into_iter()
             .filter_map(|id| tracks_by_id.remove(&id))
             .collect())
+    }
+
+    async fn list_recently_added_tracks(
+        &self,
+        limit: usize,
+    ) -> Result<Option<Vec<Track>>, ProviderError> {
+        let fetch_limit = limit.saturating_mul(3).clamp(12, 100);
+        let tracks = self
+            .list_items(
+                &[
+                    ("IncludeItemTypes", String::from("Audio")),
+                    ("Recursive", String::from("true")),
+                    ("SortBy", String::from("DateCreated,SortName")),
+                    ("SortOrder", String::from("Descending")),
+                    ("Limit", fetch_limit.to_string()),
+                    (
+                        "Fields",
+                        String::from(
+                            "DateCreated,Genres,ArtistItems,AlbumArtists,ProductionYear,MediaSources,Path",
+                        ),
+                    ),
+                ],
+                map_jellyfin_track,
+            )
+            .await?;
+        Ok(Some(tracks))
     }
 
     async fn get_track(&self, track_id: &str) -> Result<Option<Track>, ProviderError> {
@@ -925,7 +974,10 @@ pub fn map_jellyfin_track(item: &Value) -> Track {
         bpm: item.get("Bpm").and_then(Value::as_f64).filter(|f| f.is_finite()),
         play_count: None,
         last_played_at: None,
-        added_at: None,
+        added_at: item
+            .get("DateCreated")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         track_number: item
             .get("IndexNumber")
             .and_then(Value::as_u64)

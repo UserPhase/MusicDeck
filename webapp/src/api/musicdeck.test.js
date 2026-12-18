@@ -732,4 +732,16 @@ test("recently played reads and writes through MusicDeck endpoints", async () =>
       method: "POST",
     })
   );
+
+  global.fetch.mockResolvedValueOnce({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ tracks: [] }),
+  });
+  await expect(getRecentlyPlayed({ tasteOnly: true, limit: 6 })).resolves.toEqual([]);
+  expect(global.fetch).toHaveBeenNthCalledWith(
+    3,
+    "/api/recently-played?tasteOnly=1&limit=6",
+    expect.objectContaining({ credentials: "include" })
+  );
 });

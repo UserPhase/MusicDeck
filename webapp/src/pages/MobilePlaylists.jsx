@@ -6,9 +6,11 @@ import { deletePlaylist, getPlaylist, getRecentlyPlayedPlaylists } from "../api/
 import LibraryBrowseControls from "../components/LibraryBrowseControls";
 import PlaylistCover, { LikedSongsCover } from "../components/PlaylistCover";
 import { CollectionOfflineBadge } from "../components/OfflineAvailabilityBadge";
+import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 import TrackPlaybackIndicator from "../components/TrackPlaybackIndicator";
 import FloatingPanel from "../components/ui/FloatingPanel";
 import PlaylistTrashDialog from "../components/playlists/PlaylistTrashDialog";
+import { useCollectionDownloadStatus } from "../hooks/useOfflineDownloadStatus";
 import { useViewStateValue } from "../hooks/useViewStateStore";
 import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
 import { useBackOverlay } from "../services/backOverlayStack";
@@ -18,10 +20,10 @@ const sorts = { custom: "Custom order", recent: "Recently played", az: "Alphabet
 const compareNames = new Intl.Collator(undefined, { sensitivity: "base", numeric: true }).compare;
 const likedSongs = { id: "liked-songs", name: "Liked Songs", kind: "liked" };
 
-function usePlaylistRanks(sort) {
+function usePlaylistRanks(sort, offlineMode) {
   const [order, setOrder] = useState(null);
   useEffect(() => {
-    if (sort !== "custom" && sort !== "recent") return undefined;
+    if (offlineMode || (sort !== "custom" && sort !== "recent")) return undefined;
     let pending;
     async function load() {
       pending?.abort();
@@ -46,7 +48,7 @@ function usePlaylistRanks(sort) {
       pending?.abort();
       for (const event of events) window.removeEventListener(event, load);
     };
-  }, [sort]);
+  }, [offlineMode, sort]);
   return order?.sort === sort ? order : null;
 }
 
@@ -56,17 +58,23 @@ function PlaylistRowCover({ item }) {
   return <div className="mobile-playlist-cover" aria-hidden="true"><PlaylistCover playlist={item} size={112} /></div>;
 }
 
-function PlaylistRow({ item, active, isPlaying, busy, onQueue, onDelete }) {
+function PlaylistRow({ item, active, isPlaying, busy, offlineMode, onQueue, onDelete }) {
   const nameId = useId();
   const subtitleId = useId();
   const trigger = useRef(null);
   const [open, setOpen] = useState(false);
   const regular = item.kind === "regular";
   const hasMenu = regular || item.kind === "liked";
-  const canManage = regular && item.permissions?.canManage === true;
+  const canManage = regular && !offlineMode && item.permissions?.canManage === true;
+  const offlineStatus = useCollectionDownloadStatus(
+    regular ? "playlist" : "favorites",
+    regular ? item.id : item.kind === "liked" ? "favorites" : undefined,
+    item.songCount,
+  );
+  const offlineUnavailable = offlineMode && (item.kind === "smart" || offlineStatus.downloaded === 0);
   const id = encodeURIComponent(item.id);
   const href = item.kind === "liked" ? "/liked" : `/${regular ? "playlist" : "smart-playlist"}/${id}`;
-  const count = item.songCount ?? 0;
+  const count = item.kind === "liked" ? Math.max(item.songCount ?? 0, offlineStatus.downloaded) : (item.songCount ?? 0);
   const subtitle = item.kind === "smart" ? "Smart playlist" :
     `${item.kind === "liked" ? "Pinned \u00b7 " : ""}${count} ${count === 1 ? "song" : "songs"}`;
   function run(action) {
@@ -75,7 +83,10 @@ function PlaylistRow({ item, active, isPlaying, busy, onQueue, onDelete }) {
     action(item);
   }
 
-  return <li className={`mobile-playlist-row${active ? " is-current" : ""}`}>
+  return <li
+    className={`mobile-playlist-row${active ? " is-current" : ""}${offlineUnavailable ? " is-offline-unavailable" : ""}`}
+    data-offline-unavailable={offlineUnavailable ? "true" : undefined}
+  >
     <Link className="mobile-playlist-link" to={href} aria-labelledby={nameId} aria-describedby={subtitleId}>
       <PlaylistRowCover item={item} />
       <span className="mobile-playlist-info">
@@ -106,7 +117,9 @@ function PlaylistRow({ item, active, isPlaying, busy, onQueue, onDelete }) {
   </li>;
 }
 
-export default function MobilePlaylists({ playlists, loading, error, smart, player }) {
+export default function MobilePlaylists({ playlists, loading, error, smart, player, offlineMode: offlineModeProp }) {
+  const detectedOfflineMode = useIsOfflineMode();
+  const offlineMode = offlineModeProp ?? detectedOfflineMode;
   const [query, setQuery] = useState("");
   const [savedSort, setSort] = useViewStateValue("/library/playlists", "sortBy", "az");
   const sort = Object.hasOwn(sorts, savedSort) ? savedSort : "az";
@@ -119,7 +132,7 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
   const [trashError, setTrashError] = useState("");
   const confirmTitleId = useId();
   const trashButtonRef = useRef(null);
-  const order = usePlaylistRanks(sort);
+  const order = usePlaylistRanks(sort, offlineMode);
 
   useBackOverlay(Boolean(pendingDelete), () => {
     if (busy) return false;
@@ -245,10 +258,10 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
     {/* eslint-disable-next-line jsx-a11y/no-redundant-roles -- Keep the list exposed in Safari with list markers hidden. */}
     <ul className="mobile-playlist-list" role="list" aria-label="Library playlists">
       <PlaylistRow item={{ ...likedSongs, songCount: player?.likedSongIds?.size ?? 0 }} active={likedActive}
-        isPlaying={player?.isPlaying} busy={busy} onQueue={queuePlaylist} />
+        isPlaying={player?.isPlaying} busy={busy} offlineMode={offlineMode} onQueue={queuePlaylist} />
       {visible.map((item) => <PlaylistRow key={`${item.kind}:${item.id}`} item={item}
         active={Boolean(playlistId && String(playlistId) === String(item.id))} isPlaying={player?.isPlaying}
-        busy={busy} onQueue={queuePlaylist} onDelete={requestRemovePlaylist} />)}
+        busy={busy} offlineMode={offlineMode} onQueue={queuePlaylist} onDelete={requestRemovePlaylist} />)}
       <li className="mobile-playlist-row mobile-playlist-row--create">
         <button type="button" className="mobile-playlist-create-row" onClick={openPlaylistCreator}>
           <span className="mobile-playlist-cover mobile-playlist-cover--create" aria-hidden="true">

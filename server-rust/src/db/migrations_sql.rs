@@ -139,4 +139,5 @@ pub const RAW_MIGRATIONS: &[(u32, &str, Option<&str>)] = &[
         ORDER BY j.updated_at DESC;
         DROP INDEX acquisition_library_files_migration_job_path;
     ")),
+    (56, "scalability-indexes-and-playlist-revision-batching", Some("\n      -- Drop per-row playlist_items revision triggers (replaced by one explicit revision\n      -- bump per transaction in PlaylistService / PlaylistOrganizationService / AcquisitionRepository).\n      DROP TRIGGER IF EXISTS playlist_insert_revision;\n      DROP TRIGGER IF EXISTS playlist_update_revision;\n      DROP TRIGGER IF EXISTS playlist_remove_revision;\n\n      -- Secondary indexes for 1M-track smart playlist genre & era filtering.\n      CREATE INDEX IF NOT EXISTS idx_smart_playlist_genres_genre_track\n        ON smart_playlist_genres(genre COLLATE NOCASE, track_id);\n      CREATE INDEX IF NOT EXISTS idx_smart_playlist_tracks_era\n        ON smart_playlist_tracks(COALESCE(original_year, year), id);\n    ")),
 ];

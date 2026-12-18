@@ -20,6 +20,37 @@ test("starts with three guided ideas instead of a rules editor", () => {
   expect(screen.queryByRole("button", { name: /Nested group/ })).not.toBeInTheDocument();
 });
 
+test("advanced rules are an explicit opt-in and save a dynamic smart playlist", async () => {
+  const onSaved = jest.fn();
+  render(<SmartPlaylistBuilder onSaved={onSaved} />);
+  fireEvent.click(screen.getByRole("button", { name: "Advanced rules" }));
+  change("Playlist name", "Advanced collection");
+  change("Value 1.1", "Jazz");
+  fireEvent.click(screen.getByRole("button", { name: "Add group to 1" }));
+  change("Match 1.2", "OR");
+  change("Field 1.2.1", "bpm");
+  change("Value 1.2.1", "120");
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Create smart playlist" }));
+  await flushReactUpdates();
+  expect(createSmartPlaylist).toHaveBeenCalledWith(expect.objectContaining({ name: "Advanced collection", rules: expect.objectContaining({ operator: "AND" }) }));
+  expect(saveMixPlaylist).not.toHaveBeenCalled();
+  expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ id: "smart_mix" }), "smart");
+});
+
+test("returning to the guided creator protects an unsaved advanced rules draft", () => {
+  render(<SmartPlaylistBuilder />);
+  fireEvent.click(screen.getByRole("button", { name: "Advanced rules" }));
+  change("Playlist name", "My draft");
+  fireEvent.click(screen.getByRole("button", { name: "Back to Mix Maker" }));
+  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+  expect(screen.getByLabelText("Playlist name")).toHaveValue("My draft");
+  fireEvent.click(screen.getByRole("button", { name: "Back to Mix Maker" }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard draft and return" }));
+  expect(screen.getByRole("button", { name: /An era/ })).toBeInTheDocument();
+  expect(createSmartPlaylist).not.toHaveBeenCalled();
+});
+
 test("the 80s preset previews an inclusive year range and saves a fixed regular playlist by default", async () => {
   const onSaved = jest.fn(); render(<SmartPlaylistBuilder onSaved={onSaved} />); era(); await tick();
   expect(previewSmartPlaylist).toHaveBeenCalledWith({ operator: "AND", rules: [

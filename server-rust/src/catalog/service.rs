@@ -392,9 +392,8 @@ impl CatalogService {
             match result {
                 Ok(albums) => {
                     successes += 1;
-                    for album in albums {
-                        items.push(self.stamp_album(album, &entry.connection_id).await?);
-                    }
+                    self.stamp_provider_albums(&entry.connection_id, albums, &mut items)
+                        .await?;
                 }
                 Err(err) => {
                     failures += 1;
@@ -437,9 +436,8 @@ impl CatalogService {
             match result {
                 Ok(artists) => {
                     successes += 1;
-                    for artist in artists {
-                        items.push(self.stamp_artist(artist, &entry.connection_id).await?);
-                    }
+                    self.stamp_provider_artists(&entry.connection_id, artists, &mut items)
+                        .await?;
                 }
                 Err(err) => {
                     failures += 1;
@@ -589,6 +587,362 @@ impl CatalogService {
         self.list_provider_tracks(false).await.0
     }
 
+    async fn bulk_ensure_identities(
+        &self,
+        connection_id: &str,
+        identities: &mut ProviderIdentities,
+        item_type: LibraryItemType,
+        provider_ids: impl IntoIterator<Item = &str>,
+    ) -> bool {
+        let known = identities.entry(item_type).or_default();
+        let mut seen = HashSet::new();
+        let missing: Vec<&str> = provider_ids
+            .into_iter()
+            .filter(|id| !known.contains_key(*id) && seen.insert(*id))
+            .collect();
+        if missing.is_empty() {
+            return false;
+        }
+        match self
+            .library
+            .ensure_item_ids(item_type, connection_id, &missing)
+            .await
+        {
+            Ok(registered) => {
+                known.extend(registered);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    connection_id = %connection_id,
+                    item_type = item_type.as_str(),
+                    %error,
+                    "Bulk catalog identity registration failed; retrying individual identities"
+                );
+                false
+            }
+        }
+    }
+
+    async fn stamp_provider_albums(
+        &self,
+        connection_id: &str,
+        albums: Vec<Album>,
+        items: &mut Vec<Available<Album>>,
+    ) -> Result<(), ProviderError> {
+        if albums.is_empty() {
+            return Ok(());
+        }
+        let (identities, sources) = tokio::join!(
+            self.library.provider_identities(connection_id),
+            self.library
+                .provider_item_sources(LibraryItemType::Album, connection_id),
+        );
+        let mut identities = identities.ok();
+        let mut sources = sources.ok();
+        if let Some(identities) = identities.as_mut() {
+            let registered_albums = self
+                .bulk_ensure_identities(
+                    connection_id,
+                    identities,
+                    LibraryItemType::Album,
+                    albums.iter().map(|album| album.provider_id.as_str()),
+                )
+                .await;
+            let _ = self
+                .bulk_ensure_identities(
+                    connection_id,
+                    identities,
+                    LibraryItemType::Artist,
+                    albums
+                        .iter()
+                        .filter_map(|album| album.artist_id.as_deref()),
+                )
+                .await;
+            let _ = self
+                .bulk_ensure_identities(
+                    connection_id,
+                    identities,
+                    LibraryItemType::Artwork,
+                    albums
+                        .iter()
+                        .filter_map(|album| album.artwork_id.as_deref()),
+                )
+                .await;
+            if registered_albums {
+                sources = self
+                    .library
+                    .provider_item_sources(LibraryItemType::Album, connection_id)
+                    .await
+                    .ok();
+            }
+        }
+
+        items.reserve(albums.len());
+        for mut album in albums {
+            let md_id = match self
+                .resolve_track_identity(
+                    LibraryItemType::Album,
+                    &album.provider_id,
+                    connection_id,
+                    true,
+                    identities.as_mut(),
+                )
+                .await?
+            {
+                Some(id) => id,
+                None => {
+                    return Err(ProviderError::Configuration(
+                        "Album identity is missing".into(),
+                    ));
+                }
+            };
+            if let Some(ref artist_id) = album.artist_id {
+                album.artist_id = self
+                    .resolve_track_identity(
+                        LibraryItemType::Artist,
+                        artist_id,
+                        connection_id,
+                        true,
+                        identities.as_mut(),
+                    )
+                    .await?;
+            }
+            if let Some(ref art_id) = album.artwork_id {
+                let md_art = self
+                    .resolve_track_identity(
+                        LibraryItemType::Artwork,
+                        art_id,
+                        connection_id,
+                        true,
+                        identities.as_mut(),
+                    )
+                    .await?;
+                album.artwork_url = format_artwork_url(md_art.as_deref());
+                album.artwork_id = md_art;
+            }
+            album.id = md_id.clone();
+            let (availability, item_sources) =
+                if let Some(item_sources) = sources.as_ref().and_then(|map| map.get(&md_id)) {
+                    self.availability_for_sources(item_sources, connection_id)
+                } else {
+                    self.availability_for_item(&md_id, connection_id).await
+                };
+            items.push(Available {
+                item: album,
+                availability,
+                sources: item_sources,
+            });
+        }
+        Ok(())
+    }
+
+    async fn stamp_provider_artists(
+        &self,
+        connection_id: &str,
+        artists: Vec<Artist>,
+        items: &mut Vec<Available<Artist>>,
+    ) -> Result<(), ProviderError> {
+        if artists.is_empty() {
+            return Ok(());
+        }
+        let (identities, sources) = tokio::join!(
+            self.library.provider_identities(connection_id),
+            self.library
+                .provider_item_sources(LibraryItemType::Artist, connection_id),
+        );
+        let mut identities = identities.ok();
+        let mut sources = sources.ok();
+        if let Some(identities) = identities.as_mut() {
+            let registered_artists = self
+                .bulk_ensure_identities(
+                    connection_id,
+                    identities,
+                    LibraryItemType::Artist,
+                    artists.iter().map(|artist| artist.provider_id.as_str()),
+                )
+                .await;
+            let _ = self
+                .bulk_ensure_identities(
+                    connection_id,
+                    identities,
+                    LibraryItemType::Artwork,
+                    artists
+                        .iter()
+                        .filter_map(|artist| artist.artwork_id.as_deref()),
+                )
+                .await;
+            if registered_artists {
+                sources = self
+                    .library
+                    .provider_item_sources(LibraryItemType::Artist, connection_id)
+                    .await
+                    .ok();
+            }
+        }
+
+        items.reserve(artists.len());
+        for mut artist in artists {
+            let md_id = match self
+                .resolve_track_identity(
+                    LibraryItemType::Artist,
+                    &artist.provider_id,
+                    connection_id,
+                    true,
+                    identities.as_mut(),
+                )
+                .await?
+            {
+                Some(id) => id,
+                None => {
+                    return Err(ProviderError::Configuration(
+                        "Artist identity is missing".into(),
+                    ));
+                }
+            };
+            if let Some(ref art_id) = artist.artwork_id {
+                let md_art = self
+                    .resolve_track_identity(
+                        LibraryItemType::Artwork,
+                        art_id,
+                        connection_id,
+                        true,
+                        identities.as_mut(),
+                    )
+                    .await?;
+                artist.artwork_url = format_artwork_url(md_art.as_deref());
+                artist.artwork_id = md_art;
+            }
+            artist.id = md_id.clone();
+            let (availability, item_sources) =
+                if let Some(item_sources) = sources.as_ref().and_then(|map| map.get(&md_id)) {
+                    self.availability_for_sources(item_sources, connection_id)
+                } else {
+                    self.availability_for_item(&md_id, connection_id).await
+                };
+            items.push(Available {
+                item: artist,
+                availability,
+                sources: item_sources,
+            });
+        }
+        Ok(())
+    }
+
+    async fn stamp_provider_tracks(
+        &self,
+        connection_id: &str,
+        tracks: Vec<Track>,
+        register_missing: bool,
+        items: &mut Vec<Available<Track>>,
+    ) -> usize {
+        if tracks.is_empty() {
+            return 0;
+        }
+        let mut failures = 0usize;
+        let (identities, sources) = tokio::join!(
+            self.library.provider_identities(connection_id),
+            self.library.provider_track_sources(connection_id),
+        );
+        let mut identities = identities.ok();
+        let mut sources = sources.ok();
+        if register_missing && let Some(identities) = identities.as_mut() {
+            let known = identities.entry(LibraryItemType::Track).or_default();
+            let mut seen = HashSet::new();
+            let missing: Vec<_> = tracks
+                .iter()
+                .map(|track| track.provider_id.as_str())
+                .filter(|id| !known.contains_key(*id) && seen.insert(*id))
+                .collect();
+            if !missing.is_empty() {
+                match self.library.ensure_track_ids(connection_id, &missing).await {
+                    Ok(registered) => {
+                        known.extend(registered);
+                        sources = self.library.provider_track_sources(connection_id).await.ok();
+                    }
+                    Err(error) => tracing::warn!(
+                        connection_id = %connection_id,
+                        %error,
+                        "Bulk track registration failed; retrying individual identities"
+                    ),
+                }
+            }
+        }
+        for track in tracks {
+            let mapped_id = identities
+                .as_ref()
+                .and_then(|ids| ids.get(&LibraryItemType::Track))
+                .and_then(|ids| ids.get(&track.provider_id))
+                .cloned();
+            let mapped = mapped_id.as_deref().and_then(|id| {
+                sources
+                    .as_ref()?
+                    .get(id)
+                    .map(|sources| (id, sources.as_slice()))
+            });
+            match self
+                .resolve_track_ids(
+                    track,
+                    connection_id,
+                    register_missing,
+                    mapped,
+                    identities.as_mut(),
+                )
+                .await
+            {
+                Ok(Some(stamped)) => items.push(stamped),
+                Ok(None) => {}
+                Err(_) => failures += 1,
+            }
+        }
+        failures
+    }
+
+    /// Fetches recently added tracks directly from providers that support a fast newest query.
+    ///
+    /// Returns `None` if any enabled provider lacks a native newest-tracks query so the caller
+    /// can fall back to the full catalog snapshot.
+    pub async fn list_recently_added_tracks(
+        &self,
+        limit: usize,
+    ) -> Option<CatalogListResult<Track>> {
+        let providers = self.registry.list();
+        let enabled: Vec<_> = providers.into_iter().filter(|entry| entry.enabled).collect();
+        if enabled.is_empty() {
+            return None;
+        }
+
+        let responses = ordered_provider_requests(enabled, |entry| async move {
+            let result = entry.provider.list_recently_added_tracks(limit).await;
+            (entry, result)
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+        if responses.iter().any(|(_, result)| matches!(result, Ok(None))) {
+            return None;
+        }
+
+        let mut items = Vec::new();
+        let mut failures = 0usize;
+        for (entry, result) in responses {
+            match result {
+                Ok(Some(tracks)) => {
+                    failures += self
+                        .stamp_provider_tracks(&entry.connection_id, tracks, true, &mut items)
+                        .await;
+                }
+                Ok(None) => return None,
+                Err(_) => failures += 1,
+            }
+        }
+
+        Some(CatalogListResult {
+            items,
+            degraded: failures > 0,
+        })
+    }
+
     async fn list_provider_tracks(&self, register_missing: bool) -> (CatalogListResult<Track>, bool) {
         let providers = self.registry.list();
         let mut items = Vec::new();
@@ -603,45 +957,9 @@ impl CatalogService {
         for (entry, result) in responses {
             match result {
                 Ok(tracks) => {
-                    if tracks.is_empty() { continue; }
-                    let (identities, sources) = tokio::join!(
-                        self.library.provider_identities(&entry.connection_id),
-                        self.library.provider_track_sources(&entry.connection_id),
-                    );
-                    let mut identities = identities.ok();
-                    let mut sources = sources.ok();
-                    if register_missing && let Some(identities) = identities.as_mut() {
-                        let known = identities.entry(LibraryItemType::Track).or_default();
-                        let mut seen = HashSet::new();
-                        let missing: Vec<_> = tracks.iter()
-                            .map(|track| track.provider_id.as_str())
-                            .filter(|id| !known.contains_key(*id) && seen.insert(*id))
-                            .collect();
-                        if !missing.is_empty() {
-                            match self.library.ensure_track_ids(&entry.connection_id, &missing).await {
-                                Ok(registered) => {
-                                    known.extend(registered);
-                                    sources = self.library.provider_track_sources(&entry.connection_id).await.ok();
-                                }
-                                Err(error) => tracing::warn!(connection_id = %entry.connection_id, %error, "Bulk track registration failed; retrying individual identities"),
-                            }
-                        }
-                    }
-                    for track in tracks {
-                        let mapped_id = identities.as_ref().and_then(|ids| ids.get(&LibraryItemType::Track))
-                            .and_then(|ids| ids.get(&track.provider_id)).cloned();
-                        let mapped = mapped_id.as_deref().and_then(|id| {
-                            sources.as_ref()?.get(id).map(|sources| (id, sources.as_slice()))
-                        });
-                        match self
-                            .resolve_track_ids(track, &entry.connection_id, register_missing, mapped, identities.as_mut())
-                            .await
-                        {
-                            Ok(Some(stamped)) => items.push(stamped),
-                            Ok(None) => {}
-                            Err(_) => failures += 1,
-                        }
-                    }
+                    failures += self
+                        .stamp_provider_tracks(&entry.connection_id, tracks, register_missing, &mut items)
+                        .await;
                 }
                 Err(_) => {
                     failures += 1;
@@ -667,6 +985,43 @@ impl CatalogService {
     pub(crate) async fn tracks_for_indexing(&self) -> Option<CatalogListResult<Track>> {
         let (tracks, all_providers_failed) = self.list_provider_tracks(true).await;
         (!all_providers_failed).then_some(tracks)
+    }
+
+    /// Fetches up to `limit` random tracks directly from providers' native random endpoints,
+    /// avoiding a full catalog snapshot when providers support random selection.
+    pub async fn list_random_tracks(&self, limit: usize) -> Option<CatalogListResult<Track>> {
+        let providers = self.registry.list();
+        let enabled: Vec<_> = providers.into_iter().filter(|entry| entry.enabled).collect();
+        if enabled.is_empty() {
+            return None;
+        }
+        let per_provider = u32::try_from(limit.clamp(1, 100)).unwrap_or(20);
+        let responses = ordered_provider_requests(enabled, |entry| async move {
+            let result = entry.provider.get_random_tracks(per_provider).await;
+            (entry, result)
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+        let mut items = Vec::new();
+        let mut failures = 0usize;
+        for (entry, result) in responses {
+            match result {
+                Ok(tracks) => {
+                    failures += self
+                        .stamp_provider_tracks(&entry.connection_id, tracks, true, &mut items)
+                        .await;
+                }
+                Err(_) => failures += 1,
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        Some(CatalogListResult {
+            items,
+            degraded: failures > 0,
+        })
     }
 
     /// Fetches a single stamped [`Track`] by its MusicDeck ID (`md_...`).

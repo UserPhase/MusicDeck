@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 
 import { DiscoveryArtistCard, DiscoveryAlbumCard } from "../components/DiscoveryCards";
 import DiscoveryTrackList, { MOBILE_DISCOVERY_TRACK_LIMIT } from "../components/DiscoveryTrackList";
+import JumpBackIn from "../components/JumpBackIn";
 import LightHero from "../components/Layout/LightHero";
 import PlaylistCover from "../components/PlaylistCover";
 import ShelfCarousel from "../components/ui/ShelfCarousel";
@@ -21,7 +22,7 @@ import { usePlayer } from "../context/PlayerContext";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
 import { rememberedDownloadOwnerSync } from "../services/storage/offlineIdentity";
 import { readHomeMetadataCache, writeHomeMetadataCache } from "../services/storage/homeMetadataCache";
-import { startVisualPolling } from "../services/visualActivity";
+import { getVisualActivity, startVisualPolling } from "../services/visualActivity";
 import { toUnifiedTrack } from "../types/track";
 import { toAlbumRouteIdFromApiId, toTrackAlbumRouteId } from "../utils/idResolver";
 import { uniqueTracks } from "../utils/uniqueTracks";
@@ -36,8 +37,15 @@ function displayName(profile) {
   return profile?.displayName || profile?.username || "there";
 }
 
-function recommendationItems(result) {
-  return uniqueTracks((result?.sections || []).flatMap((section) => section.items || []), TRACK_LIMIT);
+function recommendationSectionItems(result, sectionId, limit = null) {
+  const sections = result?.sections || [];
+  const matched = sections.find((section) => section?.id === sectionId);
+  const items = matched
+    ? (matched.items || [])
+    : sections.some((section) => section?.id === "discover" || section?.id === "forgotten-favorites")
+      ? []
+      : sections.flatMap((section) => section?.items || []);
+  return limit == null ? items : uniqueTracks(items, limit);
 }
 
 function uniqueShelf(items) {
@@ -79,8 +87,9 @@ function toOfflinePlayableTrack(manifest) {
 }
 
 function initialShelfState(offlineMode, cachedItems) {
-  if (!offlineMode) return { items: [], loading: true, error: null };
-  return { items: Array.isArray(cachedItems) ? cachedItems : [], loading: false, error: null };
+  const items = Array.isArray(cachedItems) ? cachedItems : [];
+  if (offlineMode || items.length) return { items, loading: false, error: null };
+  return { items: [], loading: true, error: null };
 }
 
 function SectionHeader({ id, title, to, action = "See all" }) {
@@ -162,13 +171,18 @@ function RecentPlaylistCard({ playlist, offlineMode }) {
   );
 }
 
-function RecentlyPlayedPlaylists({ owner, offlineMode }) {
+function useRecentlyPlayedPlaylists(owner, offlineMode) {
   const [playlists, setPlaylists] = useState(() => (
-    offlineMode ? (readHomeMetadataCache(owner)?.recentPlaylists ?? []) : []
+    readHomeMetadataCache(owner)?.recentPlaylists ?? []
   ));
+  const [loading, setLoading] = useState(Boolean(owner && !offlineMode));
+  const [error, setError] = useState(null);
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
-    if (offlineMode) {
+    if (offlineMode || !owner) {
+      setLoading(false);
+      setError(null);
       const cached = readHomeMetadataCache(owner)?.recentPlaylists;
       if (Array.isArray(cached) && cached.length) {
         setPlaylists((current) => (current.length ? current : cached));
@@ -178,16 +192,22 @@ function RecentlyPlayedPlaylists({ owner, offlineMode }) {
 
     let pending;
     function load() {
+      if (!getVisualActivity()) return;
       pending?.abort();
       const controller = new AbortController();
       pending = controller;
+      setLoading(true);
+      setError(null);
       getRecentlyPlayedPlaylists(controller.signal).then((items) => {
         if (!controller.signal.aborted) {
           setPlaylists(items);
           writeHomeMetadataCache(owner, { recentPlaylists: items });
+          setLoading(false);
         }
       }).catch(() => {
         if (!controller.signal.aborted) {
+          setLoading(false);
+          setError("Could not load recently played playlists.");
           setPlaylists((current) => {
             if (current.length) return current;
             const cached = readHomeMetadataCache(owner)?.recentPlaylists;
@@ -205,20 +225,8 @@ function RecentlyPlayedPlaylists({ owner, offlineMode }) {
       pending?.abort();
       events.forEach((event) => window.removeEventListener(event, load));
     };
-  }, [owner, offlineMode]);
-
-  if (!playlists.length) return null;
-
-  return (
-    <section className="home-section" aria-labelledby="recent-playlists-title">
-      <SectionHeader id="recent-playlists-title" title="Recently Played Playlists" />
-      <ShelfCarousel as="ul" className="explore-album-row home-playlist-row" label="Recently Played Playlists" artworkSelector=".home-playlist-cover">
-        {playlists.map((playlist) => (
-          <RecentPlaylistCard key={playlist.id} playlist={playlist} offlineMode={offlineMode} />
-        ))}
-      </ShelfCarousel>
-    </section>
-  );
+  }, [owner, offlineMode, revision]);
+  return { playlists, loading, error, retry: () => setRevision(value => value + 1) };
 }
 
 function OfflineReadyShelf({ mobile, soundcloud, playSong, playQueue }) {
@@ -389,16 +397,18 @@ function Home({ soundcloud = false }) {
 }
 
 function HomeContent({ auth, activeOwner, soundcloud }) {
-  const { playSong, playQueue, recentlyPlayed, recentHistoryLoading, currentSong, isPlaying, togglePlay } = usePlayer();
+  const player = usePlayer();
+  const { playSong, playQueue, currentSong, isPlaying, togglePlay } = player;
   const { session, offlineProfile, isReconnecting, retrySession } = auth || {};
   const accountId = session?.id;
   const online = useOnlineStatus();
   const offlineMode = useIsOfflineMode();
   const isMobile = useMobileLayout();
+  const recentPlaylistHistory = useRecentlyPlayedPlaylists(activeOwner, offlineMode);
   const { albumState, artistState } = useDiscoveryPlayback(currentSong, isPlaying, isMobile);
 
   const greetingProfile = session || offlineProfile;
-  const initialCache = offlineMode ? readHomeMetadataCache(activeOwner) : null;
+  const initialCache = readHomeMetadataCache(activeOwner);
 
   const [recentAlbums, setRecentAlbums] = useState(() => initialShelfState(offlineMode, initialCache?.recentAlbums));
   const [recentTracks, setRecentTracks] = useState(() => initialShelfState(offlineMode, initialCache?.recentTracks));
@@ -489,12 +499,16 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
 
     const recent = catalogRead("home-albums", ({ signal }) => getAlbums(ALBUM_LIMIT, signal))
       .then((albums) => uniqueShelf(albums));
-    const artists = catalogRead("home-artists", ({ signal }) => getArtists(signal));
-    const discovery = getRecommendations(["discover"], DISCOVERY_LIMIT)
-      .then((data) => (data.sections || []).flatMap((section) => section.items || []));
+    const recentAdded = catalogRead("home-recent-tracks", () => getRecentlyAddedSongs(TRACK_LIMIT))
+      .then((tracks) => uniqueTracks(tracks, TRACK_LIMIT));
+    const artists = catalogRead("home-artists", ({ signal }) => getArtists(signal, { limit: 50 }));
+    const recommendations = catalogRead("home-recommendations", () =>
+      getRecommendations(["discover", "forgotten-favorites"], DISCOVERY_LIMIT),
+    );
+    const discovery = recommendations.then((data) => recommendationSectionItems(data, "discover"));
 
     load(setRecentAlbums, "recentAlbums", () => recent, "Could not load recently added albums.");
-    load(setRecentTracks, "recentTracks", async () => uniqueTracks(await getRecentlyAddedSongs(TRACK_LIMIT), TRACK_LIMIT), "Could not load recently added songs.");
+    load(setRecentTracks, "recentTracks", () => recentAdded, "Could not load recently added songs.");
     load(setDiscoverTracks, "discoverTracks", async () => uniqueTracks(await discovery, TRACK_LIMIT), "Could not load discovery tracks.");
     load(setDiscoverAlbums, "discoverAlbums", async () => {
       const [profile, catalog] = await Promise.allSettled([discovery, recent]);
@@ -510,14 +524,13 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
       return uniqueShelf([...ranked, ...catalog]);
     }, "Could not load discovery artists.");
     load(setUnexploredArtists, "unexploredArtists", async () => (await artists).slice().sort((left, right) => (left.playCount || 0) - (right.playCount || 0)).slice(0, ALBUM_LIMIT), "Could not load unexplored artists.");
-    load(setDeepCuts, "deepCuts", async () => recommendationItems(await getRecommendations(["forgotten-favorites"], TRACK_LIMIT)), "Could not load deep cuts.");
+    load(setDeepCuts, "deepCuts", async () => recommendationSectionItems(await recommendations, "forgotten-favorites", TRACK_LIMIT), "Could not load deep cuts.");
 
     return () => {
       cancelled = true;
     };
   }, [accountId, activeOwner, offlineMode]);
 
-  const continueTracks = useMemo(() => uniqueTracks(recentlyPlayed, HERO_LIMIT), [recentlyPlayed]);
   const recentSongs = <CompactTrackList id="recent-tracks-title" title="Recently Added Songs"
     tracks={recentTracks.items} loading={recentTracks.loading} error={recentTracks.error}
     onPlay={playSong} to="/library/tracks" mobile={isMobile} soundcloud={soundcloud} offlineMode={offlineMode} />;
@@ -559,18 +572,30 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
         />
       )}
 
-      <section className="home-section home-continue" aria-labelledby="continue-listening-title">
-        <SectionHeader id="continue-listening-title" title="Continue Listening" />
-        {continueTracks.length ? (
-          <HomeTracks tracks={continueTracks} onPlay={playSong} listId="continue" className="home-continue-grid"
-            showArtwork compactTile={isMobile} soundcloud={soundcloud} />
-        ) : recentHistoryLoading && !offlineMode ? (
-          <SectionSkeleton variant="tracks" count={HERO_LIMIT} />
-        ) : <p className="home-section-state">Start listening and your recent music will appear here.</p>}
-      </section>
+      <JumpBackIn player={player} offlineMode={offlineMode}
+        recentPlaylists={recentPlaylistHistory.playlists} playlistLoading={recentPlaylistHistory.loading}
+        playlistError={recentPlaylistHistory.error} retryPlaylists={recentPlaylistHistory.retry}
+        renderTracks={tracks => <HomeTracks tracks={tracks} onPlay={(track, index) => {
+          if (currentSong && String(track.id) === String(currentSong.id)) togglePlay();
+          else playSong(track, index);
+        }} listId="continue" className="home-continue-grid" showArtwork compactTile={isMobile} soundcloud={soundcloud} />}
+        renderLoading={() => <SectionSkeleton variant="tracks" count={HERO_LIMIT} />}
+        renderPlaylistHistory={playlists => <details className="home-recent-playlist-history">
+          <summary>More recently played playlists</summary>
+          <ShelfCarousel as="ul" className="explore-album-row home-playlist-row" label="Recently Played Playlists" artworkSelector=".home-playlist-cover">
+            {playlists.map(playlist => <RecentPlaylistCard key={playlist.id} playlist={playlist} offlineMode={offlineMode} />)}
+          </ShelfCarousel>
+        </details>} />
 
-      {!offlineMode && <NewReleasesShelf />}
-      {isMobile && activeOwner && <RecentlyPlayedPlaylists key={activeOwner} owner={activeOwner} offlineMode={offlineMode} />}
+      {(!offlineMode || recentTracks.items.length > 0 || discoverTracks.items.length > 0) && (
+        <section className="home-section home-discovery-split" aria-label="Track discovery">
+          {(!offlineMode || discoverTracks.items.length > 0) && (
+            <CompactTrackList id="discover-tracks-title" title="Discover Tracks" tracks={discoverTracks.items} loading={discoverTracks.loading}
+              error={discoverTracks.error} onPlay={playSong} to="/explore" mobile={isMobile} soundcloud={soundcloud} offlineMode={offlineMode} />
+          )}
+          {(!offlineMode || recentTracks.items.length > 0) && recentSongs}
+        </section>
+      )}
       {(!offlineMode || recentAlbums.items.length > 0) && (
         <section className="home-section" aria-labelledby="recent-albums-title">
           <SectionHeader id="recent-albums-title" title="Recently Added Albums" to="/library/albums" />
@@ -588,20 +613,9 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
         </section>
       )}
 
-      {isMobile && (!offlineMode || recentTracks.items.length > 0) && recentSongs}
       {(!offlineMode || discoverArtists.items.length > 0) && (
         <ArtistShelf id="discover-artists-title" title="Discover Artists" artists={discoverArtists.items} loading={discoverArtists.loading} error={discoverArtists.error} to="/explore"
           artistState={artistState} offlineMode={offlineMode} />
-      )}
-
-      {(!offlineMode || recentTracks.items.length > 0 || discoverTracks.items.length > 0) && (
-        <section className="home-section home-discovery-split" aria-label="Track discovery">
-          {!isMobile && (!offlineMode || recentTracks.items.length > 0) && recentSongs}
-          {(!offlineMode || discoverTracks.items.length > 0) && (
-            <CompactTrackList id="discover-tracks-title" title="Discover Tracks" tracks={discoverTracks.items} loading={discoverTracks.loading}
-              error={discoverTracks.error} onPlay={playSong} to="/explore" mobile={isMobile} soundcloud={soundcloud} offlineMode={offlineMode} />
-          )}
-        </section>
       )}
 
       {(!offlineMode || discoverAlbums.items.length > 0) && (
@@ -635,6 +649,7 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
           ) : <p className="home-section-state">Keep listening to uncover deep cuts from your library.</p>}
         </section>
       )}
+      {!offlineMode && <NewReleasesShelf />}
     </div>
   );
 }

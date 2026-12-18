@@ -13,3 +13,25 @@
 .resume-collection-action:disabled { opacity: .6; cursor: wait; }
 .resume-collection-action:focus-visible, .resume-collection-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .resume-error { color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+
+.jump-back-in-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 12px; margin-bottom: 12px; }
+.jump-back-in-card { min-width: 0; display: flex; align-items: flex-start; gap: 12px; padding: 10px; background: var(--card); border: 1px solid var(--layout-divider, var(--border)); border-radius: 12px; }
+.jump-back-in-art { flex: 0 0 72px; width: 72px; aspect-ratio: 1; display: grid; place-items: center; overflow: hidden; border-radius: 8px; background: var(--placeholder-surface, var(--card)); color: var(--text-muted); }
+.jump-back-in-art > *, .jump-back-in-art img { width: 100%; height: 100%; object-fit: cover; }
+.jump-back-in-art .playlist-cover-icon { display: grid; place-items: center; }
+.jump-back-in-info { min-width: 0; flex: 1; display: grid; gap: 5px; }
+.jump-back-in-info .resume-collection-title { font-size: 14px; }
+.jump-back-in-progress { display: flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 11px; }
+.jump-back-in-progress .resume-ring { flex-basis: 34px; width: 34px; height: 34px; font-size: 9px; }
+.jump-back-in-progress .resume-ring svg { width: 34px; height: 34px; }
+.jump-back-in-progress .resume-ring small { font-size: 6px; }
+.jump-back-in-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.jump-back-in-actions .resume-collection-action { min-height: 36px; font-size: 12px; padding: 6px 9px; }
+.jump-back-in-card .resume-error { margin: 0; }
+.home-recent-playlist-history { margin-top: 12px; }
+.home-recent-playlist-history summary { cursor: pointer; color: var(--text-secondary); padding-block: 8px; font-weight: 600; }
+@media (max-width: 600px) {
+  .jump-back-in-grid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: min(300px, calc(100% - 24px)); gap: 8px; overflow-x: auto; padding-bottom: 6px; scroll-snap-type: x proximity; }
+  .jump-back-in-card { scroll-snap-align: start; }
+  .jump-back-in-actions .resume-collection-action { min-height: 44px; }
+}

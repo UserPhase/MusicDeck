@@ -1,7 +1,8 @@
 //! Shared, immutable catalog windows for the paged library endpoints.
 
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -13,7 +14,9 @@ use super::{Available, CatalogListResult, CatalogService};
 use super::track_dedup::TrackDedup;
 use crate::providers::{Album, Artist, ProviderError, Track};
 
-const WINDOW_TTL: Duration = Duration::from_secs(30);
+const WINDOW_TTL: Duration = Duration::from_secs(300);
+const DEGRADED_WINDOW_TTL: Duration = Duration::from_secs(10);
+const STALE_WHILE_REVALIDATE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -34,12 +37,14 @@ pub(crate) fn library_search_text(value: &str) -> String {
 
 #[derive(Debug)]
 pub(crate) struct CatalogSnapshot<T> {
-    pub items: Vec<Available<T>>,
+    pub items: Arc<Vec<Available<T>>>,
     pub revision: String,
     pub degraded: bool,
-    expires_at: Instant,
-    track_grid: OnceLock<(Vec<usize>, String)>,
-    track_search: OnceLock<Vec<String>>,
+    fresh_until: Instant,
+    stale_until: Instant,
+    track_grid: Arc<OnceLock<(Vec<usize>, String)>>,
+    track_search: Arc<OnceLock<Vec<String>>>,
+    recording_matcher: Arc<OnceLock<crate::catalog::merge::TrackRecordingMatcher>>,
 }
 
 impl<T> CatalogSnapshot<T> {
@@ -52,18 +57,51 @@ impl<T> CatalogSnapshot<T> {
             result.items.iter().map(|entry| id(&entry.item)),
             result.degraded,
         );
+        let now = Instant::now();
+        let fresh_ttl = if result.degraded {
+            DEGRADED_WINDOW_TTL
+        } else {
+            WINDOW_TTL
+        };
+        let stale_ttl = if result.degraded {
+            DEGRADED_WINDOW_TTL
+        } else {
+            WINDOW_TTL + STALE_WHILE_REVALIDATE_TTL
+        };
         Self {
-            items: result.items,
+            items: Arc::new(result.items),
             revision,
             degraded: result.degraded,
-            expires_at: Instant::now() + WINDOW_TTL,
-            track_grid: OnceLock::new(),
-            track_search: OnceLock::new(),
+            fresh_until: now + fresh_ttl,
+            stale_until: now + stale_ttl,
+            track_grid: Arc::new(OnceLock::new()),
+            track_search: Arc::new(OnceLock::new()),
+            recording_matcher: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn as_degraded(&self, now: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            items: Arc::clone(&self.items),
+            revision: self.revision.clone(),
+            degraded: true,
+            fresh_until: now + DEGRADED_WINDOW_TTL,
+            stale_until: now + DEGRADED_WINDOW_TTL,
+            track_grid: Arc::clone(&self.track_grid),
+            track_search: Arc::clone(&self.track_search),
+            recording_matcher: Arc::clone(&self.recording_matcher),
+        })
     }
 }
 
 impl CatalogSnapshot<Track> {
+    pub(crate) fn recording_matcher(&self) -> &crate::catalog::merge::TrackRecordingMatcher {
+        self.recording_matcher.get_or_init(|| {
+            crate::catalog::merge::TrackRecordingMatcher::new(
+                self.items.iter().map(|track| &track.item),
+            )
+        })
+    }
     pub(crate) fn track_search(&self) -> &[String] {
         self.track_search.get_or_init(|| self.items.iter().map(|track| {
             let item = &track.item;
@@ -99,69 +137,259 @@ pub(crate) fn catalog_revision<'a>(
     format!("{:x}", hash.finalize())
 }
 
+#[derive(Debug)]
+struct SnapshotSlot<T> {
+    cache: StdRwLock<Option<Arc<CatalogSnapshot<T>>>>,
+    retry_after: StdRwLock<Option<Instant>>,
+    refresh_lock: Mutex<()>,
+    generation: AtomicU64,
+    refreshing: AtomicBool,
+}
+
+impl<T> Default for SnapshotSlot<T> {
+    fn default() -> Self {
+        Self {
+            cache: StdRwLock::new(None),
+            retry_after: StdRwLock::new(None),
+            refresh_lock: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            refreshing: AtomicBool::new(false),
+        }
+    }
+}
+
+struct RefreshGuard<'a>(&'a AtomicBool);
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl<T: Send + Sync + 'static> SnapshotSlot<T> {
+    fn cached(&self) -> Option<Arc<CatalogSnapshot<T>>> {
+        self.cache.read().ok()?.clone()
+    }
+
+    fn in_failure_backoff(&self, now: Instant) -> bool {
+        self.retry_after
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| now < until)
+    }
+
+    fn set_failure_backoff(&self, until: Option<Instant>) {
+        if let Ok(mut guard) = self.retry_after.write() {
+            *guard = until;
+        }
+    }
+
+    async fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.cache.write() {
+            *guard = None;
+        }
+        self.set_failure_backoff(None);
+    }
+
+    async fn get_or_load<F, Fut>(
+        slot: &Arc<Self>,
+        fetch: F,
+    ) -> Result<Arc<CatalogSnapshot<T>>, ProviderError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<CatalogSnapshot<T>, ProviderError>> + Send,
+    {
+        let now = Instant::now();
+        if let Some(current) = slot.cached() {
+            if now < current.fresh_until {
+                return Ok(current);
+            }
+            if !current.degraded && now < current.stale_until {
+                if !slot.in_failure_backoff(now)
+                    && slot
+                        .refreshing
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    let bg_slot = Arc::clone(slot);
+                    let expected_gen = bg_slot.generation.load(Ordering::Acquire);
+                    let prev_non_empty = !current.items.is_empty();
+                    tokio::spawn(async move {
+                        let _guard = RefreshGuard(&bg_slot.refreshing);
+                        match fetch().await {
+                            Ok(fresh) => {
+                                if fresh.degraded && fresh.items.is_empty() && prev_non_empty {
+                                    bg_slot.set_failure_backoff(Some(
+                                        Instant::now() + DEGRADED_WINDOW_TTL,
+                                    ));
+                                    return;
+                                }
+                                if let Ok(mut guard) = bg_slot.cache.write() {
+                                    if bg_slot.generation.load(Ordering::Acquire) == expected_gen {
+                                        *guard = Some(Arc::new(fresh));
+                                        bg_slot.set_failure_backoff(None);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                bg_slot.set_failure_backoff(Some(
+                                    Instant::now() + DEGRADED_WINDOW_TTL,
+                                ));
+                            }
+                        }
+                    });
+                }
+                return Ok(current);
+            }
+
+            // Past stale_until (or degraded cache): serve stale-if-error immediately if
+            // another refresh is already in flight or we are in failure backoff, avoiding
+            // stalling concurrent household listeners behind upstream fetches.
+            if slot.refreshing.load(Ordering::Acquire) || slot.in_failure_backoff(now) {
+                return Ok(current.as_degraded(now));
+            }
+        }
+
+        let _refresh_mutex = slot.refresh_lock.lock().await;
+        let now = Instant::now();
+        let existing = slot.cached();
+        if let Some(ref current) = existing {
+            if now < current.fresh_until {
+                return Ok(Arc::clone(current));
+            }
+            if slot.in_failure_backoff(now) {
+                return Ok(current.as_degraded(now));
+            }
+        }
+
+        let expected_gen = slot.generation.load(Ordering::Acquire);
+        slot.refreshing.store(true, Ordering::Release);
+        let _refresh_flag = RefreshGuard(&slot.refreshing);
+        match fetch().await {
+            Ok(fresh) => {
+                let prev_non_empty = existing.as_ref().is_some_and(|c| !c.items.is_empty());
+                if fresh.degraded && fresh.items.is_empty() && prev_non_empty {
+                    slot.set_failure_backoff(Some(Instant::now() + DEGRADED_WINDOW_TTL));
+                    return Ok(existing.unwrap().as_degraded(Instant::now()));
+                }
+                let next = Arc::new(fresh);
+                if let Ok(mut guard) = slot.cache.write() {
+                    if slot.generation.load(Ordering::Acquire) == expected_gen {
+                        *guard = Some(Arc::clone(&next));
+                        slot.set_failure_backoff(None);
+                    }
+                }
+                Ok(next)
+            }
+            Err(err) => {
+                slot.set_failure_backoff(Some(Instant::now() + DEGRADED_WINDOW_TTL));
+                if let Some(stale) = existing {
+                    return Ok(stale.as_degraded(Instant::now()));
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CatalogSnapshots {
-    tracks: Mutex<Option<Arc<CatalogSnapshot<Track>>>>,
-    albums: Mutex<Option<Arc<CatalogSnapshot<Album>>>>,
-    artists: Mutex<Option<Arc<CatalogSnapshot<Artist>>>>,
+    tracks: Arc<SnapshotSlot<Track>>,
+    albums: Arc<SnapshotSlot<Album>>,
+    artists: Arc<SnapshotSlot<Artist>>,
 }
 
 impl CatalogSnapshots {
     /// The last completed library window, available while playback continues.
     pub fn cached_tracks(&self) -> Option<Arc<CatalogSnapshot<Track>>> {
-        self.tracks.try_lock().ok()?.clone()
+        self.tracks.cached()
     }
 
     pub async fn tracks(&self, catalog: &CatalogService) -> Arc<CatalogSnapshot<Track>> {
-        let mut cache = self.tracks.lock().await;
-        if let Some(current) = cache
-            .as_ref()
-            .filter(|value| value.expires_at > Instant::now())
+        let catalog = catalog.clone();
+        match SnapshotSlot::get_or_load(&self.tracks, move || {
+            let catalog = catalog.clone();
+            async move {
+                let Some(result) = catalog.tracks_for_indexing().await else {
+                    return Err(ProviderError::Upstream {
+                        provider: "Catalog",
+                        message: "All media providers failed during track snapshot refresh".into(),
+                    });
+                };
+                Ok(CatalogSnapshot::new(result, |track| &track.id))
+            }
+        })
+        .await
         {
-            return current.clone();
+            Ok(snapshot) => snapshot,
+            Err(_) => Arc::new(CatalogSnapshot::new(
+                CatalogListResult {
+                    items: Vec::new(),
+                    degraded: true,
+                },
+                |track| &track.id,
+            )),
         }
-        let next = Arc::new(CatalogSnapshot::new(catalog.list_tracks().await, |track| {
-            &track.id
-        }));
-        *cache = Some(next.clone());
-        next
     }
 
     pub async fn albums(
         &self,
         catalog: &CatalogService,
     ) -> Result<Arc<CatalogSnapshot<Album>>, ProviderError> {
-        let mut cache = self.albums.lock().await;
-        if let Some(current) = cache
-            .as_ref()
-            .filter(|value| value.expires_at > Instant::now())
-        {
-            return Ok(current.clone());
-        }
-        let next = Arc::new(CatalogSnapshot::new(
-            catalog.list_albums(None).await?,
-            |album| &album.id,
-        ));
-        *cache = Some(next.clone());
-        Ok(next)
+        let catalog = catalog.clone();
+        SnapshotSlot::get_or_load(&self.albums, move || {
+            let catalog = catalog.clone();
+            async move {
+                Ok(CatalogSnapshot::new(
+                    catalog.list_albums(None).await?,
+                    |album| &album.id,
+                ))
+            }
+        })
+        .await
     }
 
     pub async fn artists(
         &self,
         catalog: &CatalogService,
     ) -> Result<Arc<CatalogSnapshot<Artist>>, ProviderError> {
-        let mut cache = self.artists.lock().await;
-        if let Some(current) = cache.as_ref().filter(|value| value.expires_at > Instant::now()) {
-            return Ok(current.clone());
-        }
-        let next = Arc::new(CatalogSnapshot::new(catalog.list_artists().await?, |artist| &artist.id));
-        *cache = Some(next.clone());
-        Ok(next)
+        let catalog = catalog.clone();
+        SnapshotSlot::get_or_load(&self.artists, move || {
+            let catalog = catalog.clone();
+            async move {
+                Ok(CatalogSnapshot::new(
+                    catalog.list_artists().await?,
+                    |artist| &artist.id,
+                ))
+            }
+        })
+        .await
     }
 
     pub async fn invalidate(&self) {
-        *self.tracks.lock().await = None;
-        *self.albums.lock().await = None;
-        *self.artists.lock().await = None;
+        self.tracks.invalidate().await;
+        self.albums.invalidate().await;
+        self.artists.invalidate().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn age_tracks_to_stale(&self) {
+        if let Ok(mut guard) = self.tracks.cache.write() {
+            if let Some(current) = guard.as_ref() {
+                let now = Instant::now();
+                *guard = Some(Arc::new(CatalogSnapshot {
+                    items: Arc::clone(&current.items),
+                    revision: current.revision.clone(),
+                    degraded: current.degraded,
+                    fresh_until: now - Duration::from_secs(1),
+                    stale_until: now + Duration::from_secs(60),
+                    track_grid: Arc::new(OnceLock::new()),
+                    track_search: Arc::new(OnceLock::new()),
+                    recording_matcher: Arc::new(OnceLock::new()),
+                }));
+            }
+        }
     }
 }

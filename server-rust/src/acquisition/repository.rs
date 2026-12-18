@@ -538,6 +538,12 @@ impl SqliteImportJobRepository {
         if !prior_items.is_empty() {
             return Err(TaskError::Conflict("Deezer retry could not preserve all existing playlist tracks".into()));
         }
+        sqlx::query("UPDATE playlists SET updated_at = ?, edit_revision = edit_revision + 1 WHERE id = ?")
+            .bind(&now)
+            .bind(local_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(import_db_error)?;
         let mut finished = record.clone();
         finished.retry_playlist_revision = None;
         finished.retry_attached_positions = None;

@@ -18,12 +18,15 @@ const errorText = (error: unknown) => error instanceof TypeError ? "Can't reach 
   : error instanceof Error ? error.message : "Could not save your mix. Try again.";
 
 export default function SmartPlaylistBuilder(props: Props) {
+  const [advanced, setAdvanced] = useState(false);
   // Complex older collections keep their original editor and exact saved rules.
   if (props.playlist && !readMixRecipe(props.playlist)) return <LegacySmartPlaylistBuilder {...props} />;
-  return <MixMaker {...props} />;
+  if (!props.playlist && advanced) return <LegacySmartPlaylistBuilder {...props}
+    onSaved={playlist => props.onSaved?.(playlist, "smart")} onBackToMix={() => setAdvanced(false)} />;
+  return <MixMaker {...props} onAdvanced={props.playlist ? undefined : () => setAdvanced(true)} />;
 }
 
-function MixMaker({ playlist, onSaved, onBusyChange }: Props) {
+function MixMaker({ playlist, onSaved, onBusyChange, onAdvanced }: Props & { onAdvanced?: () => void }) {
   const id = useId();
   const [recipe, setRecipe] = useState(() => playlist ? readMixRecipe(playlist)! : newMixRecipe());
   const [name, setName] = useState(playlist?.name || "");
@@ -90,6 +93,7 @@ function MixMaker({ playlist, onSaved, onBusyChange }: Props) {
         <strong>{start.title}</strong><small>{start.description}</small>
       </button>)}
     </div>
+    {!recipe.mode && onAdvanced && <button type="button" className="mix-advanced-link" onClick={onAdvanced}>Advanced rules</button>}
     {recipe.mode && <div className="mix-workspace">
       <form onSubmit={(event) => { event.preventDefault(); void save(); }} className="mix-form">
         <fieldset disabled={saving}>

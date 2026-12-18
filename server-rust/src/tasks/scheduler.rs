@@ -368,10 +368,16 @@ impl TaskDefinition for LibraryScanRunner {
                 ))
             })?;
             let total = tracks.items.len();
+            let report_stride = (total / 100).max(LIBRARY_SCAN_BATCH_SIZE);
+            let mut last_reported = 0usize;
             for (batch_idx, chunk) in tracks.items.chunks(LIBRARY_SCAN_BATCH_SIZE).enumerate() {
                 context.checkpoint().await?;
                 let processed =
                     ((batch_idx * LIBRARY_SCAN_BATCH_SIZE) + chunk.len()).min(total);
+                if processed < total && processed.saturating_sub(last_reported) < report_stride {
+                    continue;
+                }
+                last_reported = processed;
                 let pct = if total > 0 {
                     10.0 + (processed as f64 / total as f64) * 90.0
                 } else {

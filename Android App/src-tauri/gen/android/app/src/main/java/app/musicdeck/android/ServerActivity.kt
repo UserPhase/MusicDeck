@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -469,9 +470,9 @@ class ServerActivity : AppCompatActivity() {
         ui.removeCallbacks(retry)
         ui.removeCallbacks(loadTimeout)
         ui.removeCallbacks(readinessCheck)
-        // Downloads is part of the installed entry bundle, even if a saved
-        // route had a lazy chunk the worker has never seen.
-        val url = if (cached) resumeUrl(gateway.buildUpon().path("/downloads").build(), cached = true) else startupUrl
+        // Home, Library, Playlists, Playlist, Liked, Album, and Downloads are all in
+        // the precached entry bundle so offline cold starts enter the full app shell.
+        val url = if (cached) resumeUrl(gateway.buildUpon().path("/").build(), cached = true) else startupUrl
         (webView ?: installWebView()).loadUrl(url)
         if (foreground) {
             ui.postDelayed(loadTimeout, AndroidStartupSplashState.INITIAL_LOAD_TIMEOUT_MS)
@@ -584,6 +585,16 @@ class ServerActivity : AppCompatActivity() {
             WebViewPauseAction.RESUME -> webView?.onResume()
             WebViewPauseAction.NONE -> Unit
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (foreground && !waitingForShell &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            playbackBridge?.handleHardwareVolumeKey(event.keyCode, event.action) == true
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onResume() {

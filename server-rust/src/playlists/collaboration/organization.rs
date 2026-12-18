@@ -32,7 +32,7 @@ use thiserror::Error;
 use crate::auth::SessionUser;
 use crate::catalog::LibraryService;
 use crate::db::{DbError, DbPool, create_id};
-use crate::playlists::artwork::describe_on_conn;
+use crate::playlists::artwork::COLLAGE_TILE_COUNT;
 use crate::playlists::collaboration::service::{CollaborationError, PlaylistCollaborationService};
 
 /// Retention duration (`30` days in milliseconds) for soft-deleted playlists in Trash.
@@ -703,9 +703,9 @@ impl PlaylistOrganizationService {
     ) -> Result<CommandExecutionResult, OrganizationError> {
         let mut pre_resolved_sources = HashMap::new();
         if let ReversiblePlaylistEdit::Add { ref track_ids } = edit {
+            let batched = self.library.get_primary_sources(track_ids).await?;
             for track_id in track_ids {
-                let source = self.library.get_primary_source(track_id).await?;
-                pre_resolved_sources.insert(track_id.clone(), source);
+                pre_resolved_sources.insert(track_id.clone(), batched.get(track_id).cloned());
             }
         }
 
@@ -1143,10 +1143,18 @@ impl PlaylistOrganizationService {
               o.folder_id,
               COALESCE(o.pinned, 0) AS pinned,
               COALESCE(o.position, 2147483647) AS position,
-              o.pin_position
+              o.pin_position,
+              cover.updated_at AS custom_updated_at,
+              CASE WHEN cover.updated_at IS NULL THEN (
+                SELECT json_group_array(leading.ref) FROM (
+                  SELECT COALESCE(library_track_id, connection_id || ':' || provider_track_id) AS ref
+                  FROM playlist_items WHERE playlist_id = p.id ORDER BY position, id LIMIT ?
+                ) AS leading
+              ) END AS artwork_refs
             FROM playlists p
             LEFT JOIN playlist_placements o ON o.playlist_id = p.id AND o.user_id = ?
             LEFT JOIN users u ON u.id = p.owner_user_id
+            LEFT JOIN playlist_artwork cover ON cover.playlist_id = p.id
             WHERE p.deleted_at IS NULL
               AND (
                 p.owner_user_id = ?
@@ -1163,6 +1171,7 @@ impl PlaylistOrganizationService {
             ORDER BY position ASC, p.name COLLATE NOCASE ASC, p.id ASC;
             ",
         )
+        .bind(COLLAGE_TILE_COUNT as i64)
         .bind(&user.id)
         .bind(&user.id)
         .bind(i64::from(user.is_admin()))
@@ -1173,7 +1182,17 @@ impl PlaylistOrganizationService {
         let mut playlists = Vec::with_capacity(playlist_rows.len());
         for row in playlist_rows {
             let id: String = row.try_get("id")?;
-            let artwork_id = describe_on_conn(conn, &id).await?.artwork_id;
+            let custom: Option<String> = row.try_get("custom_updated_at")?;
+            let refs: Option<String> = row.try_get("artwork_refs")?;
+            let refs = refs
+                .as_deref()
+                .map(serde_json::from_str::<Vec<String>>)
+                .transpose()
+                .map_err(|error| OrganizationError::Db(sqlx::Error::Decode(Box::new(error)).into()))?
+                .unwrap_or_default();
+            let artwork_id =
+                crate::playlists::artwork::describe_from_refs(&id, custom.as_deref(), &refs)
+                    .artwork_id;
             playlists.push(PlaylistTreeItem {
                 id,
                 name: row.try_get("name")?,
@@ -1481,21 +1500,42 @@ impl PlaylistOrganizationService {
                         "A playlist can contain at most 20,000 entries.",
                     )));
                 }
-                let mut order = items;
                 let mut sorted_inserts = to_insert.clone();
                 sorted_inserts.sort_by_key(|i| i.position);
 
+                // Resolve distinct contributor user IDs once instead of querying users per row.
+                let mut valid_contributors: HashSet<String> = HashSet::new();
+                let distinct_uids: Vec<&str> = sorted_inserts
+                    .iter()
+                    .filter_map(|e| e.added_by_user_id.as_deref())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                for uid_chunk in distinct_uids.chunks(400) {
+                    let ph = vec!["?"; uid_chunk.len()].join(",");
+                    let sql = format!("SELECT id FROM users WHERE id IN ({ph});");
+                    let mut q = sqlx::query(&sql);
+                    for uid in uid_chunk {
+                        q = q.bind(*uid);
+                    }
+                    if let Ok(urows) = q.fetch_all(&mut *conn).await {
+                        for r in urows {
+                            if let Ok(uid) = r.try_get::<String, _>("id") {
+                                valid_contributors.insert(uid);
+                            }
+                        }
+                    }
+                }
+
+                // O(N + M) linear merge instead of O(N * M) Vec::insert shifts.
+                let mut merged: Vec<StoredEntry> = Vec::with_capacity(items.len() + sorted_inserts.len());
+                let mut orig_iter = items.into_iter();
                 for entry in sorted_inserts {
-                    let contributor = if let Some(ref uid) = entry.added_by_user_id {
-                        let exists = sqlx::query("SELECT 1 FROM users WHERE id = ?;")
-                            .bind(uid)
-                            .fetch_optional(&mut *conn)
-                            .await?
-                            .is_some();
-                        exists.then(|| uid.clone())
-                    } else {
-                        None
-                    };
+                    let contributor = entry
+                        .added_by_user_id
+                        .as_ref()
+                        .filter(|uid| valid_contributors.contains(uid.as_str()))
+                        .cloned();
 
                     sqlx::query(
                         r"
@@ -1516,21 +1556,30 @@ impl PlaylistOrganizationService {
                     .execute(&mut *conn)
                     .await?;
 
-                    let idx = usize::try_from(entry.position.max(0))
-                        .unwrap_or(order.len())
-                        .min(order.len());
-                    order.insert(idx, entry);
+                    let target_pos = usize::try_from(entry.position.max(0)).unwrap_or(usize::MAX);
+                    while merged.len() < target_pos {
+                        if let Some(existing) = orig_iter.next() {
+                            merged.push(existing);
+                        } else {
+                            break;
+                        }
+                    }
+                    merged.push(entry);
                 }
+                merged.extend(orig_iter);
 
-                for (pos, entry) in order.iter().enumerate() {
-                    sqlx::query(
-                        "UPDATE playlist_items SET position = ? WHERE id = ? AND playlist_id = ?;",
-                    )
-                    .bind(i64::try_from(pos).unwrap_or(0))
-                    .bind(&entry.id)
-                    .bind(playlist_id)
-                    .execute(&mut *conn)
-                    .await?;
+                for (pos, entry) in merged.iter().enumerate() {
+                    let target_pos = i64::try_from(pos).unwrap_or(0);
+                    if entry.position != target_pos {
+                        sqlx::query(
+                            "UPDATE playlist_items SET position = ? WHERE id = ? AND playlist_id = ?;",
+                        )
+                        .bind(target_pos)
+                        .bind(&entry.id)
+                        .bind(playlist_id)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
                 }
             }
         }

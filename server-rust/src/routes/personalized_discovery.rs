@@ -1,23 +1,178 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Json, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
-use super::external_discovery::find_external_artist_by_name;
 use crate::AppState;
 use crate::auth::{AuthenticatedUser, SessionUser};
 use crate::catalog::{Available, CatalogService, normalize_music_text};
 use crate::error::ServerError;
-use crate::external::{DeezerAdapter, discovery::ExternalCharts};
+use crate::external::{DeezerAdapter, ExternalProvider, ItunesAdapter, discovery::ExternalCharts};
 use crate::profile::{TasteFeedbackFilter, TasteProfileManager, TasteTarget, taste_recording_key};
 use crate::providers::{Album, Track};
 use crate::services::privacy::ExternalCategory;
 
-#[derive(Serialize)]
-struct DiscoveryResponse {
+const PERSONALIZED_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
+const MAX_PERSONALIZED_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PersonalizedCacheKey {
+    pub(crate) user_id: String,
+    pub(crate) taste_revision: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPersonalizedEntry {
+    response: Arc<DiscoveryResponse>,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+pub(crate) struct PersonalizedDiscoveryCache {
+    entries: Mutex<HashMap<PersonalizedCacheKey, CachedPersonalizedEntry>>,
+    in_flight: Mutex<HashMap<PersonalizedCacheKey, watch::Receiver<Option<Arc<DiscoveryResponse>>>>>,
+    ttl: Duration,
+}
+
+impl Default for PersonalizedDiscoveryCache {
+    fn default() -> Self {
+        Self::with_ttl(PERSONALIZED_CACHE_TTL)
+    }
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a PersonalizedDiscoveryCache,
+    key: PersonalizedCacheKey,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.cache.in_flight.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+impl PersonalizedDiscoveryCache {
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            ttl,
+        }
+    }
+
+    fn get_fresh(&self, key: &PersonalizedCacheKey) -> Option<Arc<DiscoveryResponse>> {
+        let now = Instant::now();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get(key)?;
+        if now < entry.expires_at {
+            return Some(Arc::clone(&entry.response));
+        }
+        guard.remove(key);
+        None
+    }
+
+    fn insert(&self, key: PersonalizedCacheKey, response: Arc<DiscoveryResponse>) {
+        if response.degraded {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_PERSONALIZED_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.retain(|_, entry| now < entry.expires_at);
+            if guard.len() >= MAX_PERSONALIZED_CACHE_ENTRIES
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
+            CachedPersonalizedEntry {
+                response,
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    pub(crate) async fn get_or_compute<F, Fut>(
+        &self,
+        key: PersonalizedCacheKey,
+        compute: F,
+    ) -> Result<Arc<DiscoveryResponse>, ServerError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<DiscoveryResponse, ServerError>>,
+    {
+        enum SlotAction {
+            Wait(watch::Receiver<Option<Arc<DiscoveryResponse>>>),
+            Lead(watch::Sender<Option<Arc<DiscoveryResponse>>>),
+        }
+
+        loop {
+            if let Some(cached) = self.get_fresh(&key) {
+                return Ok(cached);
+            }
+
+            let action = {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rx) = guard.get(&key) {
+                    SlotAction::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    guard.insert(key.clone(), rx);
+                    SlotAction::Lead(tx)
+                }
+            };
+
+            match action {
+                SlotAction::Lead(tx) => {
+                    let _in_flight_guard = InFlightGuard {
+                        cache: self,
+                        key: key.clone(),
+                    };
+                    let computed = Arc::new(compute().await?);
+                    self.insert(key, Arc::clone(&computed));
+                    let _ = tx.send(Some(Arc::clone(&computed)));
+                    return Ok(computed);
+                }
+                SlotAction::Wait(mut rx) => {
+                    if let Some(ready) = rx.borrow().clone() {
+                        return Ok(ready);
+                    }
+                    while rx.changed().await.is_ok() {
+                        if let Some(ready) = rx.borrow().clone() {
+                            return Ok(ready);
+                        }
+                    }
+                    // Leader dropped without producing a result (e.g., error or cancellation); retry.
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DiscoveryResponse {
     #[serde(flatten)]
     picks: ExternalCharts,
     personalized: bool,
@@ -38,6 +193,40 @@ fn external_allowed(state: &AppState, user: &SessionUser) -> bool {
             .is_external_allowed(ExternalCategory::Metadata)
 }
 
+async fn resolve_seed_artist(
+    deezer: &DeezerAdapter,
+    itunes: &ItunesAdapter,
+    artist_name: &str,
+) -> (Option<Value>, Option<Value>) {
+    let target_key = normalize_music_text(Some(artist_name));
+    if target_key.is_empty() {
+        return (None, None);
+    }
+
+    let dz_id = deezer.search_artists(artist_name).await.ok().and_then(|list| {
+        list.into_iter()
+            .find(|c| normalize_music_text(Some(&c.title)) == target_key)
+            .map(|c| c.id)
+    });
+    if let Some(id) = dz_id
+        && let Some(detail) = deezer.get_artist(&id).await
+    {
+        return (Some(detail), None);
+    }
+
+    // Only fall back to iTunes when Deezer could not resolve the seed artist.
+    let it_id = itunes.search_artists(artist_name).await.ok().and_then(|list| {
+        list.into_iter()
+            .find(|c| normalize_music_text(Some(&c.title)) == target_key)
+            .map(|c| c.id)
+    });
+    let it_detail = match it_id {
+        Some(id) => itunes.get_artist(&id).await,
+        None => None,
+    };
+    (None, it_detail)
+}
+
 pub(super) async fn get_personalized_discovery(
     State(state): State<AppState>,
     auth: AuthenticatedUser,
@@ -55,41 +244,69 @@ pub(super) async fn get_personalized_discovery(
     let pool = state
         .db()
         .ok_or_else(|| ServerError::ServiceUnavailable("Database is unavailable".into()))?;
+    let taste_revision = TasteProfileManager::new(pool.clone())
+        .state(&auth.user.id)
+        .await
+        .revision;
+    let key = PersonalizedCacheKey {
+        user_id: auth.user.id.clone(),
+        taste_revision,
+    };
+
+    let response = state
+        .personalized_discovery_cache()
+        .get_or_compute(key, || compute_personalized_discovery(&state, &auth.user, pool))
+        .await?;
+    assert_allowed()?;
+    Ok((*response).clone().into_response())
+}
+
+async fn compute_personalized_discovery(
+    state: &AppState,
+    user: &SessionUser,
+    pool: &crate::db::DbPool,
+) -> Result<DiscoveryResponse, ServerError> {
+    let assert_allowed = || {
+        if external_allowed(state, user) {
+            Ok(())
+        } else {
+            Err(ServerError::Forbidden(
+                "External discovery is disabled.".into(),
+            ))
+        }
+    };
+    assert_allowed()?;
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let (tracks, albums) = tokio::join!(
         state.catalog_snapshots().tracks(&catalog),
         state.catalog_snapshots().albums(&catalog)
     );
     let Ok(albums) = albums else {
-        return Ok(unavailable_library());
+        return Ok(unavailable_library_response());
     };
     if tracks.degraded || albums.degraded {
-        return Ok(unavailable_library());
+        return Ok(unavailable_library_response());
     }
     let seeds = state
         .recommendations()
-        .discovery_seeds(&auth.user.id, &tracks.items, 3)
+        .discovery_seeds(&user.id, &tracks.items, 3)
         .await;
-    let targets: Vec<_> = tracks
-        .items
-        .iter()
-        .map(|track| TasteTarget::from_track(&track.item))
-        .collect();
     let filter = TasteProfileManager::new(pool.clone())
-        .feedback_filter(&auth.user.id, &targets)
+        .feedback_filter_for_tracks(&user.id, &tracks.items)
         .await;
     let inventory = Inventory::new(&tracks.items, &albums.items);
     let mut picks = ExternalCharts::default();
     assert_allowed()?;
     if !seeds.is_empty() {
+        let deezer = DeezerAdapter::new(state.artwork_tokens().clone(), 8);
+        let itunes = ItunesAdapter::new(state.artwork_tokens().clone(), 8);
         let results = futures_util::future::join_all(
             seeds
                 .iter()
-                .map(|seed| find_external_artist_by_name(&state, &seed.name)),
+                .map(|seed| resolve_seed_artist(&deezer, &itunes, &seed.name)),
         )
         .await;
         assert_allowed()?;
-        let deezer = DeezerAdapter::new(state.artwork_tokens().clone(), 8);
         let deezer_ids: Vec<_> = results
             .iter()
             .zip(&seeds)
@@ -188,18 +405,16 @@ pub(super) async fn get_personalized_discovery(
         personalized,
         degraded,
         message,
-    }
-    .into_response())
+    })
 }
 
-fn unavailable_library() -> Response {
+fn unavailable_library_response() -> DiscoveryResponse {
     DiscoveryResponse {
         picks: ExternalCharts::default(),
         personalized: false,
         degraded: true,
         message: Some("Discover will return when all library sources can be checked."),
     }
-    .into_response()
 }
 
 #[derive(Default)]
@@ -461,5 +676,122 @@ mod tests {
         assert_eq!(picks.albums[0]["id"], "new-album");
         assert_eq!(picks.artists.len(), 1);
         assert_eq!(picks.artists[0]["discoveryGroup"], "adjacent");
+    }
+
+    #[tokio::test]
+    async fn personalized_cache_coalesces_concurrent_requests_and_keys_by_user_and_taste_revision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(PersonalizedDiscoveryCache::with_ttl(Duration::from_secs(60)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let key_a1 = PersonalizedCacheKey {
+            user_id: "alice".into(),
+            taste_revision: 1,
+        };
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            let gate = Arc::clone(&gate);
+            let key = key_a1.clone();
+            handles.push(tokio::spawn(async move {
+                cache
+                    .get_or_compute(key, move || {
+                        let calls = Arc::clone(&calls);
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            gate.notified().await;
+                            Ok(DiscoveryResponse {
+                                picks: ExternalCharts {
+                                    tracks: vec![json!({ "id": "t1" })],
+                                    albums: vec![],
+                                    artists: vec![],
+                                },
+                                personalized: true,
+                                degraded: false,
+                                message: None,
+                            })
+                        }
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+
+        // Wait briefly so all 4 tasks hit the cache/in-flight slot, then release the leader.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate.notify_waiters();
+        for handle in handles {
+            let response = handle.await.unwrap();
+            assert_eq!(response.picks.tracks.len(), 1);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Warm repeat for the same (user, taste_revision) is a cache hit.
+        let cached = cache
+            .get_or_compute(key_a1.clone(), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("warm cache hit must not recompute");
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached.picks.tracks.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Bumping taste_revision computes a fresh entry.
+        let key_a2 = PersonalizedCacheKey {
+            user_id: "alice".into(),
+            taste_revision: 2,
+        };
+        let _ = cache
+            .get_or_compute(key_a2, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DiscoveryResponse {
+                    picks: ExternalCharts::default(),
+                    personalized: true,
+                    degraded: false,
+                    message: None,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Different user has isolated cache state, and degraded results are not cached.
+        let key_bob = PersonalizedCacheKey {
+            user_id: "bob".into(),
+            taste_revision: 1,
+        };
+        let _ = cache
+            .get_or_compute(key_bob.clone(), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DiscoveryResponse {
+                    picks: ExternalCharts::default(),
+                    personalized: false,
+                    degraded: true,
+                    message: Some("Temporary failure"),
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let _ = cache
+            .get_or_compute(key_bob, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DiscoveryResponse {
+                    picks: ExternalCharts::default(),
+                    personalized: true,
+                    degraded: false,
+                    message: None,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

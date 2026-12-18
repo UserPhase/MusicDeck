@@ -163,7 +163,10 @@ export function ImportProvider({ children }) {
       {notice.text}
       {notice.trackErrors?.length > 0 && <details>
         <summary>Track errors ({notice.trackErrors.length})</summary>
-        <ul>{notice.trackErrors.map(({ position, title, message }) => <li key={position}>{title || `Track ${position}`} · {message}</li>)}</ul>
+        <ul>
+          {notice.trackErrors.slice(0, 50).map(({ position, title, message }) => <li key={position}>{title || `Track ${position}`} · {message}</li>)}
+          {notice.trackErrors.length > 50 && <li key="overflow">…and {notice.trackErrors.length - 50} more track errors</li>}
+        </ul>
       </details>}
       {(notice.playlistId || notice.trackErrors?.length > 0 || notice.deezerRetryJobId) && <div className="playlist-notice-actions">
         {notice.playlistId && <Link to={`/playlist/${encodeURIComponent(notice.playlistId)}`} onClick={() => setNotice(null)}>Open playlist</Link>}

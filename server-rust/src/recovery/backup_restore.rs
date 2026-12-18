@@ -18,7 +18,7 @@
 //!     checksums, schema hash parity, and SQLite integrity before committing
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -295,6 +295,11 @@ pub fn parse_and_validate_staged_config(config_path: &Path) -> Result<SystemOver
         RecoveryError::new(format!("Invalid backup configuration: {e}"), 400)
     })?;
     Ok(overrides)
+}
+
+enum RestoreArchiveSource<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
 }
 
 /// Completed outcome of an atomic backup restoration (`BackupRestoreService::restore_from_archive`).
@@ -618,49 +623,71 @@ impl BackupRestoreService {
                 }
             }
 
-            let mut manifest_files = Vec::with_capacity(entry_names.len());
-            let mut total_bytes = 0_u64;
-            for name in &entry_names {
-                let f_path = stage_dir.join(name);
-                let data = tokio::fs::read(&f_path)
-                    .await
-                    .map_err(|_| RecoveryError::new("Failed reading staged backup file.", 500))?;
-                total_bytes = total_bytes.saturating_add(data.len() as u64);
-                if total_bytes > MAX_EXPANDED_BYTES {
+            let stage_dir_for_build = stage_dir.clone();
+            let partial_path_for_build = partial_path.clone();
+            let entry_names_for_build = entry_names.clone();
+            let schema_hash_for_build = schema_hash.clone();
+            let created_at = Utc::now().to_rfc3339();
+            let created_at_for_build = created_at.clone();
+
+            let compressed_bytes = tokio::task::spawn_blocking(move || -> Result<u64, RecoveryError> {
+                let mut manifest_files = Vec::with_capacity(entry_names_for_build.len());
+                let mut total_bytes = 0_u64;
+                let mut buf = vec![0u8; 64 * 1024];
+
+                for name in &entry_names_for_build {
+                    let f_path = stage_dir_for_build.join(name);
+                    let mut file = std::fs::File::open(&f_path).map_err(|_| {
+                        RecoveryError::new("Failed reading staged backup file.", 500)
+                    })?;
+                    let mut hasher = Sha256::new();
+                    let mut file_size = 0_u64;
+                    loop {
+                        let n = file.read(&mut buf).map_err(|_| {
+                            RecoveryError::new("Failed reading staged backup file.", 500)
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        file_size = file_size.saturating_add(n as u64);
+                        total_bytes = total_bytes.saturating_add(n as u64);
+                        if total_bytes > MAX_EXPANDED_BYTES {
+                            return Err(RecoveryError::new(
+                                "Backup exceeds the 1 GiB expanded size limit.",
+                                400,
+                            ));
+                        }
+                    }
+                    manifest_files.push(BackupManifestFile {
+                        path: name.clone(),
+                        size: file_size,
+                        sha256: format!("{:x}", hasher.finalize()),
+                    });
+                }
+
+                let manifest = BackupManifest {
+                    format: String::from("musicdeck-system"),
+                    version: 1,
+                    created_at: created_at_for_build,
+                    schema: schema_hash_for_build,
+                    files: manifest_files,
+                    media_included: false,
+                };
+
+                let manifest_json = serde_json::to_string(&manifest)
+                    .map_err(|_| RecoveryError::new("Failed serializing manifest.", 500))?;
+                if manifest_json.len() > MAX_MANIFEST_BYTES {
                     return Err(RecoveryError::new(
-                        "Backup exceeds the 1 GiB expanded size limit.",
+                        "Artwork inventory exceeds the archive manifest limit.",
                         400,
                     ));
                 }
-                manifest_files.push(BackupManifestFile {
-                    path: name.clone(),
-                    size: data.len() as u64,
-                    sha256: sha256_bytes(&data),
-                });
-            }
 
-            let created_at = Utc::now().to_rfc3339();
-            let manifest = BackupManifest {
-                format: String::from("musicdeck-system"),
-                version: 1,
-                created_at: created_at.clone(),
-                schema: schema_hash,
-                files: manifest_files,
-                media_included: false,
-            };
-
-            let manifest_json = serde_json::to_string(&manifest)
-                .map_err(|_| RecoveryError::new("Failed serializing manifest.", 500))?;
-            if manifest_json.len() > MAX_MANIFEST_BYTES {
-                return Err(RecoveryError::new(
-                    "Artwork inventory exceeds the archive manifest limit.",
-                    400,
-                ));
-            }
-
-            let mut tar_gz_bytes = Vec::new();
-            {
-                let encoder = GzEncoder::new(&mut tar_gz_bytes, Compression::new(6));
+                let out_file = std::fs::File::create(&partial_path_for_build)
+                    .map_err(|_| RecoveryError::new("Failed writing backup archive.", 500))?;
+                let writer = BufWriter::with_capacity(64 * 1024, out_file);
+                let encoder = GzEncoder::new(writer, Compression::new(6));
                 let mut builder = Builder::new(encoder);
 
                 let mut h_man = Header::new_gnu();
@@ -671,35 +698,42 @@ impl BackupRestoreService {
                     .append_data(&mut h_man, "manifest.json", manifest_json.as_bytes())
                     .map_err(|_| RecoveryError::new("Failed writing manifest to archive.", 500))?;
 
-                for name in &entry_names {
-                    let f_bytes = tokio::fs::read(stage_dir.join(name))
-                        .await
+                for (name, mf) in entry_names_for_build.iter().zip(manifest.files.iter()) {
+                    let mut file = std::fs::File::open(stage_dir_for_build.join(name))
                         .map_err(|_| RecoveryError::new("Failed reading staged file.", 500))?;
                     let mut header = Header::new_gnu();
-                    header.set_size(f_bytes.len() as u64);
+                    header.set_size(mf.size);
                     header.set_mode(0o600);
                     header.set_cksum();
                     builder
-                        .append_data(&mut header, name, f_bytes.as_slice())
+                        .append_data(&mut header, name, &mut file)
                         .map_err(|_| RecoveryError::new("Failed appending archive entry.", 500))?;
                 }
 
-                builder
-                    .finish()
+                let encoder = builder
+                    .into_inner()
                     .map_err(|_| RecoveryError::new("Failed finalizing tar archive.", 500))?;
-            }
+                let mut writer = encoder
+                    .finish()
+                    .map_err(|_| RecoveryError::new("Failed finalizing gzip archive.", 500))?;
+                writer
+                    .flush()
+                    .map_err(|_| RecoveryError::new("Failed flushing backup archive.", 500))?;
 
-            let compressed_bytes = tar_gz_bytes.len() as u64;
-            if compressed_bytes > MAX_BACKUP_UPLOAD {
-                return Err(RecoveryError::new(
-                    "Compressed backup exceeds the 256 MiB restore-upload limit.",
-                    400,
-                ));
-            }
+                let compressed_bytes = std::fs::metadata(&partial_path_for_build)
+                    .map(|m| m.len())
+                    .map_err(|_| RecoveryError::new("Failed measuring backup archive.", 500))?;
+                if compressed_bytes > MAX_BACKUP_UPLOAD {
+                    return Err(RecoveryError::new(
+                        "Compressed backup exceeds the 256 MiB restore-upload limit.",
+                        400,
+                    ));
+                }
+                Ok(compressed_bytes)
+            })
+            .await
+            .map_err(|_| RecoveryError::new("Backup archive worker failed.", 500))??;
 
-            tokio::fs::write(&partial_path, &tar_gz_bytes)
-                .await
-                .map_err(|_| RecoveryError::new("Failed writing backup archive.", 500))?;
             tokio::fs::rename(&partial_path, &final_path)
                 .await
                 .map_err(|_| RecoveryError::new("Failed publishing backup archive.", 500))?;
@@ -808,6 +842,220 @@ impl BackupRestoreService {
         res
     }
 
+    fn unpack_archive_reader_sync<R: Read>(
+        reader: R,
+        stage_dir: &Path,
+        expected_schema: &str,
+    ) -> Result<BackupManifest, RecoveryError> {
+        std::fs::create_dir_all(stage_dir)
+            .map_err(|_| RecoveryError::new("Could not create restore staging directory.", 500))?;
+
+        let decoder = GzDecoder::new(reader);
+        let mut archive = Archive::new(decoder);
+        let mut manifest_opt: Option<BackupManifest> = None;
+        let mut expected_files: HashMap<String, BackupManifestFile> = HashMap::new();
+        let mut seen_files: HashMap<String, (u64, String)> = HashMap::new();
+        let mut total_expanded = 0_u64;
+        let mut copy_buf = vec![0u8; 64 * 1024];
+
+        let entries = archive
+            .entries()
+            .map_err(|_| RecoveryError::new("Backup archive could not be unpacked.", 400))?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|_| {
+                RecoveryError::new("Backup archive could not be unpacked.", 400)
+            })?;
+            if entry.header().entry_type() != EntryType::Regular {
+                return Err(RecoveryError::new(
+                    "Backup archive may contain only regular files.",
+                    400,
+                ));
+            }
+            let raw_entry_path = entry
+                .path()
+                .map_err(|_| RecoveryError::new("Invalid archive entry path.", 400))?
+                .into_owned();
+            let entry_name = validate_archive_entry_path_safety(&raw_entry_path)?;
+
+            if manifest_opt.is_none() {
+                if entry_name != "manifest.json" {
+                    return Err(RecoveryError::new(
+                        "Backup archive must begin with manifest.json.",
+                        400,
+                    ));
+                }
+                let mut m_bytes = Vec::new();
+                entry
+                    .take((MAX_MANIFEST_BYTES + 1) as u64)
+                    .read_to_end(&mut m_bytes)
+                    .map_err(|_| {
+                        RecoveryError::new("Backup archive could not be unpacked.", 400)
+                    })?;
+                if m_bytes.len() > MAX_MANIFEST_BYTES {
+                    return Err(RecoveryError::new("Backup manifest is too large.", 400));
+                }
+                let parsed: BackupManifest = serde_json::from_slice(&m_bytes)
+                    .map_err(|_| RecoveryError::new("Invalid backup manifest.", 400))?;
+                if parsed.format != "musicdeck-system"
+                    || parsed.version != 1
+                    || parsed.media_included
+                    || parsed.files.len() < 2
+                {
+                    return Err(RecoveryError::new("Invalid backup manifest.", 400));
+                }
+                for f in &parsed.files {
+                    if !is_valid_backup_archive_path(&f.path)
+                        || expected_files.insert(f.path.clone(), f.clone()).is_some()
+                    {
+                        return Err(RecoveryError::new(
+                            "Backup manifest contains an invalid or duplicate file path.",
+                            400,
+                        ));
+                    }
+                }
+                if !expected_files.contains_key("database.sqlite")
+                    || !expected_files.contains_key("config.json")
+                {
+                    return Err(RecoveryError::new(
+                        "Backup manifest must include database.sqlite and config.json.",
+                        400,
+                    ));
+                }
+                manifest_opt = Some(parsed);
+                continue;
+            }
+
+            let Some(expected) = expected_files.get(&entry_name) else {
+                return Err(RecoveryError::new(
+                    "Backup archive contains an unexpected file.",
+                    400,
+                ));
+            };
+            if seen_files.contains_key(&entry_name) {
+                return Err(RecoveryError::new(
+                    "Backup archive contains a duplicate file.",
+                    400,
+                ));
+            }
+
+            let target = stage_dir.join(&entry_name);
+            if !target.starts_with(stage_dir) {
+                return Err(RecoveryError::new(
+                    "Archive entry path escaped staging directory boundary.",
+                    400,
+                ));
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+
+            let remaining_budget = MAX_EXPANDED_BYTES.saturating_sub(total_expanded);
+            let mut limited = entry.take(remaining_budget.saturating_add(1));
+            let mut out_file = BufWriter::with_capacity(
+                64 * 1024,
+                std::fs::File::create(&target)
+                    .map_err(|_| RecoveryError::new("Could not stage unpacked file.", 500))?,
+            );
+            let mut hasher = Sha256::new();
+            let mut entry_len = 0_u64;
+
+            loop {
+                let n = limited.read(&mut copy_buf).map_err(|_| {
+                    RecoveryError::new("Backup archive could not be unpacked.", 400)
+                })?;
+                if n == 0 {
+                    break;
+                }
+                entry_len = entry_len.saturating_add(n as u64);
+                total_expanded = total_expanded.saturating_add(n as u64);
+                if total_expanded > MAX_EXPANDED_BYTES {
+                    return Err(RecoveryError::new(
+                        "Backup archive exceeds the 1 GiB expanded size limit.",
+                        400,
+                    ));
+                }
+                hasher.update(&copy_buf[..n]);
+                out_file
+                    .write_all(&copy_buf[..n])
+                    .map_err(|_| RecoveryError::new("Could not stage unpacked file.", 500))?;
+            }
+            out_file
+                .flush()
+                .map_err(|_| RecoveryError::new("Could not stage unpacked file.", 500))?;
+
+            let digest = format!("{:x}", hasher.finalize());
+            if entry_len != expected.size || digest != expected.sha256 {
+                return Err(RecoveryError::new(
+                    format!("Backup checksum mismatch for {entry_name}."),
+                    400,
+                ));
+            }
+
+            seen_files.insert(entry_name, (entry_len, digest));
+        }
+
+        let Some(manifest) = manifest_opt else {
+            return Err(RecoveryError::new(
+                "Backup archive is incomplete or failed checksum verification.",
+                400,
+            ));
+        };
+        if seen_files.len() != expected_files.len() {
+            return Err(RecoveryError::new(
+                "Backup archive is incomplete or failed checksum verification.",
+                400,
+            ));
+        }
+        if manifest.schema != expected_schema {
+            return Err(RecoveryError::new(
+                "Backup database schema does not match this MusicDeck build.",
+                400,
+            ));
+        }
+        Ok(manifest)
+    }
+
+    /// Unpacks a `.tar.gz` backup archive from an on-disk file into `stage_dir`, streaming
+    /// directly to disk with bounded memory and verifying `manifest.json`, per-file SHA-256
+    /// digests, schema hash compatibility, and SQLite integrity.
+    pub async fn unpack_and_validate_restore_file(
+        &self,
+        archive_path: &Path,
+        stage_dir: &Path,
+    ) -> Result<BackupManifest, RecoveryError> {
+        let meta = tokio::fs::metadata(archive_path)
+            .await
+            .map_err(|_| RecoveryError::new("Backup file could not be read.", 400))?;
+        if meta.len() == 0 {
+            return Err(RecoveryError::new("Backup file is empty.", 400));
+        }
+        if meta.len() > MAX_BACKUP_UPLOAD {
+            return Err(RecoveryError::new("Backup upload exceeds 256 MiB.", 413));
+        }
+
+        let Some(pool) = &self.db else {
+            return Err(RecoveryError::new("Database is unavailable.", 503));
+        };
+        let expected_schema = compute_database_schema_hash(pool).await?;
+
+        let archive_path_owned = archive_path.to_path_buf();
+        let stage_dir_owned = stage_dir.to_path_buf();
+        let expected_schema_owned = expected_schema.clone();
+        let manifest = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(&archive_path_owned)
+                .map_err(|_| RecoveryError::new("Backup file could not be read.", 400))?;
+            let reader = BufReader::with_capacity(64 * 1024, file);
+            Self::unpack_archive_reader_sync(reader, &stage_dir_owned, &expected_schema_owned)
+        })
+        .await
+        .map_err(|_| RecoveryError::new("Restore unpack worker failed.", 500))??;
+
+        parse_and_validate_staged_config(&stage_dir.join("config.json"))?;
+        Self::inspect_sqlite_snapshot(&stage_dir.join("database.sqlite"), &expected_schema).await?;
+        Ok(manifest)
+    }
+
     /// Unpacks a `.tar.gz` backup archive into `stage_dir`, verifying `manifest.json`,
     /// per-file SHA-256 digests, schema hash compatibility, and SQLite integrity.
     pub async fn unpack_and_validate_restore(
@@ -827,150 +1075,18 @@ impl BackupRestoreService {
         };
         let expected_schema = compute_database_schema_hash(pool).await?;
 
-        std::fs::create_dir_all(stage_dir)
-            .map_err(|_| RecoveryError::new("Could not create restore staging directory.", 500))?;
-
-        let manifest: BackupManifest = {
-            let decoder = GzDecoder::new(archive_bytes);
-            let mut archive = Archive::new(decoder);
-            let mut manifest_opt: Option<BackupManifest> = None;
-            let mut expected_files: HashMap<String, BackupManifestFile> = HashMap::new();
-            let mut seen_files: HashMap<String, (u64, String)> = HashMap::new();
-            let mut total_expanded = 0_u64;
-
-            let entries = archive
-                .entries()
-                .map_err(|_| RecoveryError::new("Backup archive could not be unpacked.", 400))?;
-
-            for entry_res in entries {
-                let mut entry = entry_res.map_err(|_| {
-                    RecoveryError::new("Backup archive could not be unpacked.", 400)
-                })?;
-                if entry.header().entry_type() != EntryType::Regular {
-                    return Err(RecoveryError::new(
-                        "Backup archive may contain only regular files.",
-                        400,
-                    ));
-                }
-                let raw_entry_path = entry
-                    .path()
-                    .map_err(|_| RecoveryError::new("Invalid archive entry path.", 400))?
-                    .into_owned();
-                let entry_name = validate_archive_entry_path_safety(&raw_entry_path)?;
-
-                if manifest_opt.is_none() {
-                    if entry_name != "manifest.json" {
-                        return Err(RecoveryError::new(
-                            "Backup archive must begin with manifest.json.",
-                            400,
-                        ));
-                    }
-                    let mut m_bytes = Vec::new();
-                    entry.read_to_end(&mut m_bytes).map_err(|_| {
-                        RecoveryError::new("Backup archive could not be unpacked.", 400)
-                    })?;
-                    if m_bytes.len() > MAX_MANIFEST_BYTES {
-                        return Err(RecoveryError::new("Backup manifest is too large.", 400));
-                    }
-                    let parsed: BackupManifest = serde_json::from_slice(&m_bytes)
-                        .map_err(|_| RecoveryError::new("Invalid backup manifest.", 400))?;
-                    if parsed.format != "musicdeck-system"
-                        || parsed.version != 1
-                        || parsed.media_included
-                        || parsed.files.len() < 2
-                    {
-                        return Err(RecoveryError::new("Invalid backup manifest.", 400));
-                    }
-                    for f in &parsed.files {
-                        if !is_valid_backup_archive_path(&f.path)
-                            || expected_files.insert(f.path.clone(), f.clone()).is_some()
-                        {
-                            return Err(RecoveryError::new(
-                                "Backup manifest contains an invalid or duplicate file path.",
-                                400,
-                            ));
-                        }
-                    }
-                    if !expected_files.contains_key("database.sqlite")
-                        || !expected_files.contains_key("config.json")
-                    {
-                        return Err(RecoveryError::new(
-                            "Backup manifest must include database.sqlite and config.json.",
-                            400,
-                        ));
-                    }
-                    manifest_opt = Some(parsed);
-                    continue;
-                }
-
-                let Some(expected) = expected_files.get(&entry_name) else {
-                    return Err(RecoveryError::new(
-                        "Backup archive contains an unexpected file.",
-                        400,
-                    ));
-                };
-                if seen_files.contains_key(&entry_name) {
-                    return Err(RecoveryError::new(
-                        "Backup archive contains a duplicate file.",
-                        400,
-                    ));
-                }
-
-                let mut file_bytes = Vec::new();
-                entry.read_to_end(&mut file_bytes).map_err(|_| {
-                    RecoveryError::new("Backup archive could not be unpacked.", 400)
-                })?;
-                total_expanded = total_expanded.saturating_add(file_bytes.len() as u64);
-                if total_expanded > MAX_EXPANDED_BYTES {
-                    return Err(RecoveryError::new(
-                        "Backup archive exceeds the 1 GiB expanded size limit.",
-                        400,
-                    ));
-                }
-
-                let digest = sha256_bytes(&file_bytes);
-                if file_bytes.len() as u64 != expected.size || digest != expected.sha256 {
-                    return Err(RecoveryError::new(
-                        format!("Backup checksum mismatch for {entry_name}."),
-                        400,
-                    ));
-                }
-
-                let target = stage_dir.join(&entry_name);
-                if !target.starts_with(stage_dir) {
-                    return Err(RecoveryError::new(
-                        "Archive entry path escaped staging directory boundary.",
-                        400,
-                    ));
-                }
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).ok();
-                }
-                std::fs::write(&target, &file_bytes)
-                    .map_err(|_| RecoveryError::new("Could not stage unpacked file.", 500))?;
-                seen_files.insert(entry_name, (file_bytes.len() as u64, digest));
-            }
-
-            let Some(manifest) = manifest_opt else {
-                return Err(RecoveryError::new(
-                    "Backup archive is incomplete or failed checksum verification.",
-                    400,
-                ));
-            };
-            if seen_files.len() != expected_files.len() {
-                return Err(RecoveryError::new(
-                    "Backup archive is incomplete or failed checksum verification.",
-                    400,
-                ));
-            }
-            if manifest.schema != expected_schema {
-                return Err(RecoveryError::new(
-                    "Backup database schema does not match this MusicDeck build.",
-                    400,
-                ));
-            }
-            manifest
-        };
+        let owned_bytes = archive_bytes.to_vec();
+        let stage_dir_owned = stage_dir.to_path_buf();
+        let expected_schema_owned = expected_schema.clone();
+        let manifest = tokio::task::spawn_blocking(move || {
+            Self::unpack_archive_reader_sync(
+                std::io::Cursor::new(owned_bytes),
+                &stage_dir_owned,
+                &expected_schema_owned,
+            )
+        })
+        .await
+        .map_err(|_| RecoveryError::new("Restore unpack worker failed.", 500))??;
 
         parse_and_validate_staged_config(&stage_dir.join("config.json"))?;
         Self::inspect_sqlite_snapshot(&stage_dir.join("database.sqlite"), &expected_schema).await?;
@@ -1006,7 +1122,33 @@ impl BackupRestoreService {
             .db
             .as_ref()
             .ok_or_else(|| RecoveryError::new("Database is unavailable.", 503))?;
-        self.restore_from_archive_inner(pool, archive_bytes).await
+        self.restore_from_archive_inner(pool, RestoreArchiveSource::Bytes(archive_bytes))
+            .await
+    }
+
+    pub(crate) async fn restore_from_archive_file_guarded(
+        &self,
+        archive_path: &Path,
+        guard: &RestoreGuard,
+    ) -> Result<RestoreOutcome, RecoveryError> {
+        self.restore_state.validate(guard)?;
+        self.ensure_recovery_complete()?;
+        if self.config.database_path() == ":memory:" {
+            return Err(RecoveryError::new(
+                "System recovery requires a persistent SQLite database.",
+                409,
+            ));
+        }
+        let pool = self
+            .db
+            .as_ref()
+            .ok_or_else(|| RecoveryError::new("Database is unavailable.", 503))?;
+        self.restore_from_archive_inner(pool, RestoreArchiveSource::File(archive_path))
+            .await
+    }
+
+    pub(crate) fn recovery_temp_dir(&self) -> &Path {
+        &self.paths.recovery
     }
 
     async fn prepare_rollback(
@@ -1049,7 +1191,7 @@ impl BackupRestoreService {
     async fn restore_from_archive_inner(
         &self,
         pool: &DbPool,
-        archive_bytes: &[u8],
+        source: RestoreArchiveSource<'_>,
     ) -> Result<RestoreOutcome, RecoveryError> {
         for dir in [&self.paths.root, &self.paths.recovery, &self.paths.backups] {
             tokio::fs::create_dir_all(dir)
@@ -1066,10 +1208,16 @@ impl BackupRestoreService {
             None,
         );
 
-        let manifest = match self
-            .unpack_and_validate_restore(archive_bytes, &stage_dir)
-            .await
-        {
+        let unpack_res = match source {
+            RestoreArchiveSource::Bytes(bytes) => {
+                self.unpack_and_validate_restore(bytes, &stage_dir).await
+            }
+            RestoreArchiveSource::File(path) => {
+                self.unpack_and_validate_restore_file(path, &stage_dir).await
+            }
+        };
+
+        let manifest = match unpack_res {
             Ok(m) => m,
             Err(err) => {
                 let _ = tokio::fs::remove_dir_all(&stage_dir).await;

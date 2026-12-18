@@ -225,7 +225,19 @@ pub(super) async fn restore_playlist_recordings(
             .map_err(database_error)?;
     }
 
+    let mut touched_playlists: HashSet<String> = HashSet::new();
     for (old, new) in missing {
+        let affected: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT playlist_id FROM playlist_items
+             WHERE connection_id=? AND provider_track_id=? AND external_track_json IS NULL",
+        )
+        .bind(connection_id)
+        .bind(&old)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        touched_playlists.extend(affected);
+
         sqlx::query(
             "UPDATE playlist_items SET provider_track_id=?, library_track_id=?
              WHERE connection_id=? AND provider_track_id=? AND external_track_json IS NULL",
@@ -237,6 +249,13 @@ pub(super) async fn restore_playlist_recordings(
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
+    }
+    for playlist_id in &touched_playlists {
+        sqlx::query("UPDATE playlists SET edit_revision = edit_revision + 1 WHERE id = ?")
+            .bind(playlist_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
     }
 
     // An automatic repair advances the revision via playlist item triggers. Allow an import retry

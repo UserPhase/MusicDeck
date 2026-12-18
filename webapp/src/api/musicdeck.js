@@ -185,8 +185,8 @@ export async function previewSmartPlaylist(rules, signal, options) {
   });
   return { ...result, tracks: result.tracks.map(toSong) };
 }
-export async function getSmartPlaylistTracks(id, offset = 0, limit = 500) {
-  const result = await request(`/api/v1/smart-playlists/${encodeURIComponent(id)}/tracks?${new URLSearchParams({ offset, limit })}`);
+export async function getSmartPlaylistTracks(id, offset = 0, limit = 500, signal) {
+  const result = await request(`/api/v1/smart-playlists/${encodeURIComponent(id)}/tracks?${new URLSearchParams({ offset, limit })}`, signal ? { signal } : undefined);
   return { ...result, tracks: result.tracks.map(toSong) };
 }
 
@@ -276,8 +276,12 @@ function toPlaylist(playlist) {
 }
 
 setPlaylistCommandNotifier((result, playlistId) => {
+  const summaryOnly = Boolean(result.playlist && !Array.isArray(result.playlist.tracks));
+  const playlist = result.playlist
+    ? { ...toPlaylist(result.playlist), ...(result.window && { window: result.window }) }
+    : null;
   window.dispatchEvent(new CustomEvent("playlistsChanged", { detail: {
-    playlistId, playlist: result.playlist ? toPlaylist(result.playlist) : null, deletedAt: result.deletedAt,
+    playlistId, playlist, summaryOnly, deletedAt: result.deletedAt,
   } }));
 });
 
@@ -751,10 +755,10 @@ export async function getRandomSongs(limit = 10, signal) {
   return (data.tracks || []).map(toSong);
 }
 
-export async function getAlbum(albumId) {
+export async function getAlbum(albumId, signal) {
   const [albumData, tracksData] = await Promise.all([
-    request(`/api/albums/${encodeURIComponent(albumId)}`),
-    request(`/api/albums/${encodeURIComponent(albumId)}/tracks`),
+    request(`/api/albums/${encodeURIComponent(albumId)}`, signal ? { signal } : undefined),
+    request(`/api/albums/${encodeURIComponent(albumId)}/tracks`, signal ? { signal } : undefined),
   ]);
 
   return toAlbum(
@@ -841,8 +845,10 @@ export async function getCollectorCatalog(includeAlbums, signal) {
   };
 }
 
-export async function getArtists(signal) {
-  const data = await request("/api/artists", { signal });
+export async function getArtists(signal, options = undefined) {
+  const limit = options?.limit;
+  const suffix = limit !== undefined && limit !== null ? `?limit=${encodeURIComponent(limit)}` : "";
+  const data = await request(`/api/artists${suffix}`, { signal });
   return (data.artists || []).map((artist) => toArtist(artist));
 }
 
@@ -1153,24 +1159,24 @@ export async function addSongToPlaylist(playlistId, songId) {
 export async function reorderPlaylistItems(playlistId, itemIds, expectedItemIds) {
   if (playlistCommands.getSnapshot().owner) {
     const result = await playlistCommands.execute(String(playlistId), { kind: "reorder", itemIds, expectedItemIds });
-    return toPlaylist(result.playlist);
+    return { ...toPlaylist(result.playlist), ...(result.window && { window: result.window }) };
   }
   const data = await request(`/api/v1/playlists/${encodeURIComponent(playlistId)}/reorder`, {
     method: "POST", body: JSON.stringify({ itemIds, expectedItemIds }),
   });
-  return toPlaylist(data.playlist);
+  return { ...toPlaylist(data.playlist), ...(data.window && { window: data.window }) };
 }
 
 export async function editPlaylistTracks(playlistId, edit) {
   if (playlistCommands.getSnapshot().owner) {
     const { action, ...payload } = edit;
     const result = await playlistCommands.execute(String(playlistId), { kind: action, ...payload });
-    return toPlaylist(result.playlist);
+    return { ...toPlaylist(result.playlist), ...(result.window && { window: result.window }) };
   }
   const data = await request(`/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks/batch`, {
     method: "POST", body: JSON.stringify(edit),
   });
-  return toPlaylist(data.playlist);
+  return { ...toPlaylist(data.playlist), ...(data.window && { window: data.window }) };
 }
 
 export async function updatePlaylist(playlistId, songIdToAdd = null) {
@@ -1185,15 +1191,31 @@ export async function updatePlaylist(playlistId, songIdToAdd = null) {
 }
 
 export async function removeSongFromPlaylist(playlistId, songIndex) {
-  const playlist = await getPlaylist(playlistId);
-  const song = playlist?.entry?.[songIndex];
+  let windowed;
+  if (songIndex < 200) {
+    windowed = await getPlaylist(playlistId, undefined, { window: { offset: 0, limit: Math.max(1, songIndex + 1) } });
+  } else {
+    const head = await getPlaylist(playlistId, undefined, { window: { offset: 0, limit: 1 } });
+    if (!head) return;
+    windowed = await getPlaylist(playlistId, undefined, {
+      window: {
+        offset: songIndex,
+        limit: 1,
+        ...(head.editRevision !== undefined && head.sharingRevision !== undefined
+          ? { editRevision: head.editRevision, sharingRevision: head.sharingRevision }
+          : {}),
+      },
+    });
+  }
+  const baseOffset = windowed?.window?.offset ?? 0;
+  const song = windowed?.entry?.[songIndex - baseOffset];
 
   if (!song) {
     return;
   }
 
   if (playlistCommands.getSnapshot().owner && song.playlistItemId) {
-    await playlistCommands.execute(String(playlistId), { kind: "remove", itemIds: [song.playlistItemId], expectedItemIds: playlist.itemIds }); return;
+    await playlistCommands.execute(String(playlistId), { kind: "remove", itemIds: [song.playlistItemId] }); return;
   }
 
   await request(
@@ -1267,8 +1289,12 @@ export async function hydrateExternalPreviews(tracks) {
   return data.tracks || [];
 }
 
-export async function getRecentlyPlayed({ tasteOnly = false } = {}) {
-  const data = await request(`/api/recently-played${tasteOnly ? "?tasteOnly=1" : ""}`);
+export async function getRecentlyPlayed({ tasteOnly = false, limit } = {}) {
+  const params = new URLSearchParams();
+  if (tasteOnly) params.set("tasteOnly", "1");
+  if (Number.isInteger(limit) && limit > 0) params.set("limit", String(limit));
+  const query = params.toString();
+  const data = await request(`/api/recently-played${query ? `?${query}` : ""}`);
   return (data.tracks || []).map(toSong);
 }
 

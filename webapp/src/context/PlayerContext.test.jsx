@@ -22,6 +22,7 @@ import {
 } from "./PlayerContext";
 import { createQueueSnapshot, queueStorageKey } from "../utils/queuePersistence";
 import * as remoteSessionModule from "../hooks/useRemoteSession";
+import { setDesktopForeground } from "../services/visualActivity";
 import { playlistOrder, playlistPlaybackContext } from "../utils/playlistPlayback";
 
 import {
@@ -3530,13 +3531,62 @@ test.each([999, 1000, 1001])("resolves a %i-entry playlist with duplicate tracks
     startDeckPlaying(audio, 200, 0);
     fireEvent.playing(audio);
     await act(async () => { await result; });
-    expect(getPlaylist).toHaveBeenCalledWith(playlist.id, controller.signal, { cache: "no-store" });
+    expect(getPlaylist).toHaveBeenCalledWith(playlist.id, controller.signal, {
+      cache: "no-store", window: { offset: 0, limit: 200 },
+    });
     const queue = adapter.queue();
     expect(queue.shuffle).toBe(false);
     expect(queue.entries.map(row => [row.trackId, row.resume.occurrenceId]))
       .toEqual(entry.map(track => [track.id, track.playlistItemId]));
     expect(new Set(queue.entries.map(row => row.occurrenceId)).size).toBe(count);
     expect(queue.context).toMatchObject({ id: playlist.id, type: "playlist" });
+  } finally { view.unmount(); hook.mockRestore(); }
+});
+
+test("remote PLAY_PLAYLIST paginates across revision-pinned playlist windows", async () => {
+  let adapter;
+  const session = remoteSessionModule.useRemoteSession();
+  const hook = jest.spyOn(remoteSessionModule, "useRemoteSession").mockImplementation((_user, player) => {
+    adapter = player;
+    return session;
+  });
+  const entry = [
+    { id: "song-1", playlistItemId: "occ-0", title: "Track One", artist: "Artist" },
+    { id: "song-2", playlistItemId: "occ-1", title: "Track Two", artist: "Artist" },
+    { id: "song-3", playlistItemId: "occ-2", title: "Track Three", artist: "Artist" },
+  ];
+  const playlistView = { query: "", sort: "custom", descending: false, locale: "en-US" };
+  const page1 = {
+    id: "windowed-remote-playlist", name: "Windowed Set", songCount: 3, editRevision: 9, sharingRevision: 2,
+    itemIds: ["occ-0", "occ-1"], entry: entry.slice(0, 2), window: { offset: 0, nextOffset: 2 },
+  };
+  const page2 = {
+    id: "windowed-remote-playlist", name: "Windowed Set", songCount: 3, editRevision: 9, sharingRevision: 2,
+    itemIds: ["occ-2"], entry: entry.slice(2), window: { offset: 2, nextOffset: null },
+  };
+  const view = renderPlayer({ userId: "remote-windowed-playlist" });
+  getPlaylist.mockResolvedValueOnce(page1).mockResolvedValueOnce(page2);
+  try {
+    await playerReady();
+    const controller = new AbortController();
+    let result;
+    await act(async () => {
+      result = adapter.command({ type: "PLAY_PLAYLIST", selection: {
+        playlistId: page1.id, startIndex: 0, fromHere: false, view: playlistView, order: playlistOrder(entry),
+      } }, controller.signal);
+    });
+    await waitFor(() => expect(screen.getByTestId("current-song")).toHaveTextContent("song-1"));
+    const audio = activeAudio(view.container);
+    startDeckPlaying(audio, 200, 0);
+    fireEvent.playing(audio);
+    await act(async () => { await result; });
+    expect(getPlaylist).toHaveBeenNthCalledWith(1, page1.id, controller.signal, {
+      cache: "no-store", window: { offset: 0, limit: 200 },
+    });
+    expect(getPlaylist).toHaveBeenNthCalledWith(2, page1.id, controller.signal, {
+      cache: "no-store", window: { offset: 2, limit: 200, editRevision: 9, sharingRevision: 2 },
+    });
+    expect(adapter.queue().entries.map(row => row.resume.occurrenceId)).toEqual(["occ-0", "occ-1", "occ-2"]);
   } finally { view.unmount(); hook.mockRestore(); }
 });
 
@@ -3697,4 +3747,144 @@ test("local controls play, seek and advance without the hub or background endpoi
     expect(hook.mock.calls.every(([userId]) => userId === null)).toBe(true);
     expect(request.mock.calls.some(([url]) => url.includes("/queue-session"))).toBe(false);
   } finally { view.unmount(); hook.mockRestore(); }
+});
+
+test("desktop playback reports canFenceBackgroundOutput as true while playing so losing focus does not pause", async () => {
+  localStorage.clear();
+  const prevDesktop = window.__MUSICDECK_DESKTOP__;
+  window.__MUSICDECK_DESKTOP__ = true;
+  let adapter;
+  const session = {
+    status: "connected", devices: [], deviceId: "desk", activeDevice: null, isRemote: false,
+    enabled: true, busy: false, error: "", name: "Desk", command: jest.fn(),
+    transfer: jest.fn(), enable: jest.fn(), rename: jest.fn(), clearError: jest.fn(),
+  };
+  const hook = jest.spyOn(remoteSessionModule, "useRemoteSession").mockImplementation((_user, player) => {
+    adapter = player;
+    return session;
+  });
+  const view = renderPlayer();
+  try {
+    await playerReady();
+    fireEvent.click(screen.getByRole("button", { name: "context-first" }));
+    await waitFor(() => expect(activeAudio(view.container)).toHaveAttribute("src", expect.stringMatching(/\/stream\/song-1|\/api\/tracks\/song-1\/stream/)));
+    const audio = activeAudio(view.container);
+    startDeckPlaying(audio, 200, 12);
+    fireEvent.loadedMetadata(audio);
+    fireEvent.playing(audio);
+
+    expect(screen.getByTestId("is-playing")).toHaveTextContent("true");
+    expect(adapter.canFenceBackgroundOutput()).toBe(true);
+    act(() => setDesktopForeground(false));
+    expect(audio.paused).toBe(false);
+    expect(screen.getByTestId("is-playing")).toHaveTextContent("true");
+  } finally {
+    setDesktopForeground(null);
+    view.unmount();
+    hook.mockRestore();
+    if (prevDesktop === undefined) delete window.__MUSICDECK_DESKTOP__;
+    else window.__MUSICDECK_DESKTOP__ = prevDesktop;
+  }
+});
+
+test("Android hardware volume events adjust remote device volume optimistically and sync active state", async () => {
+  const postMessage = jest.fn();
+  window.musicdeckAndroidRemoteVolume = { postMessage };
+  const command = jest.fn(async () => {});
+  const gamingPc = {
+    device_id: "gaming-pc",
+    device_name: "Gaming PC",
+    device_type: "computer",
+    is_active_player: true,
+    can_receive: true,
+    current_track: { id: "song-1", title: "Song one", artist: "Artist", album: "Album" },
+    position_ms: 15000,
+    duration_ms: 180000,
+    playing: true,
+    volume: 0.4,
+  };
+  const hook = jest.spyOn(remoteSessionModule, "useRemoteSession").mockReturnValue({
+    status: "connected",
+    devices: [gamingPc],
+    deviceId: "phone",
+    activeDevice: gamingPc,
+    isRemote: true,
+    enabled: true,
+    busy: false,
+    error: "",
+    name: "Phone",
+    command,
+    transfer: jest.fn(),
+    enable: jest.fn(),
+    rename: jest.fn(),
+    clearError: jest.fn(),
+  });
+  const hudEvents = [];
+  const onHud = (event) => hudEvents.push(event.detail);
+  window.addEventListener("musicdeck:remote-volume-hud", onHud);
+
+  const view = renderPlayer();
+  try {
+    await waitFor(() => expect(screen.getByTestId("volume")).toHaveTextContent("0.4"));
+    expect(postMessage).toHaveBeenCalledWith(JSON.stringify({
+      active: true,
+      volume: 0.4,
+      deviceName: "Gaming PC",
+    }));
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent("musicdeck:android-remote-volume", {
+        detail: { volume: 0.45, direction: 1 },
+      }));
+    });
+
+    expect(screen.getByTestId("volume")).toHaveTextContent("0.45");
+    expect(command).toHaveBeenCalledWith({ type: "SET_VOLUME", volume: 0.45 });
+    expect(hudEvents).toEqual([{ volume: 0.45, deviceName: "Gaming PC" }]);
+  } finally {
+    window.removeEventListener("musicdeck:remote-volume-hud", onHud);
+    view.unmount();
+    hook.mockRestore();
+    delete window.musicdeckAndroidRemoteVolume;
+  }
+});
+
+test("hydrates cached recently played immediately while server history loads and updates cache on response", async () => {
+  localStorage.clear();
+  localStorage.setItem(
+    "musicdeck:offline-recently-played:v1:user-1",
+    JSON.stringify({
+      updatedAt: Date.now(),
+      tracks: [{ id: "cached-1", title: "Cached Recent", artist: "Artist", playedAt: "2026-12-10T00:00:00Z" }],
+    }),
+  );
+
+  let resolveRecent;
+  getRecentlyPlayed.mockImplementationOnce(() => new Promise((resolve) => { resolveRecent = resolve; }));
+
+  function RecentProbe() {
+    const { recentlyPlayed, recentHistoryLoading } = usePlayer();
+    return (
+      <>
+        <div data-testid="recent-loading">{String(recentHistoryLoading)}</div>
+        <div data-testid="recent-titles">{recentlyPlayed.map((item) => item.title).join(",")}</div>
+      </>
+    );
+  }
+
+  const view = renderPlayer();
+  view.rerenderPlayer(<RecentProbe />);
+  try {
+    await waitFor(() => expect(screen.getByTestId("recent-titles")).toHaveTextContent("Cached Recent"));
+    expect(screen.getByTestId("recent-loading")).toHaveTextContent("false");
+
+    await act(async () => {
+      resolveRecent([{ id: "fresh-1", title: "Fresh Recent", artist: "Artist", playedAt: "2026-12-11T00:00:00Z" }]);
+    });
+
+    await waitFor(() => expect(screen.getByTestId("recent-titles")).toHaveTextContent("Fresh Recent"));
+    expect(localStorage.getItem("musicdeck:offline-recently-played:v1:user-1")).toContain("Fresh Recent");
+  } finally {
+    view.unmount();
+  }
 });

@@ -46,6 +46,10 @@ import CustomCssStyle, {
 import Home from "./pages/Home";
 import Library from "./pages/Library";
 import Login from "./pages/Login.jsx";
+import Playlists from "./pages/Playlists";
+import Playlist from "./pages/Playlist";
+import Liked from "./pages/Liked.jsx";
+import Album from "./pages/Album";
 
 import {
   PlayerProvider,
@@ -67,6 +71,7 @@ import { PartyHostBridge } from "./components/playlists/PlaylistPartyPanel";
 import PlaylistUndoShortcuts from "./components/playlists/PlaylistUndoShortcuts";
 import TrackActionFeedback from "./components/TrackActionFeedback";
 import useAutoDownloadSync from "./hooks/useAutoDownloadSync";
+import { useOfflineLibraryWarmup } from "./hooks/useOfflineLibraryWarmup";
 import { markAppShellReady } from "./services/serviceWorkerRegistration";
 import useGlobalHotkeys from "./hooks/useGlobalHotkeys";
 import DesktopServerModal from "./components/desktop/DesktopServerModal";
@@ -81,14 +86,10 @@ const AdminSidebar = lazy(() => import("./components/admin/AdminSidebar"));
 const Tracks = lazy(() => import("./pages/Tracks"));
 const Albums = lazy(() => import("./pages/Albums"));
 const Artists = lazy(() => import("./pages/Artists"));
-const Playlists = lazy(() => import("./pages/Playlists"));
 const SmartPlaylists = lazy(() => import("./pages/SmartPlaylists"));
 const LibraryHealth = lazy(() => import("./pages/LibraryHealth"));
-const Album = lazy(() => import("./pages/Album"));
-const Playlist = lazy(() => import("./pages/Playlist"));
 const Artist = lazy(() => import("./pages/Artist"));
 const ArtistExternalAlbum = lazy(() => import("./pages/ArtistExternalAlbum"));
-const Liked = lazy(() => import("./pages/Liked.jsx"));
 const ListeningActivity = lazy(() => import("./pages/ListeningActivity"));
 const Search = lazy(() => import("./pages/Search"));
 const Explore = lazy(() => import("./pages/Explore"));
@@ -135,6 +136,7 @@ function AdminLayout() {
 function AuthenticatedApp({ offlineOnly = false } = {}) {
   const session = useAuth()?.session;
   const downloadSync = useAutoDownloadSync(!offlineOnly);
+  useOfflineLibraryWarmup(session?.id ? String(session.id) : null, !offlineOnly && Boolean(session?.id));
   useEffect(() => (offlineOnly ? undefined : refreshPlaylistsOnFocus()), [offlineOnly]);
   const location = useLocation();
   const {

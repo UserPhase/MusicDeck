@@ -582,7 +582,8 @@ pub fn run() {
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("musicdeck-desktop"));
             let initial_config = load_config(&config_dir);
-            app.manage(offline_storage::OfflineStorage::open(&config_dir));
+            let offline_storage = Arc::new(offline_storage::OfflineStorage::open(&config_dir));
+            app.manage(Arc::clone(&offline_storage));
             let start_minimized = initial_config.start_minimized;
             let connection = Arc::new(Mutex::new(DesktopConnection::new(initial_config)));
             let http_client = reqwest::Client::builder()
@@ -595,6 +596,7 @@ pub fn run() {
                 Arc::clone(&connection),
                 config_dir.clone(),
                 http_client.clone(),
+                offline_storage,
             );
 
             app.manage(DesktopState {

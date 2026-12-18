@@ -38,6 +38,7 @@ use axum::routing::{get, post, put};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::Row;
 
 use crate::auth::AuthenticatedUser;
 use crate::catalog::{CatalogService, LibraryService, SourceResolver};
@@ -287,21 +288,115 @@ fn local_and_external_tracks_match(
     local_dur == 0 || ext_dur == 0 || (local_dur - ext_dur).abs() <= 20
 }
 
+const ALBUM_ENRICHMENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+const ALBUM_ENRICHMENT_CACHE_MAX: usize = 1_000;
+
+#[derive(Clone)]
+struct CachedAlbumEnrichment {
+    tracks: Vec<Value>,
+    local_count: usize,
+    cached_at: std::time::Instant,
+}
+
+static ALBUM_ENRICHMENT_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, CachedAlbumEnrichment>>,
+> = std::sync::OnceLock::new();
+
+fn external_value_to_unified_item(ext: &Value) -> crate::catalog::UnifiedCatalogItem {
+    let title = ext
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let artist = ext
+        .get("artist")
+        .or_else(|| ext.get("artistName"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let duration_seconds = ext
+        .get("durationSeconds")
+        .or_else(|| ext.get("metadata").and_then(|m| m.get("durationSeconds")))
+        .and_then(Value::as_u64)
+        .and_then(|d| u32::try_from(d).ok());
+    let hints = ext.get("identityHints").or_else(|| ext.get("identity_hints"));
+    let music_brainz_id = hints
+        .and_then(|h| h.get("musicBrainzId").or_else(|| h.get("music_brainz_id")))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let isrc = hints
+        .and_then(|h| h.get("isrc"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let identity_hints = if music_brainz_id.is_some() || isrc.is_some() {
+        Some(crate::providers::IdentityHints {
+            music_brainz_id,
+            isrc,
+            upc: None,
+        })
+    } else {
+        None
+    };
+    crate::catalog::UnifiedCatalogItem {
+        id: ext
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        item_type: crate::catalog::CatalogEntityType::Track,
+        provider: "external".into(),
+        title,
+        artist,
+        artist_credits: None,
+        album: None,
+        duration_seconds,
+        artwork: None,
+        identity_hints,
+        identity: None,
+    }
+}
+
 fn merge_local_and_external_album_tracks(
     local_candidates: &[crate::catalog::Available<crate::providers::Track>],
     album_local_tracks: &[crate::catalog::Available<crate::providers::Track>],
     external_tracks: &[Value],
     append_unmatched_local: bool,
 ) -> (Vec<Value>, usize) {
+    let matcher = crate::catalog::merge::TrackRecordingMatcher::new(
+        local_candidates.iter().map(|lt| &lt.item),
+    );
+    let by_id: HashMap<&str, &crate::catalog::Available<crate::providers::Track>> =
+        local_candidates
+            .iter()
+            .map(|lt| (lt.item.id.as_str(), lt))
+            .collect();
+    // Secondary bucket by normalized title_key for substring artist matching fallback
+    let mut by_title_key: HashMap<String, Vec<usize>> = HashMap::with_capacity(local_candidates.len());
+    for (idx, lt) in local_candidates.iter().enumerate() {
+        by_title_key
+            .entry(recording_title_key(&lt.item.title))
+            .or_default()
+            .push(idx);
+    }
+
     let mut matched_local_ids = HashSet::new();
     let mut merged = Vec::with_capacity(external_tracks.len() + album_local_tracks.len());
     let mut local_count = 0usize;
 
     for ext_tr in external_tracks {
-        if let Some(local_match) = local_candidates
-            .iter()
-            .find(|lt| local_and_external_tracks_match(&lt.item, ext_tr))
-        {
+        let candidate = external_value_to_unified_item(ext_tr);
+        let local_match = matcher
+            .find(&candidate)
+            .and_then(|id| by_id.get(id).copied())
+            .or_else(|| {
+                let key = recording_title_key(&candidate.title);
+                by_title_key.get(&key).and_then(|indices| {
+                    indices
+                        .iter()
+                        .map(|&idx| &local_candidates[idx])
+                        .find(|lt| local_and_external_tracks_match(&lt.item, ext_tr))
+                })
+            });
+        if let Some(local_match) = local_match {
             matched_local_ids.insert(local_match.item.id.clone());
             local_count += 1;
             if let Ok(mut local_val) = serde_json::to_value(local_match) {
@@ -353,6 +448,29 @@ async fn resolve_local_album_with_external_tracks(
     prov_album_id: &str,
     stamped_album: &crate::catalog::Available<crate::providers::Album>,
 ) -> (Vec<Value>, usize) {
+    let external_allowed = (user.is_admin() || user.external_search_enabled)
+        && state
+            .privacy()
+            .is_external_allowed(crate::services::privacy::ExternalCategory::Metadata);
+
+    let cache_key = format!(
+        "{}:{}:{}",
+        prov.connection_id,
+        prov_album_id,
+        u8::from(external_allowed)
+    );
+    let cache = ALBUM_ENRICHMENT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if external_allowed {
+        let now = std::time::Instant::now();
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(&cache_key) {
+                if now.duration_since(entry.cached_at) < ALBUM_ENRICHMENT_CACHE_TTL {
+                    return (entry.tracks.clone(), entry.local_count);
+                }
+            }
+        }
+    }
+
     let raw_album_tracks = prov
         .provider
         .get_album_tracks(prov_album_id)
@@ -365,10 +483,6 @@ async fn resolve_local_album_with_external_tracks(
         }
     }
 
-    let external_allowed = (user.is_admin() || user.external_search_enabled)
-        && state
-            .privacy()
-            .is_external_allowed(crate::services::privacy::ExternalCategory::Metadata);
     if !external_allowed {
         let local_vals: Vec<Value> = stamped_album_tracks
             .iter()
@@ -380,9 +494,13 @@ async fn resolve_local_album_with_external_tracks(
 
     // Also include all local tracks for the same artist so tracks filed under singles/compilations match
     let mut local_candidates = stamped_album_tracks.clone();
+    let mut seen_candidate_ids: HashSet<String> = local_candidates
+        .iter()
+        .map(|c| c.item.id.clone())
+        .collect();
     if let Ok(all_tracks_res) = catalog.search(&stamped_album.item.artist_name, &["track"], None).await {
         for t in all_tracks_res.tracks {
-            if !local_candidates.iter().any(|c| c.item.id == t.item.id) {
+            if seen_candidate_ids.insert(t.item.id.clone()) {
                 local_candidates.push(t);
             }
         }
@@ -431,25 +549,65 @@ async fn resolve_local_album_with_external_tracks(
         None
     };
 
-    if let Some(detail) = ext_detail {
+    let result = if let Some(detail) = ext_detail {
         if let Some(ext_tracks) = detail.get("tracks").and_then(Value::as_array) {
             if !ext_tracks.is_empty() {
-                return merge_local_and_external_album_tracks(
+                merge_local_and_external_album_tracks(
                     &local_candidates,
                     &stamped_album_tracks,
                     ext_tracks,
                     true,
-                );
+                )
+            } else {
+                let local_vals: Vec<Value> = stamped_album_tracks
+                    .iter()
+                    .filter_map(|t| serde_json::to_value(t).ok())
+                    .collect();
+                let len = local_vals.len();
+                (local_vals, len)
+            }
+        } else {
+            let local_vals: Vec<Value> = stamped_album_tracks
+                .iter()
+                .filter_map(|t| serde_json::to_value(t).ok())
+                .collect();
+            let len = local_vals.len();
+            (local_vals, len)
+        }
+    } else {
+        let local_vals: Vec<Value> = stamped_album_tracks
+            .iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect();
+        let len = local_vals.len();
+        (local_vals, len)
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        let now = std::time::Instant::now();
+        if guard.len() >= ALBUM_ENRICHMENT_CACHE_MAX {
+            guard.retain(|_, v| now.duration_since(v.cached_at) < ALBUM_ENRICHMENT_CACHE_TTL);
+            if guard.len() >= ALBUM_ENRICHMENT_CACHE_MAX {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
             }
         }
+        guard.insert(
+            cache_key,
+            CachedAlbumEnrichment {
+                tracks: result.0.clone(),
+                local_count: result.1,
+                cached_at: now,
+            },
+        );
     }
 
-    let local_vals: Vec<Value> = stamped_album_tracks
-        .iter()
-        .filter_map(|t| serde_json::to_value(t).ok())
-        .collect();
-    let len = local_vals.len();
-    (local_vals, len)
+    result
 }
 
 async fn resolve_external_album_with_local_tracks(
@@ -676,12 +834,15 @@ async fn list_artists_handler(
         };
     }
 
-    match catalog.list_artists().await {
-        Ok(res) => Json(json!({
-            "artists": res.items,
-            "degraded": res.degraded,
-        }))
-        .into_response(),
+    match state.catalog_snapshots().artists(&catalog).await {
+        Ok(snapshot) => {
+            let cap = snapshot.items.len().min(500);
+            Json(json!({
+                "artists": &snapshot.items[..cap],
+                "degraded": snapshot.degraded,
+            }))
+            .into_response()
+        }
         Err(err) => send_error_response(StatusCode::BAD_GATEWAY, err.to_string(), "BACKEND_ERROR"),
     }
 }
@@ -1556,9 +1717,35 @@ async fn fetch_artwork_handler(
         Err(res) => return res,
     };
 
+    const ARTWORK_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    const ARTWORK_NEGATIVE_MAX: usize = 2_000;
+    static ARTWORK_NOT_FOUND_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+
+    let neg_key = format!("{artwork_id}:{}", size.unwrap_or(0));
+    let neg_cache = ARTWORK_NOT_FOUND_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    if let Ok(guard) = neg_cache.lock() {
+        if let Some(&ts) = guard.get(&neg_key) {
+            if now.duration_since(ts) < ARTWORK_NEGATIVE_TTL {
+                return send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND");
+            }
+        }
+    }
+
     match resolver.fetch_artwork(&artwork_id, size).await {
         Ok(stream_result) => proxy_upstream_stream(stream_result, None),
         Err(err) if err.all_not_found => {
+            if let Ok(mut guard) = neg_cache.lock() {
+                if guard.len() >= ARTWORK_NEGATIVE_MAX {
+                    guard.retain(|_, ts| now.duration_since(*ts) < ARTWORK_NEGATIVE_TTL);
+                    if guard.len() >= ARTWORK_NEGATIVE_MAX {
+                        guard.clear();
+                    }
+                }
+                guard.insert(neg_key, now);
+            }
             send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND")
         }
         Err(_) => send_error_response(
@@ -1593,40 +1780,70 @@ async fn get_favorite_tracks_handler(
         );
     };
 
-    let mut seen = TrackDedup::default();
-    let mut tracks = Vec::with_capacity(track_ids.len());
-    let mut degraded = false;
-    'favorites: for track_id in track_ids {
-        let Ok(candidates) = resolver.try_candidate_sources(&track_id, None).await else {
-            degraded = true;
-            continue;
-        };
-        let mut source_failed = false;
-        for candidate in candidates {
-            let track = match candidate
-                .provider
-                .provider
-                .get_track(&candidate.source.provider_item_id)
-                .await
-            {
-                Ok(Some(track)) => track,
-                Ok(None) | Err(crate::providers::ProviderError::NotFound { .. }) => continue,
-                Err(_) => {
-                    source_failed = true;
-                    continue;
+    let cached_snapshot = state.catalog_snapshots().cached_tracks();
+    let cached_by_id: HashMap<&str, &crate::catalog::Available<crate::providers::Track>> =
+        cached_snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .items
+                    .iter()
+                    .map(|track| (track.item.id.as_str(), track))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+    let mut resolved = stream::iter(track_ids)
+        .map(|track_id| {
+            let cached = cached_by_id.get(track_id.as_str()).copied().cloned();
+            let catalog = &catalog;
+            let resolver = &resolver;
+            async move {
+                if let Some(stamped) = cached {
+                    return (Some(stamped), false);
                 }
-            };
-            match catalog.stamp_track(track, &candidate.source.connection_id).await {
-                Ok(stamped) => {
-                    if seen.insert_track(&stamped.item) {
-                        tracks.push(stamped);
+                let Ok(candidates) = resolver.try_candidate_sources(&track_id, None).await else {
+                    return (None, true);
+                };
+                let mut source_failed = false;
+                for candidate in candidates {
+                    let track = match candidate
+                        .provider
+                        .provider
+                        .get_track(&candidate.source.provider_item_id)
+                        .await
+                    {
+                        Ok(Some(track)) => track,
+                        Ok(None) | Err(crate::providers::ProviderError::NotFound { .. }) => continue,
+                        Err(_) => {
+                            source_failed = true;
+                            continue;
+                        }
+                    };
+                    match catalog
+                        .stamp_track(track, &candidate.source.connection_id)
+                        .await
+                    {
+                        Ok(stamped) => return (Some(stamped), false),
+                        Err(_) => source_failed = true,
                     }
-                    continue 'favorites;
                 }
-                Err(_) => source_failed = true,
+                (None, source_failed)
             }
+        })
+        .buffered(8);
+
+    let mut seen = TrackDedup::default();
+    let mut tracks = Vec::new();
+    let mut degraded = false;
+    while let Some((stamped, failed)) = resolved.next().await {
+        if let Some(stamped) = stamped {
+            if seen.insert_track(&stamped.item) {
+                tracks.push(stamped);
+            }
+        } else {
+            degraded |= failed;
         }
-        degraded |= source_failed;
     }
 
     if degraded && tracks.is_empty() {
@@ -1692,27 +1909,85 @@ async fn delete_favorite_track_handler(
         && let Ok(remaining_ids) = list_favorite_track_ids(db, &auth.user.id).await
         && !remaining_ids.is_empty()
     {
-        let mut target_track = None;
-        for candidate in resolver.candidate_sources(&track_id, None).await {
-            if let Ok(Some(track)) = candidate
-                .provider
-                .provider
-                .get_track(&candidate.source.provider_item_id)
-                .await
-                && let Ok(stamped) = catalog
-                    .stamp_track(track, &candidate.source.connection_id)
+        let cached_snapshot = state.catalog_snapshots().cached_tracks();
+        let cached_by_id: HashMap<&str, &crate::providers::Track> = cached_snapshot
+            .as_ref()
+            .map(|snap| {
+                snap.items
+                    .iter()
+                    .map(|t| (t.item.id.as_str(), &t.item))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut target_track: Option<crate::providers::Track> =
+            cached_by_id.get(track_id.as_str()).map(|t| (*t).clone());
+        if target_track.is_none() {
+            for candidate in resolver.candidate_sources(&track_id, None).await {
+                if let Ok(Some(track)) = candidate
+                    .provider
+                    .provider
+                    .get_track(&candidate.source.provider_item_id)
                     .await
-            {
-                target_track = Some(stamped);
-                break;
+                    && let Ok(stamped) = catalog
+                        .stamp_track(track, &candidate.source.connection_id)
+                        .await
+                {
+                    target_track = Some(stamped.item);
+                    break;
+                }
             }
         }
 
         if let Some(target) = target_track {
+            let mut uncached_ids = Vec::new();
             for other_id in remaining_ids {
                 if other_id == track_id {
                     continue;
                 }
+                if let Some(other_track) = cached_by_id.get(other_id.as_str()) {
+                    if tracks_equivalent(&target, other_track) {
+                        let _ = set_track_favorite(db, &auth.user.id, &other_id, false).await;
+                    }
+                } else {
+                    uncached_ids.push(other_id);
+                }
+            }
+            // Resolve remaining uncached favorite IDs from local SQLite payloads before bounded RPC fallback.
+            let mut still_missing = Vec::new();
+            for chunk in uncached_ids.chunks(400) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT track_id, track_json FROM smart_playlist_track_payloads WHERE track_id IN ({ph});"
+                );
+                let mut q = sqlx::query(&sql);
+                for id in chunk {
+                    q = q.bind(id);
+                }
+                let mut found = HashSet::new();
+                if let Ok(rows) = q.fetch_all(db.inner()).await {
+                    for row in rows {
+                        if let (Ok(tid), Ok(raw)) = (
+                            row.try_get::<String, _>("track_id"),
+                            row.try_get::<String, _>("track_json"),
+                        ) && let Ok(other_track) =
+                            serde_json::from_str::<crate::providers::Track>(&raw)
+                        {
+                            found.insert(tid.clone());
+                            if tracks_equivalent(&target, &other_track) {
+                                let _ = set_track_favorite(db, &auth.user.id, &tid, false).await;
+                            }
+                        }
+                    }
+                }
+                for id in chunk {
+                    if !found.contains(id) {
+                        still_missing.push(id.clone());
+                    }
+                }
+            }
+            // Bounded upstream fallback only for unindexed tracks.
+            for other_id in still_missing.into_iter().take(64) {
                 for candidate in resolver.candidate_sources(&other_id, None).await {
                     if let Ok(Some(track)) = candidate
                         .provider
@@ -1723,7 +1998,7 @@ async fn delete_favorite_track_handler(
                             .stamp_track(track, &candidate.source.connection_id)
                             .await
                     {
-                        if tracks_equivalent(&target.item, &stamped.item) {
+                        if tracks_equivalent(&target, &stamped.item) {
                             let _ = set_track_favorite(db, &auth.user.id, &other_id, false).await;
                         }
                         break;
@@ -1798,21 +2073,43 @@ async fn get_recently_played_handler(
     };
 
     let taste_only = params.get("tasteOnly").is_some_and(|v| v == "1");
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, RECENTLY_PLAYED_LIMIT as usize))
+        .unwrap_or(RECENTLY_PLAYED_LIMIT as usize);
     let catalog = CatalogService::from_pool(db.clone(), state.providers().clone());
+    let cached_snapshot = state.catalog_snapshots().cached_tracks();
+    let cached_by_id: HashMap<&str, &crate::catalog::Available<crate::providers::Track>> =
+        cached_snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .items
+                    .iter()
+                    .map(|track| (track.item.id.as_str(), track))
+                    .collect()
+            })
+            .unwrap_or_default();
     let mut offset = 0;
     let mut seen = TrackDedup::default();
-    let mut tracks = Vec::with_capacity(RECENTLY_PLAYED_LIMIT as usize);
-    while tracks.len() < RECENTLY_PLAYED_LIMIT as usize {
+    let mut tracks = Vec::with_capacity(limit);
+    while tracks.len() < limit {
         let entries = match list_recently_played_entries(db, &auth.user.id, taste_only, offset).await {
             Ok(entries) => entries,
             Err(err) => return ServerError::Database(err).into_response(),
         };
         let count = entries.len() as i64;
-        let mut hydrated = stream::iter(entries).map(|entry| hydrate_recent_play(&catalog, entry)).buffered(4);
+        let mut hydrated = stream::iter(entries)
+            .map(|entry| {
+                let cached = cached_by_id.get(entry.track_id.as_str()).copied();
+                hydrate_recent_play(&catalog, entry, cached)
+            })
+            .buffered(8);
         while let Some(track) = hydrated.next().await {
             if seen.insert_history(&track) {
                 tracks.push(track);
-                if tracks.len() == RECENTLY_PLAYED_LIMIT as usize {
+                if tracks.len() == limit {
                     break;
                 }
             }
@@ -1825,7 +2122,11 @@ async fn get_recently_played_handler(
     Json(json!({ "tracks": tracks })).into_response()
 }
 
-async fn hydrate_recent_play(catalog: &CatalogService, entry: RecentlyPlayedEntry) -> Value {
+async fn hydrate_recent_play(
+    catalog: &CatalogService,
+    entry: RecentlyPlayedEntry,
+    cached: Option<&crate::catalog::Available<crate::providers::Track>>,
+) -> Value {
     let snapshot = entry
         .track_json
         .as_deref()
@@ -1841,6 +2142,8 @@ async fn hydrate_recent_play(catalog: &CatalogService, entry: RecentlyPlayedEntr
         .is_some_and(|artist| !matches!(artist.trim(), "" | "Unknown artist"));
     let mut track = if known_title && known_artist {
         snapshot
+    } else if let Some(cached_track) = cached.and_then(|track| serde_json::to_value(track).ok()) {
+        cached_track
     } else {
         catalog
             .get_track(&entry.track_id)
@@ -2053,11 +2356,33 @@ async fn get_album_artwork_handler(
     Path(album_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    const ALBUM_ART_ID_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+    const ALBUM_ART_ID_MAX: usize = 2_000;
+    static ALBUM_ART_ID_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (std::time::Instant, Option<String>)>>,
+    > = std::sync::OnceLock::new();
+
+    let cache = ALBUM_ART_ID_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    let cached_target = cache.lock().ok().and_then(|guard| {
+        guard.get(&album_id).and_then(|(ts, cached_art_id)| {
+            if now.duration_since(*ts) < ALBUM_ART_ID_TTL {
+                Some(cached_art_id.clone().unwrap_or_else(|| album_id.clone()))
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(target_id) = cached_target {
+        return fetch_artwork_handler(State(state), auth, Path(target_id), Query(params)).await;
+    }
+
     let (catalog, resolver, _) = match build_catalog_and_resolver(&state) {
         Ok(t) => t,
         Err(res) => return res,
     };
 
+    let mut resolved_art_id: Option<String> = None;
     let candidates = resolver.candidate_sources(&album_id, None).await;
     for candidate in candidates {
         if let Ok(Some(album)) = candidate
@@ -2070,11 +2395,23 @@ async fn get_album_artwork_handler(
                 .await
             && let Some(art_id) = stamped.item.artwork_id
         {
-            return fetch_artwork_handler(State(state), auth, Path(art_id), Query(params)).await;
+            resolved_art_id = Some(art_id);
+            break;
         }
     }
 
-    fetch_artwork_handler(State(state), auth, Path(album_id), Query(params)).await
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= ALBUM_ART_ID_MAX {
+            guard.retain(|_, (ts, _)| now.duration_since(*ts) < ALBUM_ART_ID_TTL);
+            if guard.len() >= ALBUM_ART_ID_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(album_id.clone(), (now, resolved_art_id.clone()));
+    }
+
+    let target_id = resolved_art_id.unwrap_or(album_id);
+    fetch_artwork_handler(State(state), auth, Path(target_id), Query(params)).await
 }
 
 async fn list_tracks_handler(
@@ -2095,14 +2432,13 @@ async fn list_tracks_handler(
     let snapshot = state.catalog_snapshots().tracks(&catalog).await;
     let (unique, revision) = snapshot.unique_tracks();
     let total = unique.len();
-    let limit =
-        limit
-            .map(|limit| limit.clamp(1, 500))
-            .unwrap_or(if params.contains_key("offset") {
-                200
-            } else {
-                total
-            });
+    let limit = limit
+        .map(|limit| limit.clamp(1, 500))
+        .unwrap_or(if params.contains_key("offset") {
+            200
+        } else {
+            total.min(500)
+        });
     let tracks: Vec<_> = unique.skip(offset).take(limit).collect();
 
     Json(TrackPage { tracks, total, offset, revision, degraded: snapshot.degraded })
@@ -2124,15 +2460,23 @@ async fn list_recently_added_tracks_handler(
         .unwrap_or(20)
         .clamp(1, 100);
 
-    let snapshot = state.catalog_snapshots().tracks(&catalog).await;
-    let mut tracks: Vec<_> = snapshot.items.iter().collect();
-    tracks.sort_by(|a, b| b.item.added_at.cmp(&a.item.added_at));
+    let (mut items, degraded) = if let Some(recent) = catalog.list_recently_added_tracks(limit).await {
+        (recent.items, recent.degraded)
+    } else {
+        let snapshot = state.catalog_snapshots().tracks(&catalog).await;
+        (snapshot.items.as_ref().clone(), snapshot.degraded)
+    };
+    items.sort_by(|a, b| b.item.added_at.cmp(&a.item.added_at));
     let mut seen = TrackDedup::default();
-    let tracks: Vec<_> = tracks.into_iter().filter(|track| seen.insert_track(&track.item)).take(limit).collect();
+    let tracks: Vec<_> = items
+        .into_iter()
+        .filter(|track| seen.insert_track(&track.item))
+        .take(limit)
+        .collect();
 
     Json(json!({
         "tracks": tracks,
-        "degraded": snapshot.degraded,
+        "degraded": degraded,
     }))
     .into_response()
 }
@@ -2178,6 +2522,32 @@ async fn get_random_tracks_handler(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(20)
         .clamp(1, 100);
+
+    // Reuse an already-warm track snapshot with zero extra provider RPCs; only fall back
+    // to bounded native `get_random_tracks` when the snapshot is cold (avoiding a 1M-track warm).
+    if let Some(snapshot) = state.catalog_snapshots().cached_tracks() {
+        let tracks: Vec<_> = snapshot.items.iter().take(limit).collect();
+        return Json(json!({
+            "tracks": tracks,
+            "degraded": snapshot.degraded,
+        }))
+        .into_response();
+    }
+
+    if let Some(random) = catalog.list_random_tracks(limit).await {
+        let mut seen = TrackDedup::default();
+        let tracks: Vec<_> = random
+            .items
+            .into_iter()
+            .filter(|track| seen.insert_track(&track.item))
+            .take(limit)
+            .collect();
+        return Json(json!({
+            "tracks": tracks,
+            "degraded": random.degraded,
+        }))
+        .into_response();
+    }
 
     let snapshot = state.catalog_snapshots().tracks(&catalog).await;
     let tracks: Vec<_> = snapshot.items.iter().take(limit).collect();

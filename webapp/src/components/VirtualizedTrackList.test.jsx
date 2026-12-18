@@ -192,6 +192,40 @@ test("keyboard End scrolls to and focuses the final virtual row", () => {
   expect(queryLayoutElements(container, "[data-slot]").length).toBeLessThanOrEqual(17);
 });
 
+test("1,000,000 dynamic-height rows cap physical height and reach the final row", () => {
+  const getLargeItem = (index) => ({
+    id: String(index), title: `Track ${index}`, artist: "Artist", album: "Album", duration: 180,
+  });
+  const { container } = render(<Scroller><VirtualizedTrackList itemCount={1_000_000}
+    getItem={getLargeItem} onPlay={play} dynamicHeight /></Scroller>);
+  const windowEl = queryLayoutElement(container, ".virtual-track-window");
+  const children = directLayoutChildren(windowEl);
+  const topSpacer = children[0];
+  const bottomSpacer = children.at(-1);
+  const renderedSlots = queryLayoutElements(container, "[data-slot]");
+  expect(renderedSlots.length).toBeLessThanOrEqual(17);
+  // Physical scroll height stays capped at 10,000,000px (not 64,000,000px) even with dynamicHeight.
+  const totalSpacerHeight = parseFloat(topSpacer.style.height) + parseFloat(bottomSpacer.style.height);
+  expect(totalSpacerHeight).toBeLessThanOrEqual(10_000_000);
+  expect(totalSpacerHeight).toBeGreaterThan(9_990_000);
+
+  // Dynamic height measurement updates spacers smoothly without breaking bounds.
+  measuredHeight = 96;
+  act(() => {
+    observers.filter((observer) => [...observer.targets].some((target) => target.hasAttribute("data-slot")))
+      .forEach((observer) => observer.callback([]));
+  });
+  expect(parseFloat(topSpacer.style.height) + parseFloat(bottomSpacer.style.height)).toBeLessThanOrEqual(10_000_000);
+
+  // Keyboard End still jumps cleanly to row 999,999 under compressed dynamic mode.
+  const row = screen.getAllByRole("row")[0];
+  act(() => row.focus());
+  fireEvent.keyDown(row, { key: "End" });
+  flushFrames();
+  expect(screen.getByRole("row", { name: /Track 999999/ })).toHaveFocus();
+  expect(queryLayoutElements(container, "[data-slot]").length).toBeLessThanOrEqual(17);
+});
+
 test("2,000 albums render only visible matrix rows and lazy, dimensioned images", () => {
   const albums = Array.from({ length: 2000 }, (_, index) => ({
     id: String(index), name: `Album ${index}`, coverArt: String(index), artist: "Artist",

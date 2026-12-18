@@ -187,11 +187,13 @@ pub fn external_lastfm_artist_id(artist: &str) -> String {
 struct IndexedCatalogSnapshot {
     version: String,
     degraded: bool,
-    local: HashMap<String, Track>,
-    known: HashMap<String, Track>,
-    by_recording: HashMap<String, Track>,
-    by_artist: HashMap<String, Vec<Track>>,
+    local: HashMap<String, Arc<Track>>,
+    known: HashMap<String, Arc<Track>>,
+    by_recording: HashMap<String, Arc<Track>>,
+    by_artist: HashMap<String, Vec<Arc<Track>>>,
     artist_names: HashMap<String, HashSet<String>>,
+    /// Pre-normalized `(haystack, track)` pairs for zero-allocation seed searching.
+    seed_search_index: Vec<(String, Arc<Track>)>,
 }
 
 /// Similar Mix generation engine combining Last.fm `track.getSimilar` graph traversal
@@ -199,7 +201,7 @@ struct IndexedCatalogSnapshot {
 #[derive(Clone)]
 pub struct SimilarMixEngine {
     db: Option<DbPool>,
-    snapshot: Arc<RwLock<Option<IndexedCatalogSnapshot>>>,
+    snapshot: Arc<RwLock<Option<Arc<IndexedCatalogSnapshot>>>>,
     vector_cache: Arc<RwLock<HashMap<String, CachedVector>>>,
     http: Client,
 }
@@ -238,7 +240,7 @@ impl SimilarMixEngine {
         })
     }
 
-    async fn load_catalog_snapshot(&self) -> Result<IndexedCatalogSnapshot, SimilarMixError> {
+    async fn load_catalog_snapshot(&self) -> Result<Arc<IndexedCatalogSnapshot>, SimilarMixError> {
         let pool = self.require_db()?;
         let state_row = sqlx::query(
             "SELECT refreshed_at, degraded, mix_revision FROM smart_playlist_catalog_state WHERE singleton = 1",
@@ -258,20 +260,12 @@ impl SimilarMixEngine {
         let refreshed_at: String = state_row.try_get("refreshed_at").unwrap_or_default();
         let degraded = state_row.try_get::<i64, _>("degraded").unwrap_or(0) != 0;
         let mix_rev: i64 = state_row.try_get("mix_revision").unwrap_or(0);
-        let version = format!("{refreshed_at}:{mix_rev}");
+        let version = format!("{refreshed_at}:{mix_rev}:{degraded}");
 
         if let Ok(guard) = self.snapshot.read() {
             if let Some(ref existing) = *guard {
                 if existing.version == version {
-                    return Ok(IndexedCatalogSnapshot {
-                        version: existing.version.clone(),
-                        degraded,
-                        local: existing.local.clone(),
-                        known: existing.known.clone(),
-                        by_recording: existing.by_recording.clone(),
-                        by_artist: existing.by_artist.clone(),
-                        artist_names: existing.artist_names.clone(),
-                    });
+                    return Ok(Arc::clone(existing));
                 }
             }
         }
@@ -312,12 +306,13 @@ impl SimilarMixEngine {
                 .unwrap_or("available");
             let available = lib_avail && state_str != "unavailable";
 
-            snap.known.insert(track.id.clone(), track.clone());
+            let track = Arc::new(track);
+            snap.known.insert(track.id.clone(), Arc::clone(&track));
             let rec_key = mix_recording_key(&track.title, &track.artist_name);
             let norm_artist = normalize_music_text(Some(&track.artist_name));
 
             if !snap.by_recording.contains_key(&rec_key) || available {
-                snap.by_recording.insert(rec_key, track.clone());
+                snap.by_recording.insert(rec_key, Arc::clone(&track));
             }
             if let Some(ref aid) = track.artist_id {
                 snap.artist_names
@@ -328,23 +323,20 @@ impl SimilarMixEngine {
             if !available {
                 continue;
             }
-            snap.local.insert(track.id.clone(), track.clone());
+            let haystack =
+                normalize_music_text(Some(&format!("{} {}", track.title, track.artist_name)));
+            snap.seed_search_index
+                .push((haystack, Arc::clone(&track)));
+            snap.local.insert(track.id.clone(), Arc::clone(&track));
             snap.by_artist.entry(norm_artist).or_default().push(track);
         }
 
+        let shared = Arc::new(snap);
         if let Ok(mut guard) = self.snapshot.write() {
-            *guard = Some(IndexedCatalogSnapshot {
-                version: snap.version.clone(),
-                degraded: snap.degraded,
-                local: snap.local.clone(),
-                known: snap.known.clone(),
-                by_recording: snap.by_recording.clone(),
-                by_artist: snap.by_artist.clone(),
-                artist_names: snap.artist_names.clone(),
-            });
+            *guard = Some(Arc::clone(&shared));
         }
 
-        Ok(snap)
+        Ok(shared)
     }
 
     /// Searches up to 12 local library tracks matching all normalized query terms.
@@ -360,10 +352,8 @@ impl SimilarMixEngine {
         }
 
         let mut results = Vec::new();
-        for track in snap.local.values() {
-            let haystack =
-                normalize_music_text(Some(&format!("{} {}", track.title, track.artist_name)));
-            if terms.iter().all(|term| haystack.contains(term)) {
+        for (haystack, track) in &snap.seed_search_index {
+            if terms.iter().all(|term| haystack.contains(term.as_str())) {
                 results.push(SeedRecording {
                     id: track.id.clone(),
                     title: track.title.clone(),
@@ -961,7 +951,7 @@ impl SimilarMixEngine {
             }
 
             let (track, is_external) = if let Some(l) = local {
-                let mut t = l.clone();
+                let mut t = (**l).clone();
                 t.stream_url = format!("/api/tracks/{}/stream", urlencoding::encode(&l.id));
                 (t, false)
             } else {
@@ -1330,14 +1320,14 @@ impl SimilarMixEngine {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(local) = snap.local.get(id) {
-                if !filter.allows(&TasteTarget::from_track(local)) {
+                if !filter.allows(&TasteTarget::from_track(local.as_ref())) {
                     return Err(SimilarMixError::new(
                         "A selected song was hidden. Refresh the mix.",
                         409,
                         None,
                     ));
                 }
-                let mut t = local.clone();
+                let mut t = (**local).clone();
                 t.stream_url = format!("/api/tracks/{}/stream", urlencoding::encode(id));
                 out.push(t);
                 continue;

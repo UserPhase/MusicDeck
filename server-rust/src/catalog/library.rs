@@ -12,7 +12,7 @@
 //!   completes a library rescan, invalidating stale silence-trim and loudness caches.
 
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Row, SqliteConnection};
@@ -131,9 +131,11 @@ impl LibraryService {
         Ok(id)
     }
 
-    /// Register missing track sources before serving a cold catalog window.
-    pub(crate) async fn ensure_track_ids(
+    /// Register missing sources of a given [`LibraryItemType`] in bounded SQLite batches
+    /// before serving a cold catalog window.
+    pub(crate) async fn ensure_item_ids(
         &self,
+        item_type: LibraryItemType,
         connection_id: &str,
         missing: &[&str],
     ) -> Result<HashMap<String, String>, DbError> {
@@ -142,12 +144,22 @@ impl LibraryService {
         for batch in missing.chunks(128) {
             let mut tx = self.db.inner().begin().await?;
             for &provider_id in batch {
-                let id = Self::ensure_id_in(&mut tx, LibraryItemType::Track, connection_id, provider_id).await?;
+                let id = Self::ensure_id_in(&mut tx, item_type, connection_id, provider_id).await?;
                 identities.insert(provider_id.to_owned(), id);
             }
             tx.commit().await?;
         }
         Ok(identities)
+    }
+
+    /// Register missing track sources before serving a cold catalog window.
+    pub(crate) async fn ensure_track_ids(
+        &self,
+        connection_id: &str,
+        missing: &[&str],
+    ) -> Result<HashMap<String, String>, DbError> {
+        self.ensure_item_ids(LibraryItemType::Track, connection_id, missing)
+            .await
     }
 
     async fn ensure_id_in(
@@ -262,26 +274,39 @@ impl LibraryService {
         Ok(identities)
     }
 
-    pub(crate) async fn provider_track_sources(
+    pub(crate) async fn provider_item_sources(
         &self,
+        item_type: LibraryItemType,
         connection_id: &str,
     ) -> Result<HashMap<String, Vec<SourceRef>>, DbError> {
         let rows = sqlx::query_as::<_, (String, String, String)>(
             "SELECT source.library_item_id, source.connection_id, source.provider_item_id
              FROM library_item_sources AS source JOIN (
                  SELECT DISTINCT library_item_id FROM library_item_sources
-                 WHERE connection_id = ? AND item_type = 'track'
+                 WHERE connection_id = ? AND item_type = ?
              ) AS owned USING (library_item_id)
              ORDER BY source.created_at ASC",
         )
         .bind(connection_id)
+        .bind(item_type.as_str())
         .fetch_all(self.db.inner())
         .await?;
         let mut sources = HashMap::<String, Vec<SourceRef>>::new();
         for (id, connection_id, provider_item_id) in rows {
-            sources.entry(id).or_default().push(SourceRef { connection_id, provider_item_id });
+            sources
+                .entry(id)
+                .or_default()
+                .push(SourceRef { connection_id, provider_item_id });
         }
         Ok(sources)
+    }
+
+    pub(crate) async fn provider_track_sources(
+        &self,
+        connection_id: &str,
+    ) -> Result<HashMap<String, Vec<SourceRef>>, DbError> {
+        self.provider_item_sources(LibraryItemType::Track, connection_id)
+            .await
     }
 
     /// Convenience wrapper for `ensure_id(LibraryItemType::Artwork, ref_item, None)`.
@@ -319,6 +344,45 @@ impl LibraryService {
         library_item_id: &str,
     ) -> Result<Option<SourceRef>, DbError> {
         Ok(self.get_sources(library_item_id).await?.into_iter().next())
+    }
+
+    /// Batch-fetches the first-mapped [`SourceRef`] for every ID in `library_item_ids`
+    /// using chunked `IN (...)` queries (avoiding per-track SQLite round trips on large playlists).
+    pub async fn get_primary_sources(
+        &self,
+        library_item_ids: &[String],
+    ) -> Result<HashMap<String, SourceRef>, DbError> {
+        let mut unique: Vec<&str> = Vec::with_capacity(library_item_ids.len());
+        let mut seen = HashSet::with_capacity(library_item_ids.len());
+        for id in library_item_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        let mut out = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT library_item_id, connection_id, provider_item_id
+                 FROM library_item_sources
+                 WHERE library_item_id IN ({placeholders})
+                 ORDER BY created_at ASC;"
+            );
+            let mut q = sqlx::query(&sql);
+            for id in chunk {
+                q = q.bind(*id);
+            }
+            let rows = q.fetch_all(self.db.inner()).await?;
+            for row in rows {
+                let item_id: String = row.try_get("library_item_id")?;
+                out.entry(item_id).or_insert_with(|| SourceRef {
+                    connection_id: row.try_get("connection_id").unwrap_or_default(),
+                    provider_item_id: row.try_get("provider_item_id").unwrap_or_default(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Queries the [`LibraryItemType`] for `library_item_id`.
@@ -394,55 +458,54 @@ impl LibraryService {
     }
 
     /// Rotates `content_revision` and invalidates cached silence analyses for all tracks
-    /// belonging to `connection_id` after a provider rescan.
+    /// belonging to `connection_id` after a provider rescan in bounded chunks (1,000 rows/tx)
+    /// so SQLite writers are never stalled behind a single 1M-row transaction.
     pub async fn invalidate_connection_content(&self, connection_id: &str) -> Result<(), DbError> {
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let mut conn = self.db.inner().acquire().await?;
-        let mut tx = conn.begin().await?;
-
-        sqlx::query(
-            r"
-            UPDATE library_items
-            SET content_revision = lower(hex(randomblob(16))), updated_at = ?
-            WHERE type = 'track'
-              AND id IN (
-                SELECT library_item_id FROM library_item_sources
-                WHERE connection_id = ? AND item_type = 'track'
-              );
-            ",
+        let track_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT library_item_id FROM library_item_sources
+             WHERE connection_id = ? AND item_type = 'track';",
         )
-        .bind(&now_iso)
         .bind(connection_id)
-        .execute(&mut *tx)
+        .fetch_all(self.db.inner())
         .await?;
 
-        sqlx::query(
-            r"
-            DELETE FROM track_silence_analysis
-            WHERE track_id IN (
-              SELECT library_item_id FROM library_item_sources
-              WHERE connection_id = ? AND item_type = 'track'
+        for chunk in track_ids.chunks(400) {
+            let mut conn = self.db.inner().acquire().await?;
+            let mut tx = conn.begin().await?;
+            let placeholders = vec!["?"; chunk.len()].join(",");
+
+            let update_sql = format!(
+                "UPDATE library_items
+                 SET content_revision = lower(hex(randomblob(16))), updated_at = ?
+                 WHERE type = 'track' AND id IN ({placeholders});"
             );
-            ",
-        )
-        .bind(connection_id)
-        .execute(&mut *tx)
-        .await?;
+            let mut q1 = sqlx::query(&update_sql).bind(&now_iso);
+            for id in chunk {
+                q1 = q1.bind(id);
+            }
+            q1.execute(&mut *tx).await?;
 
-        sqlx::query(
-            r"
-            DELETE FROM track_silence_analysis_profiles
-            WHERE track_id IN (
-              SELECT library_item_id FROM library_item_sources
-              WHERE connection_id = ? AND item_type = 'track'
+            let del1_sql = format!(
+                "DELETE FROM track_silence_analysis WHERE track_id IN ({placeholders});"
             );
-            ",
-        )
-        .bind(connection_id)
-        .execute(&mut *tx)
-        .await?;
+            let mut q2 = sqlx::query(&del1_sql);
+            for id in chunk {
+                q2 = q2.bind(id);
+            }
+            q2.execute(&mut *tx).await?;
 
-        tx.commit().await?;
+            let del2_sql = format!(
+                "DELETE FROM track_silence_analysis_profiles WHERE track_id IN ({placeholders});"
+            );
+            let mut q3 = sqlx::query(&del2_sql);
+            for id in chunk {
+                q3 = q3.bind(id);
+            }
+            q3.execute(&mut *tx).await?;
+
+            tx.commit().await?;
+        }
         Ok(())
     }
 

@@ -129,8 +129,8 @@ function friendlyError(error: unknown): string {
 
 /** Debounced, abortable previews never let an older response describe newer
  * conditions. Saving persists the AST, not the currently previewed track IDs. */
-export default function LegacySmartPlaylistBuilder({ playlist, onSaved, onBusyChange }: {
-  playlist?: SmartPlaylist; onSaved?(playlist: SmartPlaylist): void; onBusyChange?(busy: boolean): void;
+export default function LegacySmartPlaylistBuilder({ playlist, onSaved, onBusyChange, onBackToMix }: {
+  playlist?: SmartPlaylist; onSaved?(playlist: SmartPlaylist): void; onBusyChange?(busy: boolean): void; onBackToMix?(): void;
 }) {
   const nameId = useId();
   const [name, setName] = useState(playlist?.name || "");
@@ -143,6 +143,7 @@ export default function LegacySmartPlaylistBuilder({ playlist, onSaved, onBusyCh
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState("");
   const [retry, setRetry] = useState(0);
+  const [confirmBack, setConfirmBack] = useState(false);
   const sequence = useRef(0);
   const savingRef = useRef(false);
   const mounted = useRef(true);
@@ -191,6 +192,15 @@ export default function LegacySmartPlaylistBuilder({ playlist, onSaved, onBusyCh
   const result = preview?.key === key && !previewError ? preview.result : null;
   const resultCount = result ? `${result.total.toLocaleString()} matching ${result.total === 1 ? "track" : "tracks"}` : "";
   return <section className="smart-playlist-builder" aria-label="Smart playlist builder">
+    {onBackToMix && <button type="button" className="mix-advanced-link" disabled={saving} onClick={() => {
+      if (name.trim() || key !== JSON.stringify(newGroup())) setConfirmBack(true);
+      else onBackToMix();
+    }}>Back to Mix Maker</button>}
+    {confirmBack && <div role="group" aria-label="Discard advanced draft" className="smart-builder-note">
+      <p>Return to the Mix Maker? Unsaved advanced rules will be discarded. Saved playlists are unchanged.</p>
+      <button type="button" disabled={saving} onClick={onBackToMix}>Discard draft and return</button>
+      <button type="button" onClick={() => setConfirmBack(false)}>Keep editing</button>
+    </div>}
     <div className="smart-builder-heading">
       <p>Pick what belongs here. Matching songs from your library update automatically.</p></div>
     {!playlist && <div className="smart-starters" role="group" aria-label="Start with a rule">

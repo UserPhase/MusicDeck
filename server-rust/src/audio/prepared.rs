@@ -27,8 +27,8 @@ use crate::tasks::ProcessOptions;
 
 const MAX_JOBS: usize = 6;
 const MAX_ACTIVE: usize = 2;
-const MAX_OUTPUT_BYTES: u64 = 192 * 1024 * 1024;
-const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const JOB_TIMEOUT: Duration = Duration::from_secs(180);
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 const FAILED_TTL: Duration = Duration::from_secs(60);
@@ -267,20 +267,41 @@ impl PreparedAudio {
         };
         tokio::spawn(async move {
             let mut admission = admission;
+            let mut transient_failure = false;
             let result = async {
-                let _slot = tokio::time::timeout(QUEUE_TIMEOUT, worker.active.acquire()).await
-                    .map_err(|_| PreparationError::Work("Playback preparation queue is busy".into()))?
-                    .map_err(|_| PreparationError::Work("Playback preparation is shutting down".into()))?;
-                let work = tokio::time::timeout(JOB_TIMEOUT, worker.prepare(&key, request, permit.as_ref(), load));
+                let _slot = match tokio::time::timeout(QUEUE_TIMEOUT, worker.active.acquire()).await {
+                    Ok(Ok(slot)) => slot,
+                    Ok(Err(_)) => {
+                        transient_failure = true;
+                        return Err(PreparationError::Work(
+                            "Playback preparation is shutting down".into(),
+                        ));
+                    }
+                    Err(_) => {
+                        transient_failure = true;
+                        return Err(PreparationError::Work(
+                            "Playback preparation queue is busy".into(),
+                        ));
+                    }
+                };
+                let work = tokio::time::timeout(
+                    JOB_TIMEOUT,
+                    worker.prepare(&key, request, permit.as_ref(), load),
+                );
                 tokio::select! {
                     biased;
-                    () = cancelled(permit.as_ref()) => Err(PreparationError::Work("External playback was revoked".into())),
+                    () = cancelled(permit.as_ref()) => {
+                        transient_failure = true;
+                        Err(PreparationError::Work("External playback was revoked".into()))
+                    }
                     result = work => result.map_err(|_| PreparationError::Work("Playback preparation timed out".into()))?,
                 }
-            }.await;
-            admission.failed = result.is_err();
+            }
+            .await;
+            // Never negatively cache transient queue-busy / revocation failures for 60 seconds.
+            admission.failed = result.is_err() && !transient_failure;
             if let Err(error) = result {
-                tracing::debug!(%error, "Playback preparation unavailable");
+                tracing::debug!(%error, transient = transient_failure, "Playback preparation unavailable");
             }
             drop(admission);
             done.send_replace(true);
@@ -382,7 +403,9 @@ impl PreparedAudio {
         if let Some(bitrate) = request.bitrate {
             extend(&mut args, &["libmp3lame", "-b:a", &format!("{bitrate}k")]);
         } else {
-            extend(&mut args, &["flac", "-sample_fmt", "s32"]);
+            // Preserve the source's native bit depth (16-bit or 24-bit) instead of forcing
+            // inflated 32-bit PCM into FLAC, reducing file size and cache churn.
+            extend(&mut args, &["flac"]);
         }
         extend(
             &mut args,

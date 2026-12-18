@@ -259,6 +259,11 @@ async fn admin_get_library_scan_status(
 
 /// `POST /api/admin/library/scan`
 async fn admin_post_library_scan(State(state): State<AppState>, admin: RequireAdmin) -> Response {
+    // An explicit admin library scan must immediately probe previously degraded providers
+    // and clear cached catalog snapshots so recovered tracks appear without waiting out
+    // circuit-breaker or degraded-snapshot TTLs.
+    state.providers().reset_circuit_breakers();
+    state.catalog_snapshots().invalidate().await;
     if let Err(err) = state
         .tasks()
         .enqueue(

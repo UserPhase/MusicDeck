@@ -22,14 +22,17 @@ use std::sync::Arc;
 use crate::error::ApiJson;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, patch, post};
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -686,7 +689,8 @@ pub fn recovery_and_export_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/admin/system/restore",
-            post(post_restore_backup_handler),
+            post(post_restore_backup_handler)
+                .layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD as usize)),
         )
         // Self user export routes
         .route(
@@ -976,23 +980,30 @@ async fn get_backup_archive_handler(
         Ok(p) => p,
         Err(err) => return recovery_error_response(err),
     };
-    let Ok(bytes) = tokio::fs::read(&file_path).await else {
+    let Ok(file) = tokio::fs::File::open(&file_path).await else {
         return recovery_error_response(RecoveryError::new("Backup not found.", 404));
     };
+    let file_len = file.metadata().await.ok().map(|m| m.len());
 
     let filename = file_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("backup.tar.gz");
-    let headers = export_headers("application/gzip", filename);
-    (StatusCode::OK, headers, Body::from(bytes)).into_response()
+    let mut headers = export_headers("application/gzip", filename);
+    if let Some(len) = file_len {
+        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, val);
+        }
+    }
+    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 
 async fn post_restore_backup_handler(
     State(state): State<AppState>,
     _admin: RequireAdmin,
     reservation: Option<axum::Extension<RestoreGuard>>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let guard = match reservation {
         Some(axum::Extension(guard)) => guard,
@@ -1001,14 +1012,75 @@ async fn post_restore_backup_handler(
             Err(err) => return recovery_error_response(err),
         },
     };
-    tokio::spawn(async move { restore_and_refresh(state, body, _admin.session_id, guard).await })
-        .await
-        .unwrap_or_else(|err| ServerError::Internal(err.to_string()).into_response())
+    let recovery = state.recovery_service();
+    let temp_dir = recovery.recovery_temp_dir().to_path_buf();
+    if tokio::fs::create_dir_all(&temp_dir).await.is_err() {
+        return recovery_error_response(RecoveryError::new(
+            "Could not create recovery directories.",
+            500,
+        ));
+    }
+    let upload_path = temp_dir.join(format!("upload-{}.tar.gz.part", Uuid::new_v4()));
+    let mut out_file = match tokio::fs::File::create(&upload_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return recovery_error_response(RecoveryError::new(
+                "Could not stage uploaded backup archive.",
+                500,
+            ));
+        }
+    };
+
+    let mut data_stream = body.into_data_stream();
+    let mut total_bytes = 0_u64;
+    while let Some(chunk_res) = data_stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            let _ = tokio::fs::remove_file(&upload_path).await;
+            return recovery_error_response(RecoveryError::new(
+                "Backup upload stream was interrupted.",
+                400,
+            ));
+        };
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > MAX_BACKUP_UPLOAD {
+            let _ = tokio::fs::remove_file(&upload_path).await;
+            return recovery_error_response(RecoveryError::new(
+                "Backup upload exceeds 256 MiB.",
+                413,
+            ));
+        }
+        if out_file.write_all(&chunk).await.is_err() {
+            let _ = tokio::fs::remove_file(&upload_path).await;
+            return recovery_error_response(RecoveryError::new(
+                "Could not write uploaded backup archive.",
+                500,
+            ));
+        }
+    }
+    if out_file.flush().await.is_err() {
+        let _ = tokio::fs::remove_file(&upload_path).await;
+        return recovery_error_response(RecoveryError::new(
+            "Could not finalize uploaded backup archive.",
+            500,
+        ));
+    }
+    drop(out_file);
+
+    let cleanup_path = upload_path.clone();
+    let response = tokio::spawn(async move {
+        let res = restore_and_refresh(state, &upload_path, _admin.session_id, guard).await;
+        let _ = tokio::fs::remove_file(&upload_path).await;
+        res
+    })
+    .await
+    .unwrap_or_else(|err| ServerError::Internal(err.to_string()).into_response());
+    let _ = tokio::fs::remove_file(&cleanup_path).await;
+    response
 }
 
 async fn restore_and_refresh(
     state: AppState,
-    body: Bytes,
+    archive_path: &std::path::Path,
     session: String,
     guard: RestoreGuard,
 ) -> Response {
@@ -1019,7 +1091,10 @@ async fn restore_and_refresh(
     }
     let recovery = state.recovery_service();
 
-    match recovery.restore_from_archive_guarded(&body, &guard).await {
+    match recovery
+        .restore_from_archive_file_guarded(archive_path, &guard)
+        .await
+    {
         Ok(outcome) => {
             let mut next_cfg = (*state.config()).clone();
             next_cfg.backend = outcome.restored_config.backend;
@@ -1177,13 +1252,13 @@ async fn get_self_export_history_handler(
         )));
     }
     let service = build_export_service(&state);
-    let csv = service.export_history_csv(&auth.user.id).await;
+    let stream = service.stream_history_csv(auth.user.id);
     let date_part = Utc::now().to_rfc3339().chars().take(10).collect::<String>();
     let headers = export_headers(
         "text/csv; charset=utf-8",
         &format!("musicdeck-history-{date_part}.csv"),
     );
-    Ok((StatusCode::OK, headers, csv).into_response())
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
 }
 
 async fn get_admin_export_history_handler(
@@ -1202,13 +1277,13 @@ async fn get_admin_export_history_handler(
         )));
     }
     let service = build_export_service(&state);
-    let csv = service.export_history_csv(&user_id).await;
+    let stream = service.stream_history_csv(user_id);
     let date_part = Utc::now().to_rfc3339().chars().take(10).collect::<String>();
     let headers = export_headers(
         "text/csv; charset=utf-8",
         &format!("musicdeck-history-{date_part}.csv"),
     );
-    Ok((StatusCode::OK, headers, csv).into_response())
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
 }
 
 async fn get_self_export_favorites_handler(

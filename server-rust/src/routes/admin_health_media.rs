@@ -506,13 +506,7 @@ async fn get_admin_acquisitions_summary_handler(
     } else {
         0
     };
-    let library_bytes = match music_library_bytes(music_root).await {
-        Ok(bytes) => Some(bytes),
-        Err(err) => {
-            tracing::warn!(error = %err, "Could not calculate music library size");
-            None
-        }
-    };
+    let library_bytes = cached_music_library_bytes(music_root).await;
 
     Ok((
         StatusCode::OK,
@@ -605,12 +599,104 @@ async fn canonical_staging_root(
     Ok(Some(root))
 }
 
-async fn music_library_bytes(root: &Path) -> std::io::Result<u64> {
-    match tokio::fs::canonicalize(root).await {
-        Ok(root) => Ok(directory_usage(&root, false).await?.1),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(err) => Err(err),
+const MUSIC_LIBRARY_BYTES_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Clone)]
+struct CachedLibraryBytes {
+    root: PathBuf,
+    bytes: Option<u64>,
+    computed_at: std::time::Instant,
+}
+
+static MUSIC_LIBRARY_BYTES_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<CachedLibraryBytes>>,
+> = std::sync::OnceLock::new();
+static MUSIC_LIBRARY_BYTES_REFRESHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn cached_music_library_bytes(root: &Path) -> Option<u64> {
+    let canonical = match tokio::fs::canonicalize(root).await {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(err) => {
+            tracing::warn!(error = %err, "Could not calculate music library size");
+            return None;
+        }
+    };
+
+    let cache = MUSIC_LIBRARY_BYTES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let now = std::time::Instant::now();
+    let cached_entry = cache
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|entry| entry.root == canonical);
+
+    if let Some(ref entry) = cached_entry {
+        if now.duration_since(entry.computed_at) < MUSIC_LIBRARY_BYTES_TTL {
+            return entry.bytes;
+        }
     }
+
+    // Trigger at most one background refresh so HTTP handlers never stall walking 1M+ files.
+    if MUSIC_LIBRARY_BYTES_REFRESHING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        let root_for_task = canonical.clone();
+        // If cold (no cached value yet), give a short bounded wait (150ms) so tiny libraries
+        // still return an immediate exact value on the first request (preserving tests/UX),
+        // while huge 1M-file trees finish asynchronously without blocking the HTTP handler.
+        let handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = directory_usage(&root_for_task, false).await;
+            let bytes = match result {
+                Ok((_, b)) => Some(b),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Could not calculate music library size");
+                    None
+                }
+            };
+            // Cache large or slow directory walks for 10 minutes; tiny sub-25ms trees
+            // (<10 MiB) stay live so immediate file additions/removals reflect right away.
+            if started.elapsed() >= std::time::Duration::from_millis(25)
+                || bytes.is_some_and(|b| b >= 10 * 1024 * 1024)
+            {
+                if let Ok(mut guard) = MUSIC_LIBRARY_BYTES_CACHE
+                    .get_or_init(|| std::sync::Mutex::new(None))
+                    .lock()
+                {
+                    *guard = Some(CachedLibraryBytes {
+                        root: root_for_task,
+                        bytes,
+                        computed_at: std::time::Instant::now(),
+                    });
+                }
+            }
+            MUSIC_LIBRARY_BYTES_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+            bytes
+        });
+
+        if cached_entry.is_none() {
+            let mut handle = handle;
+            if let Ok(Ok(bytes)) = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                &mut handle,
+            )
+            .await
+            {
+                return bytes;
+            }
+            return None;
+        }
+    }
+
+    cached_entry.and_then(|entry| entry.bytes)
 }
 
 fn is_filesystem_link(metadata: &std::fs::Metadata) -> bool {

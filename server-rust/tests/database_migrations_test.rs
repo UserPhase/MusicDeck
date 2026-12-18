@@ -487,7 +487,9 @@ async fn enforces_playlist_folder_cycle_revision_tombstone_and_taste_activity_tr
         .await
         .expect("query edit_revision");
     let edit_revision: i64 = rev_row.try_get("edit_revision").unwrap();
-    assert_eq!(edit_revision, 2); // +1 from item insert, +1 from deleted_at update
+    // Migration 56 dropped per-row playlist_items triggers in favor of per-transaction
+    // revision bumps; playlist_metadata_revision still bumps edit_revision on deleted_at update.
+    assert_eq!(edit_revision, 1);
 
     let tombstone = sqlx::query(
         "SELECT 1 FROM playlist_provider_tombstones WHERE connection_id = 'conn_nav' AND provider_playlist_id = 'remote_pl_99';",

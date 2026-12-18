@@ -1,10 +1,12 @@
 use crate::config::DesktopConnection;
+use crate::offline_storage::{MAX_STREAM_OFFLINE_BYTES, OfflineFile, StorageState};
 use futures_util::StreamExt;
 use std::error::Error;
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -75,6 +77,7 @@ struct ProxySharedState {
     config_dir: PathBuf,
     path_prefix: String,
     client: reqwest::Client,
+    offline_storage: Option<StorageState>,
 }
 
 pub(crate) enum UpstreamFailure {
@@ -341,8 +344,10 @@ async fn handle_proxy_connection(mut stream: TcpStream, shared: Arc<ProxySharedS
     };
     let authorized_origin = request_origin.filter(|origin| is_desktop_origin(origin));
     let expected_host = stream.local_addr().ok().map(|address| address.to_string());
-    let api_path = path_and_query
-        .strip_prefix(&shared.path_prefix)
+    let stripped_path = path_and_query.strip_prefix(&shared.path_prefix);
+    let offline_path = stripped_path
+        .filter(|path| *path == "/offline/write" || path.starts_with("/offline/"));
+    let api_path = stripped_path
         .filter(|path| *path == "/api" || path.starts_with("/api/") || path.starts_with("/api?"));
     let origin_required =
         websocket_upgrade || !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
@@ -350,7 +355,7 @@ async fn handle_proxy_connection(mut stream: TcpStream, shared: Arc<ProxySharedS
         || expected_host.is_none()
         || request_host != expected_host.as_deref()
         || (authorized_origin.is_none() && (origin_required || request_origin.is_some()))
-        || api_path.is_none()
+        || (api_path.is_none() && offline_path.is_none())
         || (websocket_upgrade
             && (method != reqwest::Method::GET
                 || api_path != Some("/api/v1/remote")
@@ -362,18 +367,37 @@ async fn handle_proxy_connection(mut stream: TcpStream, shared: Arc<ProxySharedS
             .await;
         return;
     }
-    let path_and_query = api_path.expect("authorized API path");
-    let path = path_and_query.split('?').next().unwrap_or_default();
-    let audio_stream = path.starts_with("/api/stream/")
-        || (path.starts_with("/api/tracks/") && path.ends_with("/stream"))
-        || path.starts_with("/api/playback/normalized/")
-        || matches!(path, "/api/v1/cast/stream" | "/api/playback/preview");
+
     let mut cors = String::from("Vary: Origin\r\n");
     if let Some(origin) = authorized_origin {
         cors.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Private-Network: true\r\n"
         ));
     }
+
+    if let Some(offline_req_path) = offline_path {
+        handle_offline_proxy_request(
+            stream,
+            &shared,
+            &method,
+            offline_req_path,
+            &cors,
+            &forwarded_headers,
+            content_length,
+            invalid_framing,
+            expect_continue,
+            buf.split_off(header_end),
+        )
+        .await;
+        return;
+    }
+
+    let path_and_query = api_path.expect("authorized API path");
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    let audio_stream = path.starts_with("/api/stream/")
+        || (path.starts_with("/api/tracks/") && path.ends_with("/stream"))
+        || path.starts_with("/api/playback/normalized/")
+        || matches!(path, "/api/v1/cast/stream" | "/api/playback/preview");
 
     if method == reqwest::Method::OPTIONS {
         let preflight = format!(
@@ -743,10 +767,288 @@ fn bind_proxy_listener() -> Option<std::net::TcpListener> {
     std::net::TcpListener::bind("127.0.0.1:0").ok()
 }
 
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let len = suffix.min(total);
+        Some((total - len, total - 1))
+    } else {
+        let start: u64 = start_str.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if end_str.is_empty() {
+            total - 1
+        } else {
+            end_str.parse::<u64>().ok()?.min(total - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
+}
+
+fn sanitize_audio_mime(raw: Option<&str>) -> &str {
+    let Some(val) = raw else {
+        return "application/octet-stream";
+    };
+    let clean = val.split(';').next().unwrap_or("").trim();
+    if !clean.is_empty()
+        && clean.len() <= 64
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'+' | b'.'))
+        && (clean.starts_with("audio/")
+            || clean.starts_with("video/")
+            || clean == "application/ogg"
+            || clean == "application/octet-stream"
+            || clean == "application/x-flac")
+    {
+        clean
+    } else {
+        "application/octet-stream"
+    }
+}
+
+async fn handle_offline_proxy_request(
+    mut stream: TcpStream,
+    shared: &ProxySharedState,
+    method: &reqwest::Method,
+    path_and_query: &str,
+    cors: &str,
+    forwarded_headers: &[(String, String)],
+    content_length: usize,
+    invalid_framing: bool,
+    expect_continue: bool,
+    body_prefix: Vec<u8>,
+) {
+    if *method == reqwest::Method::OPTIONS {
+        let preflight = format!(
+            "HTTP/1.1 204 No Content\r\n\
+             {cors}Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Range, If-Range\r\n\
+             Access-Control-Max-Age: 86400\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(preflight.as_bytes()).await;
+        let _ = stream.flush().await;
+        return;
+    }
+
+    let Some(storage_res) = shared.offline_storage.as_ref() else {
+        write_proxy_error(&mut stream, "503 Service Unavailable", cors, "OFFLINE_UNAVAILABLE", "Offline storage is unavailable.".into()).await;
+        return;
+    };
+    let storage = match storage_res.as_ref() {
+        Ok(s) => s,
+        Err(err) => {
+            write_proxy_error(&mut stream, "503 Service Unavailable", cors, "OFFLINE_UNAVAILABLE", err.clone()).await;
+            return;
+        }
+    };
+
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+
+    if path == "/offline/write" && *method == reqwest::Method::POST {
+        if invalid_framing || content_length == 0 || (content_length as u64) > MAX_STREAM_OFFLINE_BYTES {
+            write_proxy_error(&mut stream, "413 Payload Too Large", cors, "OFFLINE_TOO_LARGE", "Offline audio file is empty or exceeds 4 GiB.".into()).await;
+            return;
+        }
+        let target = match storage.reserve_write_target() {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                write_proxy_error(&mut stream, "409 Conflict", cors, "OFFLINE_NO_FOLDER", "No desktop offline storage location is configured.".into()).await;
+                return;
+            }
+            Err(err) => {
+                write_proxy_error(&mut stream, "500 Internal Server Error", cors, "OFFLINE_WRITE_ERROR", err).await;
+                return;
+            }
+        };
+        if expect_continue {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+        }
+        let (offline_file, dest_path) = target;
+        let Some(folder) = dest_path.parent().map(PathBuf::from) else {
+            write_proxy_error(&mut stream, "500 Internal Server Error", cors, "OFFLINE_WRITE_ERROR", "Missing offline audio folder.".into()).await;
+            return;
+        };
+        let temp_file = match tempfile::NamedTempFile::new_in(&folder) {
+            Ok(f) => f,
+            Err(err) => {
+                write_proxy_error(&mut stream, "500 Internal Server Error", cors, "OFFLINE_WRITE_ERROR", err.to_string()).await;
+                return;
+            }
+        };
+        let (std_file, temp_path) = match temp_file.keep() {
+            Ok(pair) => pair,
+            Err(err) => {
+                write_proxy_error(&mut stream, "500 Internal Server Error", cors, "OFFLINE_WRITE_ERROR", err.to_string()).await;
+                return;
+            }
+        };
+        let mut async_file = tokio::fs::File::from_std(std_file);
+        let (mut reader, mut writer) = stream.into_split();
+        let mut remaining = content_length;
+        let mut write_err: Option<String> = None;
+
+        let prefix_take = body_prefix.len().min(remaining);
+        if prefix_take > 0 {
+            if let Err(err) = async_file.write_all(&body_prefix[..prefix_take]).await {
+                write_err = Some(err.to_string());
+            } else {
+                remaining -= prefix_take;
+            }
+        }
+        let mut buf = vec![0u8; PREBUFFER_BYTES];
+        while remaining > 0 && write_err.is_none() {
+            let to_read = remaining.min(buf.len());
+            match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, reader.read(&mut buf[..to_read])).await {
+                Ok(Ok(0)) => {
+                    write_err = Some("Upload ended early.".into());
+                }
+                Ok(Ok(n)) => {
+                    if let Err(err) = async_file.write_all(&buf[..n]).await {
+                        write_err = Some(err.to_string());
+                    } else {
+                        remaining -= n;
+                    }
+                }
+                Ok(Err(err)) => write_err = Some(err.to_string()),
+                Err(_) => write_err = Some("Upload timed out.".into()),
+            }
+        }
+        if write_err.is_none() {
+            if let Err(err) = async_file.sync_all().await {
+                write_err = Some(err.to_string());
+            }
+        }
+        drop(async_file);
+        if let Some(err) = write_err {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            write_proxy_error(&mut writer, "500 Internal Server Error", cors, "OFFLINE_WRITE_ERROR", err).await;
+            return;
+        }
+        if let Err(err) = tokio::fs::rename(&temp_path, &dest_path).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            write_proxy_error(&mut writer, "500 Internal Server Error", cors, "OFFLINE_WRITE_ERROR", err.to_string()).await;
+            return;
+        }
+        let body = serde_json::to_string(&offline_file).unwrap_or_else(|_| "{}".into());
+        let reply = format!(
+            "HTTP/1.1 201 Created\r\n{cors}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = writer.write_all(reply.as_bytes()).await;
+        let _ = writer.flush().await;
+        return;
+    }
+
+    if matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD) {
+        let rest = path.strip_prefix("/offline/").unwrap_or("");
+        let Some((folder_id, file_id)) = rest.split_once('/') else {
+            write_proxy_error(&mut stream, "404 Not Found", cors, "OFFLINE_NOT_FOUND", "Offline file not found.".into()).await;
+            return;
+        };
+        let file_ref = OfflineFile {
+            folder_id: folder_id.to_owned(),
+            file_id: file_id.to_owned(),
+        };
+        let Ok(disk_path) = storage.path_for(&file_ref) else {
+            write_proxy_error(&mut stream, "404 Not Found", cors, "OFFLINE_NOT_FOUND", "Offline file not found.".into()).await;
+            return;
+        };
+        let Ok(mut file) = tokio::fs::File::open(&disk_path).await else {
+            write_proxy_error(&mut stream, "404 Not Found", cors, "OFFLINE_NOT_FOUND", "Offline file not found.".into()).await;
+            return;
+        };
+        let Ok(meta) = file.metadata().await else {
+            write_proxy_error(&mut stream, "404 Not Found", cors, "OFFLINE_NOT_FOUND", "Offline file not found.".into()).await;
+            return;
+        };
+        let total = meta.len();
+        let mime_param = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("type="))
+            .map(|v| v.replace("%2F", "/").replace("%2f", "/"));
+        let content_type = sanitize_audio_mime(mime_param.as_deref());
+        let range_header = forwarded_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+            .map(|(_, v)| v.as_str());
+
+        let (status, start, end) = if let Some(rh) = range_header {
+            match parse_byte_range(rh, total) {
+                Some((s, e)) => ("206 Partial Content", s, e),
+                None => {
+                    let reply = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\n{cors}Content-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    return;
+                }
+            }
+        } else if total > 0 {
+            ("200 OK", 0, total - 1)
+        } else {
+            ("200 OK", 0, 0)
+        };
+        let send_len = if total == 0 { 0 } else { end - start + 1 };
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\n{cors}Content-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: private, no-store\r\nContent-Length: {send_len}\r\n"
+        );
+        if status.starts_with("206") {
+            head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+        }
+        head.push_str("Connection: close\r\n\r\n");
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        if *method == reqwest::Method::HEAD || send_len == 0 {
+            let _ = stream.flush().await;
+            return;
+        }
+        if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+            return;
+        }
+        let mut remaining = send_len;
+        let mut chunk = vec![0u8; PREBUFFER_BYTES];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(chunk.len());
+            match file.read(&mut chunk[..to_read]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stream.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    remaining -= n as u64;
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stream.flush().await;
+        return;
+    }
+
+    write_proxy_error(&mut stream, "405 Method Not Allowed", cors, "METHOD_NOT_ALLOWED", "Unsupported method.".into()).await;
+}
+
 pub(crate) fn start_local_api_proxy(
     connection: Arc<Mutex<DesktopConnection>>,
     config_dir: PathBuf,
     client: reqwest::Client,
+    offline_storage: StorageState,
 ) -> Option<String> {
     let std_listener = bind_proxy_listener()?;
     std_listener.set_nonblocking(true).ok()?;
@@ -763,6 +1065,7 @@ pub(crate) fn start_local_api_proxy(
         config_dir,
         path_prefix,
         client,
+        offline_storage: Some(offline_storage),
     });
 
     tauri::async_runtime::spawn(async move {
@@ -902,6 +1205,7 @@ mod tests {
                 config_dir: std::env::temp_dir(),
                 path_prefix: "/fixture".into(),
                 client: reqwest::Client::new(),
+                offline_storage: None,
             });
             let proxy_task = tokio::spawn(async move {
                 for _ in 0..2 {
@@ -966,6 +1270,7 @@ mod tests {
                 config_dir: std::env::temp_dir(),
                 path_prefix: "/fixture".into(),
                 client: reqwest::Client::new(),
+                offline_storage: None,
             });
             let proxy_task = tokio::spawn(async move {
                 for _ in 0..2 {
@@ -1018,6 +1323,7 @@ mod tests {
                 config_dir: std::env::temp_dir(),
                 path_prefix: "/fixture".into(),
                 client: reqwest::Client::new(),
+                offline_storage: None,
             });
             let proxy_task = tokio::spawn(async move {
                 for _ in 0..9 {

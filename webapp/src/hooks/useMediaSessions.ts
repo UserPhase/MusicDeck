@@ -6,10 +6,10 @@ import { MEDIA_CHECKPOINT_CHANGED } from "../services/mediaSessions";
 import { playbackFeatureEnabled } from "../services/playbackFeatures";
 import type { MediaCheckpoint, MediaCheckpointInput } from "../services/mediaSessions";
 
-export function useMediaSessions() {
+export function useMediaSessions({ active = true }: { active?: boolean } = {}) {
   const auth = useAuth() as { session?: { id?: string } | null } | null;
   const [enabled] = useState(() => playbackFeatureEnabled("mediaSessions"));
-  const userId = enabled ? auth?.session?.id ?? null : null;
+  const userId = enabled && active ? auth?.session?.id ?? null : null;
   const [state, setState] = useState<{ owner: string | null; items: MediaCheckpoint[]; loading: boolean; error: string }>({
     owner: userId, items: [], loading: Boolean(userId), error: "",
   });

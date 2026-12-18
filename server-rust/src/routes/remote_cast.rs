@@ -256,7 +256,7 @@ async fn drive_remote_websocket(
     store: crate::auth::SessionStore,
     user_id: String,
     session_id: String,
-    mut outbound_rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    mut outbound_rx: tokio::sync::mpsc::Receiver<std::sync::Arc<crate::remote::OutboundFrame>>,
 ) {
     let RemoteConnection { hub, id: conn_id } = &connection;
     let Some(mut disconnected) = hub.disconnect_signal(conn_id) else {
@@ -366,8 +366,8 @@ async fn drive_remote_websocket(
                 }
             }
             Some(payload) = outbound_rx.recv() => {
-                if let Ok(text) = serde_json::to_string(&payload)
-                    && !send_remote_frame(&mut socket, WsMessage::Text(text)).await
+                if let Ok(text) = payload.to_text()
+                    && !send_remote_frame(&mut socket, WsMessage::Text(text.to_string())).await
                 {
                     break;
                 }
