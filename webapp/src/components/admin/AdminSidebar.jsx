@@ -7,6 +7,7 @@ const ADMIN_NAV_ITEMS = [
   { to: "/admin", label: "Dashboard", icon: "▦", end: true },
   { to: "/admin/activity", label: "Activity Center", icon: "◷" },
   { to: "/admin/users", label: "Users", icon: "◉" },
+  { to: "/admin/playlists", label: "Playlists", icon: "≡" },
   { to: "/admin/library", label: "Library", icon: "♫" },
   { to: "/admin/sources", label: "Sources & Providers", icon: "⇄" },
   { to: "/admin/plugins", label: "Plugins", icon: "🧩" },

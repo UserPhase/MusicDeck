@@ -1,8 +1,14 @@
 const CACHE_PREFIX = "musicdeck:home-cache:v1:";
 const MAX_SHELF_ITEMS = 12;
+// Match PlaylistService::list_recently_played, not the compact visual shelf.
+const MAX_RECENT_PLAYLISTS = 50;
+const PLAYLIST_ACCESS_VERSION = 2;
+const PERSONALIZED_KEYS = ["discoverTracks", "discoverAlbums", "discoverArtists", "deepCuts"] as const;
 
 export interface HomeCachedMetadata {
   updatedAt: number;
+  tasteRevision?: number;
+  playlistAccessVersion?: number;
   recentAlbums?: Record<string, unknown>[];
   recentTracks?: Record<string, unknown>[];
   discoverTracks?: Record<string, unknown>[];
@@ -13,27 +19,33 @@ export interface HomeCachedMetadata {
   recentPlaylists?: Record<string, unknown>[];
 }
 
-export type HomeShelfKey = Exclude<keyof HomeCachedMetadata, "updatedAt">;
+export type HomeShelfKey = Exclude<keyof HomeCachedMetadata, "updatedAt" | "tasteRevision" | "playlistAccessVersion">;
 
 function cacheKey(owner: string): string {
   return `${CACHE_PREFIX}${owner}`;
 }
 
-function sanitizeItems(items: unknown): Record<string, unknown>[] | undefined {
+function sanitizeItems(items: unknown, key: HomeShelfKey): Record<string, unknown>[] | undefined {
   if (!Array.isArray(items)) return undefined;
   return items
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-    .slice(0, MAX_SHELF_ITEMS);
+    .slice(0, key === "recentPlaylists" ? MAX_RECENT_PLAYLISTS : MAX_SHELF_ITEMS);
 }
 
 /** Reads lightweight cached Home shelf metadata for a local offline owner. */
-export function readHomeMetadataCache(owner: string | null | undefined): HomeCachedMetadata | null {
+export function readHomeMetadataCache(owner: string | null | undefined, tasteRevision?: number | null): HomeCachedMetadata | null {
   if (!owner) return null;
   try {
     const raw = localStorage.getItem(cacheKey(String(owner)));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.playlistAccessVersion !== PLAYLIST_ACCESS_VERSION) {
+      delete parsed.recentPlaylists;
+    }
+    if (tasteRevision != null && parsed.tasteRevision !== tasteRevision) {
+      PERSONALIZED_KEYS.forEach(key => delete parsed[key]);
+    }
     return parsed as HomeCachedMetadata;
   } catch {
     return null;
@@ -44,13 +56,20 @@ export function readHomeMetadataCache(owner: string | null | undefined): HomeCac
 export function writeHomeMetadataCache(
   owner: string | null | undefined,
   patch: Partial<Record<HomeShelfKey, Record<string, unknown>[]>>,
+  tasteRevision?: number | null,
 ): void {
   if (!owner) return;
   try {
     const existing = readHomeMetadataCache(owner) ?? { updatedAt: Date.now() };
-    const next: HomeCachedMetadata = { ...existing, updatedAt: Date.now() };
+    const next: HomeCachedMetadata = { ...existing, updatedAt: Date.now(), playlistAccessVersion: PLAYLIST_ACCESS_VERSION };
+    if (PERSONALIZED_KEYS.some(key => Array.isArray(patch[key]))) {
+      if (next.tasteRevision !== (tasteRevision ?? undefined)) {
+        PERSONALIZED_KEYS.forEach(key => delete next[key]);
+      }
+      next.tasteRevision = tasteRevision ?? undefined;
+    }
     (Object.keys(patch) as HomeShelfKey[]).forEach((key) => {
-      const sanitized = sanitizeItems(patch[key]);
+      const sanitized = sanitizeItems(patch[key], key);
       if (sanitized !== undefined) {
         next[key] = sanitized;
       }

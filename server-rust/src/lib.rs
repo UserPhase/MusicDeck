@@ -504,7 +504,7 @@ pub mod state {
                     Arc::new(LibraryScanRunner::new(
                         Some(db.clone()),
                         inner.providers.clone(),
-                    )),
+                    ).with_shared_catalog(inner.catalog_snapshots.clone(), inner.runtime_gate.clone())),
                 );
                 tasks.register(
                     TaskType::NewReleasesScan,
@@ -845,6 +845,47 @@ pub mod state {
 
         pub(crate) fn catalog_snapshots(&self) -> &crate::catalog::snapshot::CatalogSnapshots {
             &self.inner.catalog_snapshots
+        }
+
+        /// Maintains the SQLite smart-playlist catalog outside request handlers.
+        /// Startup, periodic refreshes and invalidations share the library window;
+        /// the runtime gate protects restored/reconfigured databases and providers.
+        pub async fn run_smart_catalog_indexer(&self, shutdown: tokio_util::sync::CancellationToken) {
+            use std::time::Duration;
+            let Some(db) = self.db() else { return; };
+            let snapshots = self.catalog_snapshots();
+            loop {
+                let refresh = async {
+                    let _runtime = self.runtime_read().await;
+                    if !self.runtime_ready() || !self.providers().list().iter().any(|entry| entry.enabled) {
+                        return Duration::from_secs(10);
+                    }
+                    let library = crate::catalog::LibraryService::new(db.clone(), Some(self.config().music_root.clone()));
+                    let catalog = crate::catalog::CatalogService::new(self.providers().clone(), library);
+                    let started = Instant::now();
+                    match snapshots.refresh_smart_projection(db, &catalog, false).await {
+                        Ok((count, degraded)) => {
+                            tracing::debug!(count, degraded, elapsed_ms = started.elapsed().as_millis(), "Smart playlist catalog refreshed");
+                            Duration::from_secs(if degraded { 10 } else { 300 })
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Smart playlist catalog refresh failed; retaining previous metadata");
+                            Duration::from_secs(10)
+                        }
+                    }
+                };
+                let delay = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    delay = refresh => delay,
+                };
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    () = snapshots.wait_for_invalidation() => {},
+                    () = tokio::time::sleep(delay) => {},
+                }
+            }
         }
 
         pub(crate) fn personalized_discovery_cache(

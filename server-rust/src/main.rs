@@ -117,6 +117,11 @@ async fn run_server() -> Result<(), ServerError> {
         state.clone(),
         backup_shutdown.clone(),
     ));
+    let smart_catalog_state = state.clone();
+    let smart_catalog_shutdown = backup_shutdown.clone();
+    let smart_catalog = tokio::spawn(async move {
+        smart_catalog_state.run_smart_catalog_indexer(smart_catalog_shutdown).await;
+    });
     let router = create_router(state);
     tracing::info!(
         address = %local_addr,
@@ -137,6 +142,9 @@ async fn run_server() -> Result<(), ServerError> {
     })
     .await;
     backup_shutdown.cancel();
+    if let Err(error) = smart_catalog.await {
+        tracing::warn!(%error, "Smart playlist catalog indexer stopped unexpectedly");
+    }
     if let Err(error) = daily_backups.await {
         tracing::warn!(%error, "Daily backup scheduler stopped unexpectedly");
     }

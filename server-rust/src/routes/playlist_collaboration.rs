@@ -586,14 +586,6 @@ async fn get_playlist_access_state_handler(
         Err(res) => return res,
     };
 
-    let perms = match collab
-        .require_capability(&playlist_id, &auth.user, "canRead")
-        .await
-    {
-        Ok(p) => p,
-        Err(err) => return map_collab_error(err),
-    };
-
     let Some(db) = state.db() else {
         return send_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -602,14 +594,24 @@ async fn get_playlist_access_state_handler(
         );
     };
 
-    let row = sqlx::query(
-        "SELECT edit_revision, sharing_revision, sharing_mode FROM playlists WHERE id = ?;",
+    let mut tx = match db.inner().begin().await {
+        Ok(tx) => tx,
+        Err(err) => return map_collab_error(CollaborationError::Sqlx(err)),
+    };
+    let perms = match collab.access_on_conn(&mut tx, &playlist_id, &auth.user, false).await {
+        Ok(p) if p.can_read => p,
+        Ok(_) => return with_no_store(send_error_response(StatusCode::FORBIDDEN, "Playlist access denied", "FORBIDDEN")),
+        Err(err) => return map_collab_error(err),
+    };
+    let row = match sqlx::query(
+        "SELECT edit_revision, sharing_revision, sharing_mode FROM playlists WHERE id = ? AND deleted_at IS NULL;",
     )
     .bind(&playlist_id)
-    .fetch_optional(db.inner())
-    .await
-    .ok()
-    .flatten();
+    .fetch_optional(&mut *tx)
+    .await {
+        Ok(row) => row,
+        Err(err) => return map_collab_error(CollaborationError::Sqlx(err)),
+    };
 
     let Some(row) = row else {
         return with_no_store(send_error_response(

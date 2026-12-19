@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router-dom";
 
 import { DiscoveryArtistCard, DiscoveryAlbumCard } from "../components/DiscoveryCards";
@@ -13,6 +13,8 @@ import { notifyTrackAction } from "../components/TrackActionFeedback";
 import { NewReleasesShelf } from "../views/NewReleasesView";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
 import { useCollectionDownloadStatus } from "../hooks/useOfflineDownloadStatus";
+import { useShelfTasteRevision } from "../hooks/useShelfTasteRevision";
+import { useHomeFormatBadges } from "../hooks/useHomeFormatBadges";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { getAlbum, getAlbums, getArtists, getRecentlyAddedSongs, getRecommendations, LISTENING_ACTIVITY_CHANGED_EVENT } from "../api/musicdeck";
 import { artistOverviewQueryClient, libraryCatalogQueryKey } from "../api/artistOverviewQuery";
@@ -112,7 +114,8 @@ function SectionSkeleton({ variant, count }) {
 
 function HomeTracks({ tracks, className = "", ...props }) {
   const songs = useMemo(() => tracks.map((song) => toUnifiedTrack(song, "home")), [tracks]);
-  return <DiscoveryTrackList tracks={songs} className={`home-track-list ${className}`} {...props} />;
+  const showQualityBadge = useHomeFormatBadges();
+  return <DiscoveryTrackList tracks={songs} className={`home-track-list ${className}`} showQualityBadge={showQualityBadge} {...props} />;
 }
 
 function CompactTrackList({ title, id, tracks, loading, error, onPlay, to, mobile, soundcloud, offlineMode = false }) {
@@ -408,7 +411,9 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
   const { albumState, artistState } = useDiscoveryPlayback(currentSong, isPlaying, isMobile);
 
   const greetingProfile = session || offlineProfile;
-  const initialCache = readHomeMetadataCache(activeOwner);
+  const tasteRevision = useShelfTasteRevision(activeOwner);
+  const previousTasteRevision = useRef(tasteRevision);
+  const initialCache = useMemo(() => readHomeMetadataCache(activeOwner, tasteRevision), [activeOwner, tasteRevision]);
 
   const [recentAlbums, setRecentAlbums] = useState(() => initialShelfState(offlineMode, initialCache?.recentAlbums));
   const [recentTracks, setRecentTracks] = useState(() => initialShelfState(offlineMode, initialCache?.recentTracks));
@@ -451,7 +456,7 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
 
   useEffect(() => {
     if (offlineMode) {
-      const cached = readHomeMetadataCache(activeOwner);
+      const cached = readHomeMetadataCache(activeOwner, tasteRevision);
       const hydrate = (setter, key) => {
         const items = cached?.[key];
         setter((current) => ({
@@ -471,18 +476,28 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
     }
 
     let cancelled = false;
+    if (previousTasteRevision.current !== tasteRevision) {
+      previousTasteRevision.current = tasteRevision;
+      // Do not display recommendations from a known older taste revision while
+      // fetching new ones. Local catalog/history shelves remain independent.
+      const cached = readHomeMetadataCache(activeOwner, tasteRevision);
+      setDiscoverTracks(initialShelfState(false, cached?.discoverTracks));
+      setDiscoverAlbums(initialShelfState(false, cached?.discoverAlbums));
+      setDiscoverArtists(initialShelfState(false, cached?.discoverArtists));
+      setDeepCuts(initialShelfState(false, cached?.deepCuts));
+    }
 
     function load(setter, cacheKey, loader, message) {
       loader()
         .then((items) => {
           if (!cancelled) {
             setter({ items, loading: false, error: null });
-            writeHomeMetadataCache(activeOwner, { [cacheKey]: items });
+            writeHomeMetadataCache(activeOwner, { [cacheKey]: items }, tasteRevision);
           }
         })
         .catch((error) => {
           if (!cancelled) {
-            const cached = readHomeMetadataCache(activeOwner)?.[cacheKey];
+            const cached = readHomeMetadataCache(activeOwner, tasteRevision)?.[cacheKey];
             setter((current) => {
               if (current.items.length) return { ...current, loading: false, error: null };
               if (Array.isArray(cached) && cached.length) return { items: cached, loading: false, error: null };
@@ -492,9 +507,12 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
         });
     }
 
-    function catalogRead(key, queryFn) {
+    function catalogRead(key, queryFn, extraKey = []) {
       if (accountId == null) return queryFn({});
-      return artistOverviewQueryClient.fetchQuery({ queryKey: [...libraryCatalogQueryKey(accountId), key], queryFn });
+      return artistOverviewQueryClient.fetchQuery({
+        queryKey: [...libraryCatalogQueryKey(accountId), key, ...extraKey], queryFn,
+        ...(key === "home-recommendations" ? { staleTime: query => query.state.data?.degraded ? 0 : 30_000 } : {}),
+      });
     }
 
     const recent = catalogRead("home-albums", ({ signal }) => getAlbums(ALBUM_LIMIT, signal))
@@ -503,7 +521,7 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
       .then((tracks) => uniqueTracks(tracks, TRACK_LIMIT));
     const artists = catalogRead("home-artists", ({ signal }) => getArtists(signal, { limit: 50 }));
     const recommendations = catalogRead("home-recommendations", () =>
-      getRecommendations(["discover", "forgotten-favorites"], DISCOVERY_LIMIT),
+      getRecommendations(["discover", "forgotten-favorites"], DISCOVERY_LIMIT), [tasteRevision],
     );
     const discovery = recommendations.then((data) => recommendationSectionItems(data, "discover"));
 
@@ -529,7 +547,7 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
     return () => {
       cancelled = true;
     };
-  }, [accountId, activeOwner, offlineMode]);
+  }, [accountId, activeOwner, offlineMode, tasteRevision]);
 
   const recentSongs = <CompactTrackList id="recent-tracks-title" title="Recently Added Songs"
     tracks={recentTracks.items} loading={recentTracks.loading} error={recentTracks.error}
@@ -580,12 +598,11 @@ function HomeContent({ auth, activeOwner, soundcloud }) {
           else playSong(track, index);
         }} listId="continue" className="home-continue-grid" showArtwork compactTile={isMobile} soundcloud={soundcloud} />}
         renderLoading={() => <SectionSkeleton variant="tracks" count={HERO_LIMIT} />}
-        renderPlaylistHistory={playlists => <details className="home-recent-playlist-history">
-          <summary>More recently played playlists</summary>
+        renderPlaylistHistory={playlists => <div className="home-recent-playlist-history">
           <ShelfCarousel as="ul" className="explore-album-row home-playlist-row" label="Recently Played Playlists" artworkSelector=".home-playlist-cover">
             {playlists.map(playlist => <RecentPlaylistCard key={playlist.id} playlist={playlist} offlineMode={offlineMode} />)}
           </ShelfCarousel>
-        </details>} />
+        </div>} />
 
       {(!offlineMode || recentTracks.items.length > 0 || discoverTracks.items.length > 0) && (
         <section className="home-section home-discovery-split" aria-label="Track discovery">

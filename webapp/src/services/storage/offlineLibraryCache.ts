@@ -11,6 +11,10 @@ const PLAYLIST_TRACKS_PREFIX = "musicdeck:offline-playlist-tracks:v1:";
 const LIKED_PREFIX = "musicdeck:offline-liked:v1:";
 const RECENTLY_PLAYED_PREFIX = "musicdeck:offline-recently-played:v1:";
 
+// Pre-isolation playlist caches could contain another listener's private data
+// obtained through the old blanket admin override. Require a fresh authorized
+// response once, without touching downloads, liked tracks, or audio files.
+const PLAYLIST_ACCESS_VERSION = 2;
 const MAX_CACHED_PLAYLISTS = 100;
 const MAX_CACHED_PLAYLIST_DETAILS = 40;
 const MAX_TRACKS_PER_PLAYLIST = 250;
@@ -86,6 +90,10 @@ function recentlyPlayedKey(owner: string): string {
   return `${RECENTLY_PLAYED_PREFIX}${owner}`;
 }
 
+function tasteRecentlyPlayedKey(owner: string): string {
+  return `musicdeck:offline-taste-recently-played:v1:${owner}`;
+}
+
 function compactTrack(raw: unknown): CachedTrackSummary | null {
   if (!raw || typeof raw !== "object") return null;
   const item = raw as Record<string, unknown>;
@@ -155,7 +163,11 @@ export function readCachedPlaylists(owner: string | null | undefined): CachedPla
     const raw = localStorage.getItem(playlistsKey(String(owner)));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    const items: unknown[] = Array.isArray(parsed?.playlists) ? parsed.playlists : Array.isArray(parsed) ? parsed : [];
+    if (parsed?.accessVersion !== PLAYLIST_ACCESS_VERSION) {
+      localStorage.removeItem(playlistsKey(String(owner)));
+      return [];
+    }
+    const items: unknown[] = Array.isArray(parsed.playlists) ? parsed.playlists : [];
     return items.map(compactPlaylist).filter((item): item is CachedPlaylistSummary => Boolean(item));
   } catch {
     return [];
@@ -171,7 +183,7 @@ export function writeCachedPlaylists(owner: string | null | undefined, playlists
       .slice(0, MAX_CACHED_PLAYLISTS);
     localStorage.setItem(
       playlistsKey(String(owner)),
-      JSON.stringify({ updatedAt: Date.now(), playlists: compact }),
+      JSON.stringify({ accessVersion: PLAYLIST_ACCESS_VERSION, updatedAt: Date.now(), playlists: compact }),
     );
   } catch {
     /* Best-effort cache write; never interrupt live UI. */
@@ -183,7 +195,11 @@ function readPlaylistDetailStore(owner: string): CachedPlaylistDetailStore {
     const raw = localStorage.getItem(playlistTracksKey(owner));
     if (!raw) return { order: [], byId: {} };
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || !parsed.byId || typeof parsed.byId !== "object") {
+    if (parsed?.accessVersion !== PLAYLIST_ACCESS_VERSION) {
+      localStorage.removeItem(playlistTracksKey(owner));
+      return { order: [], byId: {} };
+    }
+    if (!parsed.byId || typeof parsed.byId !== "object") {
       return { order: [], byId: {} };
     }
     const order = Array.isArray(parsed.order)
@@ -261,10 +277,25 @@ export function writeCachedPlaylist(owner: string | null | undefined, playlist: 
     }
     localStorage.setItem(
       playlistTracksKey(ownerKey),
-      JSON.stringify({ order: nextOrder, byId: nextById }),
+      JSON.stringify({ accessVersion: PLAYLIST_ACCESS_VERSION, order: nextOrder, byId: nextById }),
     );
   } catch {
     /* Best-effort cache write; evict old entries if quota is tight. */
+  }
+}
+
+/** Remove server-derived metadata after a confirmed access denial, not downloaded media. */
+export function forgetCachedPlaylist(owner: string | null | undefined, playlistId: string): void {
+  if (!owner || !playlistId) return;
+  try {
+    writeCachedPlaylists(owner, readCachedPlaylists(owner).filter(item => item.id !== playlistId));
+    const store = readPlaylistDetailStore(owner);
+    delete store.byId[playlistId];
+    localStorage.setItem(playlistTracksKey(owner), JSON.stringify({
+      accessVersion: PLAYLIST_ACCESS_VERSION, order: store.order.filter(id => id !== playlistId), byId: store.byId,
+    }));
+  } catch {
+    /* Cache eviction is best effort; live authorization is still enforced. */
   }
 }
 
@@ -297,12 +328,13 @@ export function writeCachedLikedTracks(owner: string | null | undefined, tracks:
   }
 }
 
-export function readCachedRecentlyPlayed(owner: string | null | undefined): CachedTrackSummary[] {
+export function readCachedRecentlyPlayed(owner: string | null | undefined, tasteRevision?: number): CachedTrackSummary[] {
   if (!owner) return [];
   try {
-    const raw = localStorage.getItem(recentlyPlayedKey(String(owner)));
+    const raw = localStorage.getItem(tasteRevision === undefined ? recentlyPlayedKey(String(owner)) : tasteRecentlyPlayedKey(String(owner)));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
+    if (tasteRevision !== undefined && parsed?.tasteRevision !== tasteRevision) return [];
     const items: unknown[] = Array.isArray(parsed?.tracks) ? parsed.tracks : Array.isArray(parsed) ? parsed : [];
     return items.map(compactTrack).filter((t): t is CachedTrackSummary => Boolean(t));
   } catch {
@@ -310,7 +342,7 @@ export function readCachedRecentlyPlayed(owner: string | null | undefined): Cach
   }
 }
 
-export function writeCachedRecentlyPlayed(owner: string | null | undefined, tracks: unknown[]): void {
+export function writeCachedRecentlyPlayed(owner: string | null | undefined, tracks: unknown[], tasteRevision?: number): void {
   if (!owner || !Array.isArray(tracks)) return;
   try {
     const compact = tracks
@@ -318,8 +350,8 @@ export function writeCachedRecentlyPlayed(owner: string | null | undefined, trac
       .map(compactTrack)
       .filter((t): t is CachedTrackSummary => Boolean(t));
     localStorage.setItem(
-      recentlyPlayedKey(String(owner)),
-      JSON.stringify({ updatedAt: Date.now(), tracks: compact }),
+      tasteRevision === undefined ? recentlyPlayedKey(String(owner)) : tasteRecentlyPlayedKey(String(owner)),
+      JSON.stringify({ updatedAt: Date.now(), tasteRevision, tracks: compact }),
     );
   } catch {
     /* Best-effort cache write. */
@@ -334,6 +366,7 @@ export function clearOfflineLibraryCache(owner?: string | null): void {
       localStorage.removeItem(playlistTracksKey(id));
       localStorage.removeItem(likedKey(id));
       localStorage.removeItem(recentlyPlayedKey(id));
+      localStorage.removeItem(tasteRecentlyPlayedKey(id));
       return;
     }
     const keys: string[] = [];
@@ -344,7 +377,7 @@ export function clearOfflineLibraryCache(owner?: string | null): void {
         (key.startsWith(PLAYLISTS_PREFIX) ||
           key.startsWith(PLAYLIST_TRACKS_PREFIX) ||
           key.startsWith(LIKED_PREFIX) ||
-          key.startsWith(RECENTLY_PLAYED_PREFIX))
+          key.startsWith(RECENTLY_PLAYED_PREFIX) || key.startsWith("musicdeck:offline-taste-recently-played:v1:"))
       ) {
         keys.push(key);
       }

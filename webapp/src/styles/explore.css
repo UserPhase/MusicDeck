@@ -4,10 +4,12 @@
 .explore-page-heading h1 { color: var(--text); font-size: 34px; font-weight: 750; letter-spacing: -.4px; line-height: 1.1; }
 .explore-section-heading--featured h2 { color: var(--accent-text); font-size: clamp(.875rem, 1.2vw, 1rem); font-weight: 700; letter-spacing: .12em; line-height: 1.3; text-transform: uppercase; }
 .explore-section-heading--featured p { font-size: .8125rem; }
-.explore-section, .home-section { min-width: 0; margin-bottom: 3.25rem; }
+.explore-section { min-width: 0; margin-bottom: 3.25rem; }
+.home-section { min-width: 0; margin-bottom: 2.75rem; }
 .explore-section-heading, .home-section-header { display: flex; align-items: end; justify-content: space-between; gap: var(--space-4); margin-bottom: var(--space-4); }
 .explore-section-heading h2, .home-section-header h2 { color: var(--text); font-size: 1.25rem; font-weight: var(--weight-bold); letter-spacing: -.025em; line-height: normal; }
-.home-section-header .see-all { flex: none; white-space: nowrap; }
+.home-page :is(.home-section-header, .release-feed-header) .see-all { flex: none; white-space: nowrap; color: var(--home-secondary-ink, var(--text-secondary)); font: inherit; font-size: 13px; font-weight: 600; line-height: 1.4; padding: 4px 0; text-decoration: none; }
+.home-page :is(.home-section-header, .release-feed-header) .see-all:hover { color: var(--text); text-decoration: underline; }
 .explore-section-heading p { margin-top: .35rem; color: var(--text-secondary); font-size: .75rem; line-height: 1.4; }
 .explore-feed-message { display: grid; min-height: 4rem; align-items: center; color: var(--text-secondary); font-size: .8125rem; }
 .explore-action-message { margin: -1.5rem 0 1.5rem; padding: .75rem 1rem; border: 1px solid rgb(168 85 247 / 25%); border-radius: .5rem; background: rgb(168 85 247 / 8%); color: var(--text); font-size: .8125rem; }
@@ -119,7 +121,8 @@
 }
 @container (max-width: 34rem) {
   .explore-page-heading { margin-bottom: 2rem; }
-  .explore-section, .explore-pulse, .home-section { margin-bottom: 2.5rem; }
+  .explore-section, .explore-pulse { margin-bottom: 2.5rem; }
+  .home-section { margin-bottom: 2.125rem; }
   .explore-featured-grid, .explore-skeletons--hero { grid-template-columns: 1fr; }
   .explore-featured-card--lead, .explore-skeletons--hero .explore-skeleton:first-child { grid-column: auto; }
   .explore-featured-card { min-height: 12rem; }

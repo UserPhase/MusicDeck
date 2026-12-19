@@ -140,4 +140,158 @@ pub const RAW_MIGRATIONS: &[(u32, &str, Option<&str>)] = &[
         DROP INDEX acquisition_library_files_migration_job_path;
     ")),
     (56, "scalability-indexes-and-playlist-revision-batching", Some("\n      -- Drop per-row playlist_items revision triggers (replaced by one explicit revision\n      -- bump per transaction in PlaylistService / PlaylistOrganizationService / AcquisitionRepository).\n      DROP TRIGGER IF EXISTS playlist_insert_revision;\n      DROP TRIGGER IF EXISTS playlist_update_revision;\n      DROP TRIGGER IF EXISTS playlist_remove_revision;\n\n      -- Secondary indexes for 1M-track smart playlist genre & era filtering.\n      CREATE INDEX IF NOT EXISTS idx_smart_playlist_genres_genre_track\n        ON smart_playlist_genres(genre COLLATE NOCASE, track_id);\n      CREATE INDEX IF NOT EXISTS idx_smart_playlist_tracks_era\n        ON smart_playlist_tracks(COALESCE(original_year, year), id);\n    ")),
+    (57, "recent-playlist-history-index", Some("\n      CREATE INDEX listening_activity_playlist_history_idx\n        ON listening_events(user_id, created_at DESC, context_playlist_id, track_id, taste_recording_key)\n        WHERE counted = 1 AND taste_excluded = 0 AND context_playlist_id IS NOT NULL;\n    ")),
+    (58, "taste-exclusion-policy-periods", Some(r#"
+CREATE TABLE taste_track_exclusion_periods (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  track_id TEXT NOT NULL, recording_key TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT
+);
+CREATE INDEX taste_track_period_id ON taste_track_exclusion_periods(user_id,track_id,started_at);
+CREATE INDEX taste_track_period_key ON taste_track_exclusion_periods(user_id,recording_key,started_at);
+INSERT INTO taste_track_exclusion_periods(user_id,track_id,recording_key,started_at)
+  SELECT user_id,track_id,recording_key,created_at FROM taste_track_exclusions;
+CREATE TRIGGER taste_track_period_insert AFTER INSERT ON taste_track_exclusions BEGIN
+  INSERT INTO taste_track_exclusion_periods(user_id,track_id,recording_key,started_at)
+    VALUES(NEW.user_id,NEW.track_id,NEW.recording_key,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+END;
+CREATE TRIGGER taste_track_period_delete AFTER DELETE ON taste_track_exclusions BEGIN
+  UPDATE taste_track_exclusion_periods SET ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE user_id=OLD.user_id AND track_id=OLD.track_id AND ended_at IS NULL;
+END;
+CREATE TRIGGER taste_track_period_update AFTER UPDATE OF recording_key ON taste_track_exclusions
+WHEN OLD.recording_key <> NEW.recording_key BEGIN
+  UPDATE taste_track_exclusion_periods SET ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE user_id=OLD.user_id AND track_id=OLD.track_id AND ended_at IS NULL;
+  INSERT INTO taste_track_exclusion_periods(user_id,track_id,recording_key,started_at)
+    VALUES(NEW.user_id,NEW.track_id,NEW.recording_key,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+END;
+CREATE TABLE taste_playlist_exclusion_periods (playlist_id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT);
+CREATE INDEX taste_playlist_period_id ON taste_playlist_exclusion_periods(playlist_id,started_at);
+INSERT INTO taste_playlist_exclusion_periods(playlist_id,started_at)
+  SELECT id,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM playlists WHERE exclude_from_taste=1;
+CREATE TRIGGER taste_playlist_period_insert AFTER INSERT ON playlists WHEN NEW.exclude_from_taste=1 BEGIN
+  INSERT INTO taste_playlist_exclusion_periods(playlist_id,started_at)
+    VALUES(NEW.id,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+END;
+CREATE TRIGGER taste_playlist_period_update AFTER UPDATE OF exclude_from_taste ON playlists
+WHEN OLD.exclude_from_taste <> NEW.exclude_from_taste BEGIN
+  INSERT INTO taste_playlist_exclusion_periods(playlist_id,started_at)
+    SELECT NEW.id,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE NEW.exclude_from_taste=1;
+  UPDATE taste_playlist_exclusion_periods SET ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE playlist_id=NEW.id AND ended_at IS NULL AND NEW.exclude_from_taste=0;
+END;
+DROP VIEW taste_listening_events;
+CREATE VIEW taste_listening_events AS SELECT e.* FROM listening_events e LEFT JOIN taste_settings s ON s.user_id=e.user_id
+    WHERE e.taste_excluded=0 AND (s.reset_before IS NULL OR julianday(e.created_at)>julianday(s.reset_before)) AND NOT EXISTS (
+      SELECT 1 FROM taste_track_exclusions x WHERE x.user_id=e.user_id AND (x.track_id=e.track_id OR x.recording_key=e.taste_recording_key));
+DROP VIEW taste_recently_played;
+CREATE VIEW taste_recently_played AS SELECT e.* FROM recently_played e LEFT JOIN taste_settings s ON s.user_id=e.user_id
+    WHERE e.taste_excluded=0 AND (s.reset_before IS NULL OR julianday(e.played_at)>julianday(s.reset_before)) AND NOT EXISTS (
+      SELECT 1 FROM taste_track_exclusions x WHERE x.user_id=e.user_id AND (x.track_id=e.track_id OR x.recording_key=e.taste_recording_key));
+UPDATE recently_played AS r SET taste_excluded=1 WHERE taste_excluded=0 AND EXISTS (
+  SELECT 1 FROM taste_private_periods p WHERE p.user_id=r.user_id
+    AND julianday(p.started_at)<=julianday(r.played_at)
+    AND (p.ended_at IS NULL OR julianday(p.ended_at)>=julianday(r.played_at))
+);
+CREATE INDEX listening_activity_full_playlist_history_idx ON listening_events(user_id,created_at DESC,context_playlist_id)
+  WHERE counted=1 AND context_playlist_id IS NOT NULL;
+"#)),
+    (59, "independent-legacy-taste-retention", Some(r#"
+-- The ordinary legacy history has its own 100-row quota. Private reports must
+-- not consume the separate eligible taste quota or evict public taste signals.
+CREATE TABLE taste_recently_played_retention (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  track_id TEXT NOT NULL, played_at TEXT NOT NULL,
+  taste_excluded INTEGER NOT NULL DEFAULT 0 CHECK(taste_excluded=0),
+  playback_session_id TEXT, taste_recording_key TEXT
+);
+CREATE INDEX taste_recent_retention_order ON taste_recently_played_retention(user_id, played_at DESC, id DESC);
+CREATE INDEX taste_recent_retention_track ON taste_recently_played_retention(user_id, track_id);
+CREATE INDEX taste_recent_retention_session ON taste_recently_played_retention(user_id, playback_session_id)
+  WHERE playback_session_id IS NOT NULL;
+-- Seed only previously retained public rows. Evicted historical rows cannot be recovered.
+INSERT INTO taste_recently_played_retention(id,user_id,track_id,played_at,playback_session_id,taste_recording_key)
+  SELECT id,user_id,track_id,played_at,playback_session_id,taste_recording_key FROM (
+    SELECT r.*, ROW_NUMBER() OVER(PARTITION BY r.user_id ORDER BY r.played_at DESC,r.id DESC) AS retention_rank
+    FROM recently_played r LEFT JOIN taste_settings s ON s.user_id=r.user_id
+    WHERE r.taste_excluded=0 AND (s.reset_before IS NULL OR julianday(r.played_at)>julianday(s.reset_before))
+      AND NOT EXISTS (SELECT 1 FROM listening_events e WHERE e.user_id=r.user_id
+        AND e.playback_session_id=r.playback_session_id AND e.taste_excluded=1)
+  ) WHERE retention_rank<=100;
+DROP TRIGGER smart_recently_played_insert;
+DROP TRIGGER smart_recently_played_update;
+DROP TRIGGER smart_recently_played_delete;
+DROP VIEW taste_recently_played;
+CREATE VIEW taste_recently_played AS SELECT e.* FROM taste_recently_played_retention e
+  LEFT JOIN taste_settings s ON s.user_id=e.user_id
+  WHERE e.taste_excluded=0 AND (s.reset_before IS NULL OR julianday(e.played_at)>julianday(s.reset_before)) AND NOT EXISTS (
+    SELECT 1 FROM taste_track_exclusions x WHERE x.user_id=e.user_id AND (x.track_id=e.track_id OR x.recording_key=e.taste_recording_key));
+-- Reconcile only the derived recent-play fields; modern event counts are unchanged.
+UPDATE smart_playlist_activity SET recent_plays=0,recent_last_played=NULL;
+INSERT INTO smart_playlist_activity(user_id,track_id,recent_plays,recent_last_played)
+  SELECT user_id,track_id,COUNT(*),MAX(CAST(ROUND((julianday(played_at)-2440587.5)*86400000) AS INTEGER))
+  FROM taste_recently_played GROUP BY user_id,track_id
+  ON CONFLICT(user_id,track_id) DO UPDATE SET recent_plays=excluded.recent_plays,recent_last_played=excluded.recent_last_played;
+CREATE TRIGGER smart_recently_played_insert AFTER INSERT ON taste_recently_played_retention BEGIN
+  INSERT INTO smart_playlist_activity(user_id,track_id,recent_plays,recent_last_played)
+    SELECT NEW.user_id,NEW.track_id,COUNT(*),MAX(CAST(ROUND((julianday(played_at)-2440587.5)*86400000) AS INTEGER))
+    FROM taste_recently_played WHERE user_id=NEW.user_id AND track_id=NEW.track_id
+    HAVING EXISTS(SELECT 1 FROM users WHERE id=NEW.user_id)
+    ON CONFLICT(user_id,track_id) DO UPDATE SET recent_plays=excluded.recent_plays,recent_last_played=excluded.recent_last_played;
+END;
+CREATE TRIGGER smart_recently_played_update AFTER UPDATE ON taste_recently_played_retention BEGIN
+  INSERT INTO smart_playlist_activity(user_id,track_id,recent_plays,recent_last_played)
+    SELECT OLD.user_id,OLD.track_id,COUNT(*),MAX(CAST(ROUND((julianday(played_at)-2440587.5)*86400000) AS INTEGER))
+    FROM taste_recently_played WHERE user_id=OLD.user_id AND track_id=OLD.track_id
+    HAVING EXISTS(SELECT 1 FROM users WHERE id=OLD.user_id)
+    ON CONFLICT(user_id,track_id) DO UPDATE SET recent_plays=excluded.recent_plays,recent_last_played=excluded.recent_last_played;
+  INSERT INTO smart_playlist_activity(user_id,track_id,recent_plays,recent_last_played)
+    SELECT NEW.user_id,NEW.track_id,COUNT(*),MAX(CAST(ROUND((julianday(played_at)-2440587.5)*86400000) AS INTEGER))
+    FROM taste_recently_played WHERE user_id=NEW.user_id AND track_id=NEW.track_id
+    HAVING EXISTS(SELECT 1 FROM users WHERE id=NEW.user_id)
+    ON CONFLICT(user_id,track_id) DO UPDATE SET recent_plays=excluded.recent_plays,recent_last_played=excluded.recent_last_played;
+END;
+CREATE TRIGGER smart_recently_played_delete AFTER DELETE ON taste_recently_played_retention BEGIN
+  INSERT INTO smart_playlist_activity(user_id,track_id,recent_plays,recent_last_played)
+    SELECT OLD.user_id,OLD.track_id,COUNT(*),MAX(CAST(ROUND((julianday(played_at)-2440587.5)*86400000) AS INTEGER))
+    FROM taste_recently_played WHERE user_id=OLD.user_id AND track_id=OLD.track_id
+    HAVING EXISTS(SELECT 1 FROM users WHERE id=OLD.user_id)
+    ON CONFLICT(user_id,track_id) DO UPDATE SET recent_plays=excluded.recent_plays,recent_last_played=excluded.recent_last_played;
+END;
+-- Only reports stamped eligible by the recorder enter this quota. In particular,
+-- an ordinary-history retention DELETE must not delete its independently retained taste row.
+CREATE TRIGGER taste_recent_retention_insert AFTER INSERT ON recently_played
+WHEN NEW.taste_excluded=0 AND NOT EXISTS (SELECT 1 FROM taste_settings s WHERE s.user_id=NEW.user_id
+  AND s.reset_before IS NOT NULL AND julianday(NEW.played_at)<=julianday(s.reset_before))
+  AND NOT EXISTS (SELECT 1 FROM listening_events e WHERE e.user_id=NEW.user_id
+    AND e.playback_session_id=NEW.playback_session_id AND e.taste_excluded=1)
+BEGIN
+  INSERT INTO taste_recently_played_retention(id,user_id,track_id,played_at,playback_session_id,taste_recording_key)
+    VALUES(NEW.id,NEW.user_id,NEW.track_id,NEW.played_at,NEW.playback_session_id,NEW.taste_recording_key);
+  DELETE FROM taste_recently_played_retention WHERE user_id=NEW.user_id AND id NOT IN (
+    SELECT id FROM taste_recently_played_retention WHERE user_id=NEW.user_id ORDER BY played_at DESC,id DESC LIMIT 100);
+END;
+CREATE TRIGGER taste_recent_retention_update AFTER UPDATE ON recently_played BEGIN
+  DELETE FROM taste_recently_played_retention WHERE id=OLD.id AND
+    (NEW.taste_excluded<>0 OR NEW.user_id<>OLD.user_id OR NEW.id<>OLD.id);
+  UPDATE taste_recently_played_retention SET track_id=NEW.track_id,played_at=NEW.played_at,
+    playback_session_id=NEW.playback_session_id,taste_recording_key=NEW.taste_recording_key
+    WHERE id=OLD.id AND NEW.taste_excluded=0 AND NEW.user_id=OLD.user_id AND NEW.id=OLD.id;
+END;
+-- A late or retracted modern session can invalidate its legacy mirror even after
+-- the ordinary mirror has aged out. Retraction is monotonic and account scoped.
+CREATE TRIGGER taste_recent_session_insert AFTER INSERT ON listening_events
+WHEN NEW.taste_excluded=1 AND NEW.playback_session_id IS NOT NULL BEGIN
+  DELETE FROM taste_recently_played_retention WHERE user_id=NEW.user_id AND playback_session_id=NEW.playback_session_id;
+END;
+CREATE TRIGGER taste_recent_session_retract AFTER UPDATE OF taste_excluded ON listening_events
+WHEN NEW.taste_excluded=1 AND OLD.taste_excluded=0 AND NEW.playback_session_id IS NOT NULL BEGIN
+  DELETE FROM taste_recently_played_retention WHERE user_id=NEW.user_id AND playback_session_id=NEW.playback_session_id;
+END;
+CREATE TRIGGER taste_recent_reset AFTER UPDATE OF reset_before ON taste_settings
+WHEN NEW.reset_before IS NOT NULL BEGIN
+  DELETE FROM taste_recently_played_retention WHERE user_id=NEW.user_id AND julianday(played_at)<=julianday(NEW.reset_before);
+END;
+"#)),
 ];

@@ -893,7 +893,16 @@ npm install
 npm start
 ```
 
-React development uses `http://localhost:3000` and proxies `/api/*` to `http://localhost:4534`.
+React development uses `http://localhost:3000` and proxies `/api/*` to `http://127.0.0.1:4534`.
+`npm run dev` waits until `/api/health` reports that the Rust server is ready
+(including first-run setup mode), then starts React. If either process exits,
+the other is stopped so a lone frontend cannot keep reporting proxy errors.
+When starting the services separately, wait for the Rust server's "listening and
+ready" log or check `http://127.0.0.1:4534/api/health` before opening the webapp.
+If the proxy reports a connection failure, check the `[server]` startup log
+and make sure the bind port matches `webapp/package.json`'s proxy. The readiness
+wait defaults to five minutes; set `MUSICDECK_DEV_READY_TIMEOUT_MS` in the shell
+to a larger positive value for a slow database migration.
 
 For native acquisition development, install Python 3.11 or newer, Deno 2.3.0 or
 newer, and a matched pair of `ffmpeg` and `ffprobe` binaries on the server's `PATH`.

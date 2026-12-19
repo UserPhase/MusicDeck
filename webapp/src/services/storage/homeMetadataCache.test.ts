@@ -39,3 +39,30 @@ test("clears cached Home metadata for one owner or all owners on sign-out", () =
   clearHomeMetadataCache();
   expect(readHomeMetadataCache("bob")).toBeNull();
 });
+
+test("keeps all 50 server history shortcuts offline without enlarging ordinary shelves", () => {
+  const items = Array.from({ length: 50 }, (_, index) => ({ id: `item-${index}` }));
+  writeHomeMetadataCache("alice", { recentPlaylists: items, recentAlbums: items });
+  expect(readHomeMetadataCache("alice")?.recentPlaylists).toEqual(items);
+  expect(readHomeMetadataCache("alice")?.recentAlbums).toEqual(items.slice(0, 12));
+});
+
+test("a changed taste revision does not relabel old personalized shelves as fresh", () => {
+  writeHomeMetadataCache("alice", { recentTracks: [{ id: "local" }], discoverTracks: [{ id: "old" }], deepCuts: [{ id: "old-cut" }] }, 3);
+  expect(readHomeMetadataCache("alice", 3)?.discoverTracks).toEqual([{ id: "old" }]);
+  expect(readHomeMetadataCache("alice", 4)?.discoverTracks).toBeUndefined();
+  expect(readHomeMetadataCache("alice", 4)?.recentTracks).toEqual([{ id: "local" }]);
+  writeHomeMetadataCache("alice", { discoverTracks: [{ id: "fresh" }] }, 4);
+  expect(readHomeMetadataCache("alice", 4)?.discoverTracks).toEqual([{ id: "fresh" }]);
+  expect(readHomeMetadataCache("alice", 4)?.deepCuts).toBeUndefined();
+});
+
+test("drops only pre-isolation playlist shortcuts from an old Home cache", () => {
+  localStorage.setItem("musicdeck:home-cache:v1:admin", JSON.stringify({
+    updatedAt: 123, recentPlaylists: [{ id: "private" }], recentAlbums: [{ id: "album" }],
+  }));
+  expect(readHomeMetadataCache("admin")?.recentPlaylists).toBeUndefined();
+  expect(readHomeMetadataCache("admin")?.recentAlbums).toEqual([{ id: "album" }]);
+  writeHomeMetadataCache("admin", { recentPlaylists: [{ id: "own" }] });
+  expect(readHomeMetadataCache("admin")?.recentPlaylists).toEqual([{ id: "own" }]);
+});

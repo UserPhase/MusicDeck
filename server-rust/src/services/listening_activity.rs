@@ -339,24 +339,10 @@ pub async fn record_playback_with_scrobbles(
     let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let track_json = serde_json::to_string(&event.track)?;
 
-    let (threshold_cfg, excluded_by_policy, mut tx) = tokio::time::timeout(LISTENING_WRITER_TIMEOUT, async {
+    let (threshold_cfg, mut tx) = tokio::time::timeout(LISTENING_WRITER_TIMEOUT, async {
         let threshold = listening_threshold(pool).await?;
-        let excluded = event.private_listening.unwrap_or(false)
-            || event.exclude_from_taste.unwrap_or(false)
-            || TasteProfileManager::new(pool.clone()).assess_exclusion(
-                user_id,
-                &event.track_id,
-                &event.started_at,
-                event.reported_at.as_deref(),
-                false,
-                false,
-                event.playlist_id.as_deref(),
-                Some(&event.track.title),
-                Some(&event.track.artist),
-            ).await.excluded;
-        // Acquire the SQLite writer before reading the session inside this transaction.
         let tx = crate::db::begin_sqlite_write(pool.inner(), "UPDATE listening_events SET id = id WHERE 0").await?;
-        Ok::<_, ListeningActivityError>((threshold, excluded, tx))
+        Ok::<_, ListeningActivityError>((threshold, tx))
     })
     .await
     .map_err(|_| {
@@ -364,10 +350,15 @@ pub async fn record_playback_with_scrobbles(
         ListeningActivityError::StorageUnavailable
     })??;
 
+    let report_at = heard_through.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let supplied_key = (!event.track.title.trim().is_empty() && !event.track.artist.trim().is_empty())
+        .then(|| crate::profile::taste::taste_recording_key(&event.track.title, &event.track.artist));
+    let client_excluded = event.private_listening.unwrap_or(false) || event.exclude_from_taste.unwrap_or(false);
+
     let prev_row = sqlx::query(
         r"
         SELECT id, track_id, created_at, listened_seconds, duration_seconds, counted, finished,
-            taste_excluded, track_json
+            taste_excluded, track_json, context_playlist_id, taste_recording_key
         FROM listening_events
         WHERE user_id = ? AND playback_session_id = ?;
         ",
@@ -411,7 +402,16 @@ pub async fn record_playback_with_scrobbles(
         let scrobbled_before = prev_seconds >= scrobble_point_seconds(prev_duration);
         let scrobble_due = !scrobbled_before && seconds >= scrobble_point_seconds(duration);
         let finished = prev_finished != 0 || event.finished;
-        let excluded = prev_excluded != 0 || excluded_by_policy;
+        let original_playlist: Option<String> = prev.try_get("context_playlist_id")?;
+        let original_key: Option<String> = prev.try_get("taste_recording_key")?;
+        let original_key = original_key.or_else(|| previous_track.as_deref()
+            .and_then(|raw| serde_json::from_str::<PlaybackTrackSnapshot>(raw).ok())
+            .filter(|t| !t.title.trim().is_empty() && !t.artist.trim().is_empty())
+            .map(|t| crate::profile::taste::taste_recording_key(&t.title, &t.artist)))
+            .or(supplied_key);
+        let policy = TasteProfileManager::assess_on_conn(&mut tx, user_id, &event.track_id,
+            &prev_created_at, Some(&report_at), client_excluded, original_playlist.as_deref(), original_key.as_deref()).await?;
+        let excluded = prev_excluded != 0 || policy.excluded;
         let ratio = duration
             .filter(|&d| d > 0.0)
             .map(|d| (seconds / d).min(1.0));
@@ -428,7 +428,8 @@ pub async fn record_playback_with_scrobbles(
                 completion_ratio = ?,
                 updated_at = ?,
                 taste_excluded = ?,
-                track_json = COALESCE(?, track_json)
+                track_json = COALESCE(?, track_json),
+                taste_recording_key = COALESCE(taste_recording_key, ?)
             WHERE id = ? AND user_id = ?;
             ",
         )
@@ -441,11 +442,18 @@ pub async fn record_playback_with_scrobbles(
         .bind(&now_iso)
         .bind(i64::from(excluded))
         .bind(repaired_track)
+        .bind(&original_key)
         .bind(&prev_id)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
 
+        if excluded {
+            sqlx::query("UPDATE recently_played SET taste_excluded = 1 WHERE user_id = ? AND playback_session_id = ? AND taste_excluded = 0")
+                .bind(user_id).bind(&event.playback_session_id).execute(&mut *tx).await?;
+        }
+        TasteProfileManager::record_policy_change(&mut tx, user_id, excluded,
+            (excluded && prev_excluded == 0) || (!excluded && (newly_counted || (finished && prev_finished == 0) || (prev_seconds == 0.0 && seconds > 0.0)))).await?;
         return commit_playback(
             tx,
             user_id,
@@ -469,7 +477,9 @@ pub async fn record_playback_with_scrobbles(
     let effective_threshold = duration.map_or(threshold_cfg, |d| threshold_cfg.min(d));
     let counted = seconds >= effective_threshold;
     let scrobble_due = seconds >= scrobble_point_seconds(duration);
-    let excluded = excluded_by_policy;
+    let policy = TasteProfileManager::assess_on_conn(&mut tx, user_id, &event.track_id,
+        &event.started_at, Some(&report_at), client_excluded, event.playlist_id.as_deref(), supplied_key.as_deref()).await?;
+    let excluded = policy.excluded;
     let ratio = duration
         .filter(|&d| d > 0.0)
         .map(|d| (seconds / d).min(1.0));
@@ -489,15 +499,23 @@ pub async fn record_playback_with_scrobbles(
         })
     });
 
+    // A first modern report can arrive after a legacy mirror was accepted and
+    // even after that mirror aged out of ordinary history. The insert trigger
+    // retracts the independent taste copy; invalidate caches for that change.
+    let retracts_legacy: bool = if excluded {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM taste_recently_played_retention WHERE user_id = ? AND playback_session_id = ?)")
+            .bind(user_id).bind(&event.playback_session_id).fetch_one(&mut *tx).await?
+    } else { false };
+
     sqlx::query(
         r"
         INSERT INTO listening_events (
           id, user_id, track_id, event_type, completion_ratio, created_at,
           playback_session_id, listened_seconds, duration_seconds, counted, finished,
           updated_at, track_json, artist_key, album_key, client_name, taste_excluded,
-          context_playlist_id
+          context_playlist_id, taste_recording_key
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         ",
     )
     .bind(&id)
@@ -518,9 +536,16 @@ pub async fn record_playback_with_scrobbles(
     .bind(&event.client_name)
     .bind(i64::from(excluded))
     .bind(&event.playlist_id)
+    .bind(&supplied_key)
     .execute(&mut *tx)
     .await?;
 
+    if excluded {
+        sqlx::query("UPDATE recently_played SET taste_excluded = 1 WHERE user_id = ? AND playback_session_id = ? AND taste_excluded = 0")
+            .bind(user_id).bind(&event.playback_session_id).execute(&mut *tx).await?;
+    }
+    TasteProfileManager::record_policy_change(&mut tx, user_id, excluded,
+        retracts_legacy || (!excluded && (counted || seconds > 0.0))).await?;
     commit_playback(
         tx,
         user_id,

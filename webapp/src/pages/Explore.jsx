@@ -17,6 +17,7 @@ import ExternalAlbumCard from "../components/ExternalAlbumCard";
 import LightHero from "../components/Layout/LightHero";
 import ShelfCarousel from "../components/ui/ShelfCarousel";
 import { useDiscoveryPlayback } from "../hooks/useDiscoveryPlayback";
+import { useShelfTasteRevision } from "../hooks/useShelfTasteRevision";
 import { useMobileLayout } from "../components/Layout/MobileNavigation";
 import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 
@@ -51,11 +52,11 @@ function chartsFeedPatch(charts) {
   };
 }
 
-function hydrateInitialExploreFeeds(local, baseKey) {
+function hydrateInitialExploreFeeds(local, baseKey, tasteRevision) {
   const feeds = initialFeeds();
   if (local) {
     const cachedTracks = artistOverviewQueryClient.getQueryData([...baseKey, "explore-local-tracks"]);
-    const cachedAlbums = artistOverviewQueryClient.getQueryData([...baseKey, "explore-local-albums"]);
+    const cachedAlbums = artistOverviewQueryClient.getQueryData([...baseKey, "home-albums"]);
     const cachedArtists = artistOverviewQueryClient.getQueryData([...baseKey, "explore-local-artists"]);
     if (Array.isArray(cachedTracks)) feeds.discoverTracks = { items: cachedTracks, loading: false, error: null };
     if (Array.isArray(cachedAlbums)) feeds.discoverAlbums = { items: cachedAlbums, loading: false, error: null };
@@ -63,7 +64,7 @@ function hydrateInitialExploreFeeds(local, baseKey) {
     return feeds;
   }
   const cachedCharts = artistOverviewQueryClient.getQueryData([...baseKey, "explore-external-charts"]);
-  const cachedPersonalized = artistOverviewQueryClient.getQueryData([...baseKey, "explore-personalized"]);
+  const cachedPersonalized = artistOverviewQueryClient.getQueryData([...baseKey, "explore-personalized", tasteRevision]);
   return {
     ...feeds,
     ...(cachedCharts ? chartsFeedPatch(cachedCharts) : {}),
@@ -132,12 +133,14 @@ function TrackPanel({ id, title, subtitle, feed, onPlay, mobile, soundcloud }) {
 
 function ExploreContent({ local = false, soundcloud = false, accountId = null }) {
   const queryBaseKey = useMemo(() => libraryCatalogQueryKey(accountId), [accountId]);
-  const [feeds, setFeeds] = useState(() => hydrateInitialExploreFeeds(local, queryBaseKey));
+  const tasteRevision = useShelfTasteRevision(accountId);
+  const previousTasteRevision = useRef(tasteRevision);
+  const [feeds, setFeeds] = useState(() => hydrateInitialExploreFeeds(local, queryBaseKey, tasteRevision));
   const [heroColor, setHeroColor] = useState(null);
   const [actionMessage, setActionMessage] = useState("");
   const [personalizedDiscovery, setPersonalizedDiscovery] = useState(() => {
     const cached = !local
-      ? artistOverviewQueryClient.getQueryData([...queryBaseKey, "explore-personalized"])
+      ? artistOverviewQueryClient.getQueryData([...queryBaseKey, "explore-personalized", tasteRevision])
       : null;
     return cached ? Boolean(cached.personalized) : true;
   });
@@ -173,8 +176,10 @@ function ExploreContent({ local = false, soundcloud = false, accountId = null })
         queryFn: () => getRecentlyAddedSongs(MOBILE_DISCOVERY_TRACK_LIMIT),
       }));
       load("discoverAlbums", () => artistOverviewQueryClient.fetchQuery({
-        queryKey: [...queryBaseKey, "explore-local-albums"],
-        queryFn: () => getAlbums(SHELF_SIZE),
+        // Home requests this exact same album window; share its account/server
+        // scoped cache rather than making another HTTP request on navigation.
+        queryKey: [...queryBaseKey, "home-albums"],
+        queryFn: ({ signal }) => getAlbums(SHELF_SIZE, signal),
       }));
       load("discoverArtists", () => artistOverviewQueryClient.fetchQuery({
         queryKey: [...queryBaseKey, "explore-local-artists"],
@@ -236,9 +241,25 @@ function ExploreContent({ local = false, soundcloud = false, accountId = null })
       }));
     });
 
+    return () => { active = false; };
+  }, [local, offlineMode, queryBaseKey]);
+
+  useEffect(() => {
+    if (local || offlineMode) return undefined;
+    let active = true;
+    const key = [...queryBaseKey, "explore-personalized", tasteRevision];
+    if (previousTasteRevision.current !== tasteRevision) {
+      previousTasteRevision.current = tasteRevision;
+      const cached = artistOverviewQueryClient.getQueryData(key);
+      setPersonalizedDiscovery(cached ? Boolean(cached.personalized) : true);
+      setFeeds(previous => ({ ...previous, ...(cached ? personalizedFeedPatch(cached)
+        : Object.fromEntries(localFeedKeys.map(name => [name, initialFeeds()[name]]))) }));
+    }
     artistOverviewQueryClient.fetchQuery({
-      queryKey: [...queryBaseKey, "explore-personalized"],
-      staleTime: EXPLORE_QUERY_STALE_MS,
+      queryKey: key,
+      // The server deliberately does not cache degraded discovery results.
+      // Keep available items visible but revalidate on the next visit.
+      staleTime: query => query.state.data?.degraded ? 0 : EXPLORE_QUERY_STALE_MS,
       queryFn: () => getPersonalizedDiscovery(),
     }).then((data) => {
       if (!active) return;
@@ -258,7 +279,7 @@ function ExploreContent({ local = false, soundcloud = false, accountId = null })
       }));
     });
     return () => { active = false; };
-  }, [local, offlineMode, queryBaseKey]);
+  }, [local, offlineMode, queryBaseKey, tasteRevision]);
 
   const leadArtwork = mobile ? null : getCoverUrl(feeds.featured.items[0]?.coverArt, 640);
   useEffect(() => {

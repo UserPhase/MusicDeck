@@ -321,13 +321,21 @@ impl ScannerScheduler {
 pub struct LibraryScanRunner {
     db: Option<DbPool>,
     backends: BackendRegistry,
+    snapshots: Arc<crate::catalog::snapshot::CatalogSnapshots>,
+    runtime_gate: Option<Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl LibraryScanRunner {
     /// Creates a new [`LibraryScanRunner`].
     #[must_use]
-    pub const fn new(db: Option<DbPool>, backends: BackendRegistry) -> Self {
-        Self { db, backends }
+    pub fn new(db: Option<DbPool>, backends: BackendRegistry) -> Self {
+        Self { db, backends, snapshots: Arc::default(), runtime_gate: None }
+    }
+
+    pub(crate) fn with_shared_catalog(mut self, snapshots: Arc<crate::catalog::snapshot::CatalogSnapshots>, runtime_gate: Arc<tokio::sync::RwLock<()>>) -> Self {
+        self.snapshots = snapshots;
+        self.runtime_gate = Some(runtime_gate);
+        self
     }
 }
 
@@ -360,40 +368,32 @@ impl TaskDefinition for LibraryScanRunner {
             .await;
 
         if refresh_index {
-            let tracks = catalog.tracks_for_indexing().await;
-            context.throw_if_cancelled()?;
-            let tracks = tracks.ok_or_else(|| {
-                TaskError::ExecutionFailed(String::from(
-                    "Could not index library tracks because every enabled media server failed to list them.",
-                ))
-            })?;
-            let total = tracks.items.len();
+            let cancellation = context.cancel_token();
+            let refresh = async {
+                let _runtime = match &self.runtime_gate {
+                    Some(gate) => Some(gate.read().await),
+                    None => None,
+                };
+                self.snapshots.refresh_smart_projection(pool, &catalog, true).await
+            };
+            let (total, degraded) = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(TaskError::Cancelled),
+                result = refresh => result.map_err(|error| TaskError::ExecutionFailed(format!("Could not index library tracks: {error}")))?,
+            };
             let report_stride = (total / 100).max(LIBRARY_SCAN_BATCH_SIZE);
             let mut last_reported = 0usize;
-            for (batch_idx, chunk) in tracks.items.chunks(LIBRARY_SCAN_BATCH_SIZE).enumerate() {
+            for start in (0..total).step_by(LIBRARY_SCAN_BATCH_SIZE) {
                 context.checkpoint().await?;
-                let processed =
-                    ((batch_idx * LIBRARY_SCAN_BATCH_SIZE) + chunk.len()).min(total);
-                if processed < total && processed.saturating_sub(last_reported) < report_stride {
-                    continue;
-                }
+                let processed = (start + LIBRARY_SCAN_BATCH_SIZE).min(total);
+                if processed < total && processed.saturating_sub(last_reported) < report_stride { continue; }
                 last_reported = processed;
-                let pct = if total > 0 {
-                    10.0 + (processed as f64 / total as f64) * 90.0
-                } else {
-                    100.0
-                };
-                context
-                    .report(TaskProgressPatch {
-                        percent: Some(pct),
-                        items_processed: Some(processed as u64),
-                        total_items: Some(Some(total as u64)),
-                        message: Some(Some(format!(
-                            "Indexing library tracks ({processed}/{total})"
-                        ))),
-                        ..TaskProgressPatch::default()
-                    })
-                    .await;
+                context.report(TaskProgressPatch {
+                    percent: Some(10.0 + (processed as f64 / total as f64) * 90.0),
+                    items_processed: Some(processed as u64), total_items: Some(Some(total as u64)),
+                    message: Some(Some(format!("Indexing library tracks ({processed}/{total})"))),
+                    ..TaskProgressPatch::default()
+                }).await;
             }
             context.checkpoint().await?;
             context
@@ -401,7 +401,7 @@ impl TaskDefinition for LibraryScanRunner {
                     percent: Some(100.0),
                     items_processed: Some(total as u64),
                     total_items: Some(Some(total as u64)),
-                    message: Some(Some(format!("Indexed {total} library tracks"))),
+                    message: Some(Some(if degraded { format!("Indexed {total} available library tracks; retained metadata from unavailable providers") } else { format!("Indexed {total} library tracks") })),
                     ..TaskProgressPatch::default()
                 })
                 .await;

@@ -239,7 +239,7 @@ impl ResumableMediaService {
               AND (? IS NULL OR (s.media_type = ? AND s.media_id = ?))
               AND (s.media_type <> 'playlist' OR EXISTS (
                 SELECT 1 FROM playlists p WHERE p.id = s.media_id AND p.deleted_at IS NULL
-                  AND (p.owner_user_id = viewer.id OR viewer.role = 'admin'
+                  AND (p.owner_user_id = viewer.id
                     OR p.sharing_mode = 'PUBLIC_SERVER'
                     OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
                       SELECT 1 FROM playlist_permissions perm

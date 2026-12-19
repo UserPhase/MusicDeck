@@ -7,6 +7,9 @@ import Album from "./Album";
 import Artist from "./Artist";
 import { artistOverviewQueryClient } from "../api/artistOverviewQuery";
 import Explore from "./Explore";
+import { useShelfTasteRevision } from "../hooks/useShelfTasteRevision";
+
+jest.mock("../hooks/useShelfTasteRevision", () => ({ useShelfTasteRevision: jest.fn(() => null) }));
 import {
   getAlbum,
   getArtist,
@@ -98,6 +101,7 @@ const chartData = {
 };
 
 beforeEach(() => {
+  useShelfTasteRevision.mockReturnValue(null);
   artistOverviewQueryClient.clear();
   jest.clearAllMocks();
   canStreamPreview.mockImplementation(async url => Boolean(url));
@@ -885,4 +889,35 @@ test("reuses cached Explore charts and personalized discovery on remount without
   expect(within(screen.getByRole("region", { name: "Discover Songs" })).queryByLabelText("Loading section")).not.toBeInTheDocument();
   expect(getExternalCharts).toHaveBeenCalledTimes(1);
   expect(getPersonalizedDiscovery).toHaveBeenCalledTimes(1);
+});
+
+test("Explore revalidates personalized songs after taste revision changes without refetching charts", async () => {
+  useShelfTasteRevision.mockReturnValue(3);
+  getExternalCharts.mockResolvedValue({ ...chartData, tracks: [] });
+  const personalized = title => ({ tracks: [{ id: "external_deezer_track_950", title, artist: "Favourite Artist", external: true }], artists: [], albums: [], personalized: true });
+  getPersonalizedDiscovery.mockResolvedValue(personalized("Old personalized song"));
+  const { rerender } = render(<MemoryRouter><Explore /></MemoryRouter>);
+  expect(await screen.findByText("Old personalized song")).toBeInTheDocument();
+  expect(await screen.findByText("Chart Artist", { selector: ".explore-card-name" })).toBeInTheDocument();
+  useShelfTasteRevision.mockReturnValue(4);
+  getPersonalizedDiscovery.mockResolvedValue(personalized("New personalized song"));
+  rerender(<MemoryRouter><Explore /></MemoryRouter>);
+  expect(await screen.findByText("New personalized song")).toBeInTheDocument();
+  expect(screen.queryByText("Old personalized song")).not.toBeInTheDocument();
+  expect(getPersonalizedDiscovery).toHaveBeenCalledTimes(2);
+  expect(getExternalCharts).toHaveBeenCalledTimes(1);
+});
+
+test("degraded personalized discovery stays visible but is revalidated on remount", async () => {
+  getExternalCharts.mockResolvedValue({ ...chartData, tracks: [] });
+  const data = (title, degraded) => ({ tracks: [{ id: "external_deezer_track_951", title, artist: "Favourite Artist", external: true }], artists: [], albums: [], personalized: true, degraded });
+  getPersonalizedDiscovery.mockResolvedValueOnce(data("Available partial song", true)).mockResolvedValueOnce(data("Recovered personalized song", false));
+  const first = render(<MemoryRouter><Explore /></MemoryRouter>);
+  expect(await screen.findByText("Available partial song")).toBeInTheDocument();
+  first.unmount();
+  render(<MemoryRouter><Explore /></MemoryRouter>);
+  expect(screen.getByText("Available partial song")).toBeInTheDocument();
+  expect(await screen.findByText("Recovered personalized song")).toBeInTheDocument();
+  expect(getPersonalizedDiscovery).toHaveBeenCalledTimes(2);
+  expect(getExternalCharts).toHaveBeenCalledTimes(1);
 });

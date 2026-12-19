@@ -179,7 +179,9 @@ impl SearchProvider for PlaylistSearchProvider {
         };
         let limit = options.limit.unwrap_or(20) as i64;
         let pattern = format!("%{}%", query.trim());
-        let user_id = options.user.as_ref().map(|u| u.user.id.as_str()).unwrap_or("");
+        let Some(user_id) = options.user.as_ref().map(|u| u.user.id.as_str()) else {
+            return Ok(Vec::new());
+        };
 
         let rows = sqlx::query(
             r"
@@ -187,13 +189,20 @@ impl SearchProvider for PlaylistSearchProvider {
             FROM playlists p
             LEFT JOIN playlist_items i ON i.playlist_id = p.id
             WHERE p.deleted_at IS NULL
-              AND (p.owner_user_id = ? OR p.owner_user_id IS NULL OR p.sharing_mode = 'PUBLIC_SERVER')
+              AND EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled = 0)
+              AND (p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
+                OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
+                    SELECT 1 FROM playlist_permissions perm WHERE perm.playlist_id = p.id
+                    AND perm.user_id = ? AND perm.role IN ('VIEWER', 'COLLABORATOR')
+                )))
               AND (p.name LIKE ? COLLATE NOCASE OR COALESCE(p.description, '') LIKE ? COLLATE NOCASE)
             GROUP BY p.id
             ORDER BY p.name COLLATE NOCASE, p.id
             LIMIT ?
             ",
         )
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(&pattern)
         .bind(&pattern)

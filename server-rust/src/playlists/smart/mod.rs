@@ -74,6 +74,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_projection_updates_in_batches_retains_failed_sources_and_removes_confirmed_deletions() {
+        let pool = DbPool::connect_memory().await.expect("open memory pool");
+        run_migrations(&pool, None).await.expect("run migrations");
+        let evaluator = SmartPlaylistEvaluator::new(pool.clone());
+        let tracks: Vec<_> = (0..205).map(|index| sample_track(
+            &format!("track-{index}"), &format!("Song {index}"), "Artist",
+            Some(vec!["Rock", "Ambient"]), Some(2020), None, Some(120.0),
+        )).collect();
+        evaluator.replace_catalog(&CatalogListResult { items: tracks.clone(), degraded: false }).await.unwrap();
+        let count = |table: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(pool.inner()).await.unwrap() }
+        };
+        assert_eq!(count("smart_playlist_tracks").await, 205);
+        assert_eq!(count("smart_playlist_track_payloads").await, 205);
+        assert_eq!(count("smart_playlist_genres").await, 410);
+        evaluator.mark_catalog_degraded().await.unwrap();
+        assert_eq!(count("smart_playlist_tracks").await, 205);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT degraded FROM smart_playlist_catalog_state WHERE singleton=1").fetch_one(pool.inner()).await.unwrap(), 1);
+        let changed = sample_track("track-0", "Updated title", "Artist", Some(vec!["Jazz"]), Some(2021), None, None);
+        evaluator.replace_catalog(&CatalogListResult { items: vec![changed.clone()], degraded: true }).await.unwrap();
+        assert_eq!(count("smart_playlist_tracks").await, 205);
+        assert_eq!(count("smart_playlist_genres").await, 409);
+        assert_eq!(evaluator.find_seeds("Updated title", None).await.unwrap()[0].id, "track-0");
+        assert_eq!(evaluator.find_seeds("Song 204", None).await.unwrap().len(), 1);
+        evaluator.replace_catalog(&CatalogListResult { items: vec![changed], degraded: false }).await.unwrap();
+        assert_eq!(count("smart_playlist_tracks").await, 1);
+        assert_eq!(count("smart_playlist_track_payloads").await, 1);
+        assert_eq!(count("smart_playlist_genres").await, 1);
+        assert!(evaluator.find_seeds("Song 204", None).await.unwrap().is_empty());
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT degraded FROM smart_playlist_catalog_state WHERE singleton=1").fetch_one(pool.inner()).await.unwrap(), 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn compiles_ast_without_sql_injection_and_evaluates_similar_era_and_rediscover_rules() {
         let pool = DbPool::connect_memory().await.expect("open memory pool");
         run_migrations(&pool, None).await.expect("run migrations");

@@ -24,6 +24,8 @@ import { usePlayer } from "../context/PlayerContext";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { downloadToDevice } from "../utils/downloadManager";
 import { offlineAuditor } from "../services/storage/OfflineAuditor";
+import { readCachedPlaylist, readCachedPlaylists, writeCachedPlaylist, writeCachedPlaylists } from "../services/storage/offlineLibraryCache";
+import { readHomeMetadataCache, writeHomeMetadataCache } from "../services/storage/homeMetadataCache";
 
 
 jest.mock("../api/playlists", () => ({
@@ -170,55 +172,92 @@ test("removes the first playlist window if access is revoked before the next pag
   expect(screen.queryByRole("row", { name: "First by Artist" })).not.toBeInTheDocument();
 });
 
-test("large playlists avoid eager full-playlist draining, play immediately, and page on demand", async () => {
-  const first = {
-    ...editablePlaylist,
-    editRevision: 11,
-    sharingRevision: 4,
-    songCount: 1200,
-    itemIds: ["first", "second"],
-    entry: editablePlaylist.entry.slice(0, 2),
-    window: { offset: 0, nextOffset: 2 },
-  };
-  const second = {
-    ...first,
-    itemIds: ["third"],
-    entry: editablePlaylist.entry.slice(2, 3),
-    window: { offset: 2, nextOffset: 3 },
-  };
+test("large playlists avoid eager full-playlist draining, play immediately, and page on scroll", async () => {
+  const firstEntries = [...editablePlaylist.entry.slice(0, 2), ...Array.from({ length: 62 }, (_, index) => ({
+    id: `track-${index}`, playlistItemId: `entry-${index}`, title: `Track ${index}`, artist: "Artist",
+  }))];
+  const first = { ...editablePlaylist, editRevision: 11, sharingRevision: 4, songCount: 1200,
+    itemIds: firstEntries.map(track => track.playlistItemId), entry: firstEntries, window: { offset: 0, nextOffset: 64 } };
+  const secondEntries = [...editablePlaylist.entry.slice(2, 3), ...Array.from({ length: 199 }, (_, index) => ({
+    id: `later-${index}`, playlistItemId: `later-entry-${index}`, title: `Later ${index}`, artist: "Artist",
+  }))];
+  const second = { ...first, itemIds: secondEntries.map(track => track.playlistItemId), entry: secondEntries,
+    window: { offset: 64, nextOffset: 264 } };
   const playQueue = jest.fn();
   renderPlaylist(first, { playQueue });
-
   expect(await screen.findByRole("heading", { name: "Evening Drive" })).toBeInTheDocument();
   expect(screen.getByRole("row", { name: "First by Artist" })).toBeInTheDocument();
-  expect(screen.getByText("Showing 2 of 1200 tracks.")).toBeInTheDocument();
-  // Initial load must stop after page 1 instead of draining all 1,200 tracks eagerly.
+  expect(screen.queryByText(/Showing \d+ of \d+ tracks/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load more tracks" })).not.toBeInTheDocument();
   expect(getPlaylist).toHaveBeenCalledTimes(1);
 
-  // Playback starts immediately from loaded tracks without waiting for a full drain.
   fireEvent.click(screen.getByRole("button", { name: "Play playlist" }));
   expect(playQueue).toHaveBeenCalledTimes(1);
-  expect(playQueue.mock.calls[0][0].map(song => song.playlistItemId)).toEqual(["first", "second"]);
+  expect(playQueue.mock.calls[0][0].map(song => song.playlistItemId)).toEqual(first.itemIds);
 
-  // Metadata-only command updates preserve loaded tracks and window state.
+  // Metadata edits preserve loaded tracks and their window state.
   act(() => window.dispatchEvent(new CustomEvent("playlistsChanged", {
-    detail: {
-      playlistId: first.id,
-      summaryOnly: true,
-      playlist: { ...first, name: "Renamed Drive", entry: [], itemIds: undefined, editRevision: 12 },
-    },
+    detail: { playlistId: first.id, summaryOnly: true,
+      playlist: { ...first, name: "Renamed Drive", entry: [], itemIds: undefined, editRevision: 12 } },
   })));
   expect(screen.getByRole("heading", { name: "Renamed Drive" })).toBeInTheDocument();
   expect(screen.getByRole("row", { name: "First by Artist" })).toBeInTheDocument();
 
-  // Explicit on-demand paging fetches the next 200-track window.
   getPlaylist.mockResolvedValueOnce({ ...second, editRevision: 12 });
-  fireEvent.click(screen.getByRole("button", { name: "Load more tracks" }));
-  expect(await screen.findByRole("row", { name: "Third by Artist" })).toBeInTheDocument();
-  expect(getPlaylist).toHaveBeenLastCalledWith(first.id, expect.any(AbortSignal), {
-    cache: "no-store",
-    window: { offset: 2, limit: 200, editRevision: 12, sharingRevision: 4 },
+  const getRect = HTMLElement.prototype.getBoundingClientRect;
+  const geometry = jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+    const rect = getRect.call(this);
+    return this.classList.contains("virtual-track-window") ? { ...rect, top: -64 * 54 } : rect;
   });
+  try {
+    fireEvent.scroll(window);
+    expect(await screen.findByRole("row", { name: "Third by Artist" })).toBeInTheDocument();
+    expect(getPlaylist).toHaveBeenLastCalledWith(first.id, expect.any(AbortSignal), {
+      cache: "no-store", window: { offset: 64, limit: 200, editRevision: 12, sharingRevision: 4 },
+    });
+    expect(getPlaylist).toHaveBeenCalledTimes(2);
+  } finally {
+    geometry.mockRestore();
+  }
+});
+
+test("empty windows automatically load further pages and stop on a recoverable failure", async () => {
+  const first = { ...editablePlaylist, editRevision: 11, sharingRevision: 4, songCount: 600, entry: [],
+    itemIds: Array.from({ length: 64 }, (_, index) => `missing-${index}`), window: { offset: 0, nextOffset: 64 } };
+  const second = { ...first, itemIds: Array.from({ length: 200 }, (_, index) => `missing-later-${index}`),
+    window: { offset: 64, nextOffset: 264 } };
+  getPlaylist.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    .mockRejectedValueOnce(Object.assign(new Error("Temporarily unavailable"), { status: 503 }));
+  renderPlaylist(first);
+  expect(await screen.findByText("Temporarily unavailable")).toBeInTheDocument();
+  expect(getPlaylist).toHaveBeenCalledTimes(3);
+  expect(getPlaylist).toHaveBeenLastCalledWith(first.id, expect.any(AbortSignal), {
+    cache: "no-store", window: { offset: 264, limit: 200, editRevision: 11, sharingRevision: 4 },
+  });
+  expect(screen.getByRole("button", { name: "Reload playlist" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load more tracks" })).not.toBeInTheDocument();
+});
+
+test("a playlist search automatically loads later matches even when the visible window is empty", async () => {
+  const entries = Array.from({ length: 64 }, (_, index) => ({ id: `first-${index}`, playlistItemId: `first-${index}`, title: `First ${index}`, artist: "Artist" }));
+  const first = { ...editablePlaylist, editRevision: 11, sharingRevision: 4, songCount: 501, entry: entries,
+    itemIds: entries.map(track => track.playlistItemId), window: { offset: 0, nextOffset: 64 } };
+  const page = (offset, count, match, nextOffset) => {
+    const tracks = Array.from({ length: count }, (_, index) => ({ id: `track-${offset + index}`, playlistItemId: `item-${offset + index}`,
+      title: match && index === 0 ? "Late Match" : `Other ${offset + index}`, artist: "Artist" }));
+    return { ...first, entry: tracks, itemIds: tracks.map(track => track.playlistItemId), window: { offset, nextOffset } };
+  };
+  renderPlaylist(first);
+  expect(await screen.findByRole("row", { name: "First 0 by Artist" })).toBeInTheDocument();
+  expect(getPlaylist).toHaveBeenCalledTimes(1);
+  getPlaylist.mockResolvedValueOnce(page(64, 200, false, 264))
+    .mockResolvedValueOnce(page(264, 200, false, 464))
+    .mockResolvedValueOnce(page(464, 37, true, null));
+  fireEvent.click(screen.getByRole("button", { name: "Search this playlist" }));
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search this playlist" }), { target: { value: "Late Match" } });
+  expect(await screen.findByRole("row", { name: "Late Match by Artist" })).toBeInTheDocument();
+  expect(getPlaylist).toHaveBeenCalledTimes(4);
+  expect(screen.queryByRole("button", { name: "Load more tracks" })).not.toBeInTheDocument();
 });
 
 test("unavailable occurrences leave consecutive rows and return in their saved order", async () => {
@@ -879,4 +918,17 @@ test("in-playlist search stays intact when clicking a filtered track and support
       editablePlaylist.itemIds,
     );
   });
+});
+
+test("does not resurrect a revoked playlist from the local metadata cache", async () => {
+  writeCachedPlaylists("playlist-user", [{ id: "mdpl_1", name: "Revoked collection" }]);
+  writeCachedPlaylist("playlist-user", { id: "mdpl_1", name: "Revoked collection", entry: [{ id: "secret", title: "Private song" }] });
+  writeHomeMetadataCache("playlist-user", { recentPlaylists: [{ id: "mdpl_1", name: "Revoked collection" }] });
+  getPlaylist.mockRejectedValueOnce(Object.assign(new Error("Playlist not found"), { status: 404 }));
+  renderPlaylist();
+  expect(await screen.findByText("Playlist access changed. Ask the owner to share it again.")).toBeVisible();
+  expect(screen.queryByText("Revoked collection")).not.toBeInTheDocument();
+  expect(readCachedPlaylist("playlist-user", "mdpl_1")).toBeNull();
+  expect(readCachedPlaylists("playlist-user")).toEqual([]);
+  expect(readHomeMetadataCache("playlist-user")?.recentPlaylists).toEqual([]);
 });

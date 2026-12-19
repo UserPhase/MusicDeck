@@ -18,7 +18,7 @@ interface Track {
   streamUrl?: string;
 }
 
-interface Options { dual: boolean; trackCount: number; legacy: boolean; externalMetadata: boolean }
+interface Options { dual: boolean; trackCount: number; legacy: boolean; externalMetadata: boolean; secondaryUnavailable: boolean }
 interface System { app: Application; nav: MockBackend; jelly: MockBackend; directory: string }
 const tempBase = path.resolve(root, ".tmp");
 async function temporaryDirectory() {
@@ -52,19 +52,26 @@ const test = base.extend<Options & { system: System }, { browserDirectory: strin
   dual: [false, { option: true }], trackCount: [80, { option: true }],
   legacy: [false, { option: true }],
   externalMetadata: [false, { option: true }],
+  secondaryUnavailable: [false, { option: true }],
   browserDirectory: [async ({}, use) => {
     const directory = await temporaryDirectory();
     try { await buildAcceptanceBrowser(directory); await use(directory); }
     finally { await removeFixture(directory); }
   }, { scope: "worker", timeout: 90_000 }],
-  system: async ({ browserDirectory, dual, trackCount, legacy, externalMetadata }, use, info) => {
+  system: async ({ browserDirectory, dual, trackCount, legacy, externalMetadata, secondaryUnavailable }, use, info) => {
     const directory = await temporaryDirectory();
     let nav: MockBackend | undefined, jelly: MockBackend | undefined, app: Application | undefined;
     try {
       nav = await startMockBackend({ kind: "navidrome", tracks: catalogTracks("navidrome", trackCount) });
       jelly = await startMockBackend({ kind: "jellyfin" });
+      if (secondaryUnavailable) jelly.setUnavailable(true);
+      // A real failed provider refresh must preserve the disposable legacy index
+      // long enough to inspect the actual server-startup migration.
+      if (legacy) nav.setUnavailable(true);
       const config = fixtureConfig(directory, nav, jelly, !externalMetadata);
-      app = await startApplication(config, browserDirectory, { dual, initialize: legacy ? seedLegacyDatabase : undefined });
+      app = await startApplication(config, browserDirectory, {
+        dual, initialize: legacy ? seedLegacyDatabase : undefined,
+      });
       await use({ app, nav, jelly, directory });
     } finally {
       try {
@@ -108,6 +115,31 @@ async function api<T>(page: Page, app: Application, route: string, method = "GET
   return response.json();
 }
 async function allTracks(page: Page, app: Application) { return (await api<{ tracks: Track[] }>(page, app, "/api/tracks")).tracks; }
+async function waitForSmartCatalog(app: Application, expectedTracks: number) {
+  await expect.poll(() => {
+    const state = app.db.prepare("SELECT degraded FROM smart_playlist_catalog_state WHERE singleton=1").get();
+    const count = app.db.prepare("SELECT COUNT(*) AS n FROM smart_playlist_tracks").get()?.n;
+    return { degraded: state?.degraded, count };
+  }, { message: "Production catalog indexer should publish the local provider catalog", timeout: 30_000 })
+    .toEqual({ degraded: 0, count: expectedTracks });
+}
+function verifyLegacyProjection(db: Db, databasePath: string) {
+  expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(db.prepare("SELECT id FROM schema_migrations WHERE id IN (39,40) ORDER BY id").all()).toEqual([{ id: 39 }, { id: 40 }]);
+  expect(db.prepare("PRAGMA table_info(smart_playlist_tracks)").all().some((column: any) => column.name === "track_json")).toBe(false);
+  expect(db.prepare("SELECT COUNT(*) AS n FROM smart_playlist_track_payloads").get()).toEqual({ n: 1000 });
+  expect(db.prepare("SELECT COUNT(*) AS n FROM smart_playlist_genres WHERE genre='Ambient'").get()).toEqual({ n: 1000 });
+  const payloads = db.prepare("SELECT track_json FROM smart_playlist_track_payloads ORDER BY track_id").all() as { track_json: string }[];
+  expect(new Set(payloads.map(row => JSON.parse(row.track_json).id)).size).toBe(1000);
+  expect(db.prepare("SELECT value FROM user_settings WHERE key='acceptance.preference'").get()).toEqual({ value: '"keep-me"' });
+  const before = createHash("sha256").update(JSON.stringify(payloads)).digest("hex");
+  const reopened = new DatabaseSync(databasePath);
+  try {
+    expect(createHash("sha256").update(JSON.stringify(reopened.prepare("SELECT track_json FROM smart_playlist_track_payloads ORDER BY track_id").all())).digest("hex")).toBe(before);
+    expect(reopened.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { reopened.close(); }
+}
 async function openTracks(page: Page, app: Application, count: number, { mobile = false } = {}) {
   await page.goto(`${app.url}/library/tracks`);
   await expect(page.getByRole("table", { name: "Tracks", exact: true })).toHaveAttribute("aria-rowcount", String(count + (mobile ? 0 : 1)), { timeout: 45_000 });
@@ -127,6 +159,105 @@ async function expectOfflineShellReady(page: Page) {
 }
 
 test.describe("MusicDeck acceptance: complete user journeys", () => {
+  test.describe("Phase 0 Home and Mix Maker", () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    test("Phase 0: recent shortcuts navigate without playback", async ({ system, page }, info) => {
+      const { app } = system;
+      await login(page, app);
+      const tracks = await allTracks(page, app);
+      const owner = (app.db.prepare("SELECT id FROM users WHERE username='admin'").get() as { id: string }).id;
+      const playlistIds: string[] = [];
+      for (let i = 0; i < 10; i++) {
+        const { playlist } = await api<{ playlist: { id: string } }>(page, app, "/api/playlists", "POST", { name: `Phase 0 collection ${i}` });
+        playlistIds.push(playlist.id);
+        await api(page, app, `/api/v1/playlists/${playlist.id}/tracks/batch`, "POST", { action: "add", trackIds: [tracks[0].id] });
+        app.db.prepare("INSERT INTO listening_events(id,user_id,track_id,event_type,created_at,counted,context_playlist_id) VALUES(?,?,?,?,?,1,?)")
+          .run(`phase0-${i}`, owner, tracks[0].id, "complete", new Date(Date.now() - i*60_000).toISOString(), playlist.id);
+      }
+      // Offline-library warmup runs independently of the shelf, on every route.
+      // Let the real warmup finish before measuring Home with cached playlist
+      // metadata. Do not ignore its failures or race its 1.2s startup timer.
+      await page.evaluate(() => window.dispatchEvent(new Event("playlistsChanged")));
+      await expect.poll(() => page.evaluate(({ owner, ids }) => {
+        const cached = JSON.parse(localStorage.getItem(`musicdeck:offline-playlist-tracks:v1:${owner}`) || "{}");
+        return ids.filter(id => cached.byId?.[id]?.songCount === 1 && cached.byId[id].entry?.length === 1).length;
+      }, { owner, ids: playlistIds }), {
+        message: "Offline warmup should cache all fixture playlist tracklists before Home navigation",
+        timeout: 30_000,
+      }).toBe(playlistIds.length);
+      const requests: { path: string; elapsedMs: number; status: number }[] = [];
+      const playlistDetailRequests: string[] = [];
+      const started = Date.now();
+      page.on("request", request => {
+        const { pathname, search } = new URL(request.url());
+        if (playlistIds.some(id => pathname.endsWith(`/playlists/${id}`))) playlistDetailRequests.push(pathname + search);
+      });
+      page.on("response", response => {
+        const pathname = new URL(response.url()).pathname;
+        if (pathname.startsWith("/api/")) requests.push({ path: pathname, elapsedMs: Date.now() - started, status: response.status() });
+      });
+      await page.goto(`${app.url}/`);
+      const shelf = page.getByRole("region", { name: "Jump Back In" });
+      await expect(shelf.getByRole("link", { name: "Phase 0 collection 0", exact: true })).toBeVisible();
+      const firstShelfMs = Date.now() - started;
+      await expect(shelf.locator(".jump-back-in-item")).toHaveCount(8);
+      await shelf.getByRole("button", { name: "See all" }).tap();
+      await expect(shelf.getByRole("link", { name: "Phase 0 collection 9", exact: true })).toBeVisible();
+      expect(playlistDetailRequests).toEqual([]);
+      expect(requests.filter(({ path }) => playlistIds.some(id => path.endsWith(`/playlists/${id}`)))).toEqual([]);
+      const playlistDetailRequestsBeforeNavigation = [...playlistDetailRequests];
+      const before = await page.evaluate(() => window.__acceptance.player.currentSong?.id ?? null);
+      await shelf.getByRole("link", { name: "Phase 0 collection 0", exact: true }).tap();
+      await expect(page).toHaveURL(new RegExp(`/playlist/${playlistIds[0]}$`));
+      expect(await page.evaluate(() => window.__acceptance.player.currentSong?.id ?? null)).toBe(before);
+      await attachJson(info, "phase0-home-requests", { firstShelfMs, requests, playlistDetailRequestsBeforeNavigation, playlistDetailRequests, cacheState: "offline playlist metadata warmed", viewport: { width: 390, height: 844 } });
+    });
+
+    test("Phase 0: Mix Maker supports touch and keyboard", async ({ system, page }) => {
+      const { app } = system;
+      await login(page, app);
+      const tracks = await allTracks(page, app);
+      const seed = tracks.find(track => track.title === "Shared Song");
+      expect(seed, "The provider fixture contains the requested seed song").toBeDefined();
+      await waitForSmartCatalog(app, tracks.length);
+      await page.getByRole("list", { name: "Library playlists" }).getByRole("button", { name: "New playlist", exact: true }).tap();
+      await page.getByRole("button", { name: /Make a mix/ }).tap();
+      const mix = page.getByRole("region", { name: "Mix maker" });
+      await expect(mix.getByRole("button", { name: /An era/ })).toBeVisible();
+      await expect(mix.getByRole("button", { name: /Rediscover/ })).toBeVisible();
+      const similar = mix.getByRole("button", { name: /Similar songs/ });
+      await similar.focus();
+      await similar.press("Enter");
+      const seedSearch = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/v1/smart-playlists/seeds" && url.searchParams.get("q") === "Shared Song";
+      });
+      await mix.getByRole("searchbox", { name: "Find song mix" }).fill("Shared Song");
+      const response = await seedSearch;
+      expect(response.ok(), "Smart playlist seed search API should succeed").toBe(true);
+      const result = await response.json() as { tracks: { id: string; title: string }[] };
+      expect(result.tracks, "The smart playlist catalog should index the fixture's Shared Song (present in /api/tracks)")
+        .toEqual(expect.arrayContaining([expect.objectContaining({ id: seed!.id, title: "Shared Song" })]));
+      const previewResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/smart-playlists/preview" && response.request().method() === "POST");
+      await mix.getByRole("button", { name: /Use song: Shared Song/ }).tap();
+      await mix.getByLabel("Playlist name").fill("Phase 0 fixed mix");
+      await expect(mix.getByRole("checkbox", { name: /Keep this mix updated/ })).not.toBeChecked();
+      const save = mix.getByRole("button", { name: "Save playlist" });
+      await expect(save).toBeEnabled({ timeout: 45_000 });
+      const preview = await previewResponse;
+      expect(preview.ok()).toBe(true);
+      const selection = await preview.json() as { total: number; tracks: Track[]; selectionToken: string };
+      expect(selection.total).toBeGreaterThan(0);
+      expect(selection.selectionToken).toMatch(/^[a-f0-9]{64}$/);
+      await save.tap();
+      await expect(page).toHaveURL(/\/playlist\//);
+      await expect(page.getByRole("heading", { name: "Phase 0 fixed mix" })).toBeVisible();
+      const savedId = new URL(page.url()).pathname.split("/").at(-1);
+      const saved = await api<{ playlist: { tracks: Track[]; songCount: number } }>(page, app, `/api/playlists/${savedId}`);
+      expect(saved.playlist.songCount).toBe(selection.total);
+      expect(saved.playlist.tracks.slice(0, selection.tracks.length).map(track => track.id)).toEqual(selection.tracks.map(track => track.id));
+    });
+  });
   test("Rust server serves an authenticated library and audio range", async ({ system, request }) => {
     const { app, nav } = system;
     const login = await request.post(`${app.url}/api/auth/login`, {
@@ -174,25 +305,12 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
   test.describe("legacy schema", () => {
     test.use({ legacy: true });
     test("Scenario 2: Legacy Schema Migration", async ({ page, system }) => {
-      const { app } = system;
-      expect(app.db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
-      expect(app.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-      expect(app.db.prepare("SELECT id FROM schema_migrations WHERE id IN (39,40) ORDER BY id").all()).toEqual([{ id: 39 }, { id: 40 }]);
-      expect(app.db.prepare("PRAGMA table_info(smart_playlist_tracks)").all().some((column: any) => column.name === "track_json")).toBe(false);
-      expect(app.db.prepare("SELECT COUNT(*) AS n FROM smart_playlist_track_payloads").get()).toEqual({ n: 1000 });
-      expect(app.db.prepare("SELECT COUNT(*) AS n FROM smart_playlist_genres WHERE genre='Ambient'").get()).toEqual({ n: 1000 });
-      const payloads = app.db.prepare("SELECT track_json FROM smart_playlist_track_payloads ORDER BY track_id").all() as { track_json: string }[];
-      expect(new Set(payloads.map(row => JSON.parse(row.track_json).id)).size).toBe(1000);
-      expect(app.db.prepare("SELECT value FROM user_settings WHERE key='acceptance.preference'").get()).toEqual({ value: '"keep-me"' });
-      // Check migration idempotence before live catalog reads legitimately refresh
-      // the disposable smart-playlist projection with current provider metadata.
-      const before = createHash("sha256").update(JSON.stringify(payloads)).digest("hex");
-      const reopened = new DatabaseSync(app.config.databasePath);
-      try {
-        expect(createHash("sha256").update(JSON.stringify(reopened.prepare("SELECT track_json FROM smart_playlist_track_payloads ORDER BY track_id").all())).digest("hex")).toBe(before);
-        expect(reopened.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-      } finally { reopened.close(); }
+      const { app, nav } = system;
+      verifyLegacyProjection(app.db, app.config.databasePath);
+      nav.setUnavailable(false);
       await login(page, app);
+      await api(page, app, "/api/admin/library/scan", "POST", {});
+      await waitForSmartCatalog(app, 80);
       const playlist = await api<{ playlist: { tracks: Track[] } }>(page, app, "/api/playlists/mdpl_legacy");
       expect(playlist.playlist.tracks).toHaveLength(1000);
       const order = app.db.prepare("SELECT id,position FROM playlist_items WHERE playlist_id='mdpl_legacy' ORDER BY position").all();
@@ -328,6 +446,8 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       }).toBe(0);
     });
 
+    test.describe("initially degraded secondary provider", () => {
+    test.use({ secondaryUnavailable: true });
     test("Scenario 4: Secondary Provider Failure & Graceful Degradation", async ({ page, system }) => {
       const { app, jelly } = system;
       jelly.setUnavailable(true);
@@ -347,6 +467,23 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       await api(page, app, "/api/admin/library/scan", "POST", {});
       await expect.poll(async () => (await allTracks(page, app)).length, { timeout: 30_000 }).toBe(159);
       expect((await allTracks(page, app)).some(track => track.id === primary.id)).toBe(true);
+      // The public track grid deduplicates the shared recording, while the
+      // existing smart projection indexes every distinct catalog track ID.
+      const projectionCount = 160;
+      await waitForSmartCatalog(app, projectionCount);
+      // Refresh while the secondary is down, and preserve its last indexed songs.
+      jelly.setUnavailable(true);
+      await api(page, app, "/api/admin/library/scan", "POST", {});
+      await expect.poll(() => app.db.prepare("SELECT degraded FROM smart_playlist_catalog_state WHERE singleton=1").get()?.degraded,
+        { timeout: 30_000 }).toBe(1);
+      expect(app.db.prepare("SELECT COUNT(*) AS n FROM smart_playlist_tracks").get()?.n).toBe(projectionCount);
+      const staleSeed = await api<{ tracks: { title: string }[]; warning?: string }>(page, app, "/api/v1/smart-playlists/seeds?q=Jellyfin%20Song%200002");
+      expect(staleSeed.tracks).toEqual(expect.arrayContaining([expect.objectContaining({ title: "Jellyfin Song 0002" })]));
+      expect(staleSeed.warning).toContain("unavailable");
+      jelly.setUnavailable(false);
+      await api(page, app, "/api/admin/library/scan", "POST", {});
+      await waitForSmartCatalog(app, projectionCount);
+    });
     });
   });
 
@@ -880,6 +1017,10 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     });
     const privateReport = await report("private-offline-report", tracks[0], { privateListening: true });
     expect(privateReport).toMatchObject({ counted: true, tasteExcluded: true, scrobbleDue: true });
+    const ordinaryRecent = await api<{ tracks: { id: string }[] }>(page, app, "/api/recently-played");
+    const eligibleRecent = await api<{ tracks: { id: string }[] }>(page, app, "/api/recently-played?tasteOnly=1");
+    expect(ordinaryRecent.tracks.some(track => track.id === tracks[0].id)).toBe(true);
+    expect(eligibleRecent.tracks.some(track => track.id === tracks[0].id)).toBe(false);
     // The local-only fixture has no connected external scrobbler.
     expect(nav.requests.some(request => request.path.includes("scrobble"))).toBe(false);
     const blockedAutoplay = await api<{ tracks: unknown[] }>(page, app, "/api/recommendations/autoplay", "POST", { seedId: tracks[0].id }); expect(blockedAutoplay.tracks).toEqual([]);
@@ -946,6 +1087,7 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     const { app } = system;
     await login(page, app);
     const tracks = await allTracks(page, app), seed = tracks[0], now = Date.now();
+    await waitForSmartCatalog(app, tracks.length);
     const recordingKey = (title: string, artist: string) => JSON.stringify([artist.toLowerCase(), title.toLowerCase(), ""]);
     const discoveries = Array.from({ length: 50 }, (_, index) => {
       const title = `Distant Signal ${index}`, artist = `Discovery Artist ${index}`;
@@ -953,14 +1095,6 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
     });
     const neighbors = [...tracks.slice(1, 50).map((track, index) => ({ id: `cached-${index}`, title: track.title, artist: track.artistName, match: 0.99 - index / 100 })), ...discoveries];
     transaction(app.db, () => {
-      app.db.prepare("INSERT INTO smart_playlist_catalog_state(singleton,refreshed_at,degraded) VALUES(1,?,0)")
-        .run(new Date(now).toISOString());
-      const insertTrack = app.db.prepare("INSERT INTO smart_playlist_tracks(id,title,artist,album,revision) VALUES(?,?,?,?,?)");
-      const insertPayload = app.db.prepare("INSERT INTO smart_playlist_track_payloads(track_id,track_json) VALUES(?,?)");
-      for (const track of tracks) {
-        insertTrack.run(track.id, track.title, track.artistName, track.albumName, "acceptance");
-        insertPayload.run(track.id, JSON.stringify(track));
-      }
       app.db.prepare("INSERT INTO similar_mix_vectors(seed_key,payload_json,expires_at,touched_at) VALUES(?,?,?,?)")
         .run(recordingKey(seed.title, seed.artistName), JSON.stringify(neighbors), now + 86_400_000, now);
       const insert = app.db.prepare("INSERT INTO similar_mix_external_tracks(id,title,artist,touched_at,preview_checked_at) VALUES(?,?,?,?,?)");
@@ -1281,4 +1415,67 @@ test.describe("MusicDeck acceptance: complete user journeys", () => {
       } finally { await cdp.detach(); }
     } finally { await lifecycle.close(); }
   });
+});
+
+test("Phase 1: listening admin and explicit playlist maintenance stay isolated", async ({ page, browser, system }) => {
+  const { app } = system;
+  await login(page, app);
+  const adminId = app.db.prepare("SELECT id FROM users WHERE username='admin'").get()?.id as string;
+  const first = (await api<{ user: { id: string } }>(page, app, "/api/users", "POST", {
+    username: "phase1-owner", password: "phase1-owner-password", displayName: "Phase 1 Owner", role: "user",
+  })).user;
+  const second = (await api<{ user: { id: string } }>(page, app, "/api/users", "POST", {
+    username: "phase1-listener", password: "phase1-listener-password", displayName: "Phase 1 Listener", role: "user",
+  })).user;
+  const ownerContext = await browser.newContext(), listenerContext = await browser.newContext();
+  try {
+    const ownerPage = await ownerContext.newPage(), listenerPage = await listenerContext.newPage();
+    await api(ownerPage, app, "/api/auth/login", "POST", { username: "phase1-owner", password: "phase1-owner-password" });
+    await api(listenerPage, app, "/api/auth/login", "POST", { username: "phase1-listener", password: "phase1-listener-password" });
+    const ownerPlaylist = (await api<{ playlist: { id: string } }>(ownerPage, app, "/api/playlists", "POST", { name: "Restricted collection" })).playlist;
+    const secondPlaylist = (await api<{ playlist: { id: string } }>(listenerPage, app, "/api/playlists", "POST", { name: "Restricted collection" })).playlist;
+    await api(page, app, "/api/playlists", "POST", { name: "Listening admin's own collection" });
+    await page.goto(`${app.url}/library/playlists`);
+    await expect(page.getByText("Listening admin's own collection", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("Restricted collection", { exact: true })).toHaveCount(0);
+    for (const id of [ownerPlaylist.id, secondPlaylist.id]) {
+      expect((await page.request.get(`${app.url}/api/playlists/${id}`)).status()).toBe(404);
+    }
+    expect((await listenerPage.request.get(`${app.url}/api/v1/admin/playlists?actorId=${encodeURIComponent(second.id)}`)).status()).toBe(403);
+    await page.goto(`${app.url}/admin/playlists`);
+    const panel = page.getByRole("region", { name: "Playlist maintenance" });
+    const list = panel.getByRole("list", { name: "Server playlists" });
+    const ownerRow = list.getByRole("listitem").filter({ hasText: "Phase 1 Owner" });
+    await expect(ownerRow).toContainText("Restricted collection");
+    await expect(list.getByRole("listitem").filter({ hasText: "Phase 1 Listener" })).toContainText("Restricted collection");
+    await panel.getByRole("textbox", { name: "Search by playlist or owner" }).fill("Phase 1 Owner");
+    await panel.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(list.getByRole("listitem")).toHaveCount(1);
+    await ownerRow.getByRole("button", { name: "Edit details" }).click();
+    await ownerRow.getByRole("textbox", { name: "Name", exact: true }).fill("Maintained collection");
+    await ownerRow.getByRole("button", { name: "Save details" }).click();
+    await expect(ownerRow).toContainText("Maintained collection");
+    const detail = await api<{ playlist: { name: string; ownerUserId: string } }>(ownerPage, app, `/api/playlists/${ownerPlaylist.id}`);
+    expect(detail.playlist.name).toBe("Maintained collection");
+    expect(detail.playlist.ownerUserId).toBe(first.id);
+
+    // Check narrow layout, action controls, and recoverable trash.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(ownerRow.getByRole("button", { name: "Move to Trash" })).toBeVisible();
+    page.once("dialog", dialog => dialog.accept());
+    await ownerRow.getByRole("button", { name: "Move to Trash" }).click();
+    await expect(panel.getByText("No matching playlists.")).toBeVisible();
+    expect((await ownerPage.request.get(`${app.url}/api/playlists/${ownerPlaylist.id}`)).status()).toBe(404);
+    await panel.getByRole("combobox", { name: "Status" }).selectOption("true");
+    await ownerRow.getByRole("button", { name: "Restore" }).click();
+    await expect(panel.getByText("No matching playlists.")).toBeVisible();
+    expect((await ownerPage.request.get(`${app.url}/api/playlists/${ownerPlaylist.id}`)).status()).toBe(200);
+    expect((await page.request.get(`${app.url}/api/playlists/${ownerPlaylist.id}`)).status()).toBe(404);
+    expect((await page.request.get(`${app.url}/api/v1/admin/playlists?actorId=${encodeURIComponent(adminId)}`)).headers()["cache-control"]).toContain("no-store");
+    await page.goto(`${app.url}/library/playlists`);
+    await expect(page.getByText("Listening admin's own collection", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("Maintained collection", { exact: true })).toHaveCount(0);
+  } finally {
+    await Promise.all([ownerContext.close(), listenerContext.close()]);
+  }
 });

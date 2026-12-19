@@ -15,6 +15,7 @@ pub mod music;
 pub(crate) mod personalized_discovery;
 pub mod playlist_collaboration;
 pub mod playlists;
+mod admin_playlists;
 pub mod plugins_extensions;
 pub mod privacy;
 pub mod queue_media;

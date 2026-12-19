@@ -1,9 +1,10 @@
 import { queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { getStarred, request } from "../api/musicdeck";
 import { deletePlaylist, getPlaylist, getPlaylists, getRecentlyPlayedPlaylists } from "../api/playlists";
 import { usePlayer } from "../context/PlayerContext";
+import { useAuth } from "../context/AuthContext";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { playlistCommands } from "../services/playlists/PlaylistCommandStore";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
@@ -18,6 +19,7 @@ jest.mock("../api/musicdeck", () => ({
   LISTENING_ACTIVITY_CHANGED_EVENT: "musicdeck:listening-activity-changed",
 }));
 jest.mock("../context/PlayerContext", () => ({ usePlayer: jest.fn() }));
+jest.mock("../context/AuthContext", () => ({ useAuth: jest.fn() }));
 jest.mock("../hooks/useMediaQuery", () => ({ useMediaQuery: jest.fn() }));
 jest.mock("../components/LikedAlbumsSection", () => () => null);
 jest.mock("../hooks/useSmartPlaylists", () => ({
@@ -31,6 +33,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   localStorage.clear();
   Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
+  useAuth.mockReturnValue(null);
   usePlayer.mockReturnValue({ likedSongIds: new Set(), isPlaying: false });
   useMediaQuery.mockReturnValue(false);
 });
@@ -265,4 +268,43 @@ test("cold-opening mobile playlists in airplane mode shows downloaded playlists 
     snapshotSpy.mockRestore();
     Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
   }
+});
+
+test.each([false, true])("never paints the previous listener's playlist when switching accounts (mobile=%s)", async mobile => {
+  useMediaQuery.mockReturnValue(mobile);
+  useAuth.mockReturnValue({ session: { id: "alice", role: "admin" } });
+  getPlaylists.mockResolvedValue([{ id: "alice-private", name: "Alice private", songCount: 1 }]);
+  request.mockResolvedValue({ playlists: [] });
+  const view = render(<MemoryRouter><Playlists /></MemoryRouter>);
+  await screen.findByText("Alice private");
+  let finish;
+  getPlaylists.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  useAuth.mockReturnValue({ session: { id: "bob", role: "user" } });
+  view.rerender(<MemoryRouter><Playlists /></MemoryRouter>);
+  expect(screen.queryByText("Alice private")).not.toBeInTheDocument();
+  await act(async () => finish([{ id: "bob-private", name: "Bob private", songCount: 2 }]));
+  expect(await screen.findByText("Bob private")).toBeVisible();
+  expect(screen.queryByText("Alice private")).not.toBeInTheDocument();
+});
+
+test("an old mobile queue request cannot enqueue another account's playlist after switching", async () => {
+  useMediaQuery.mockReturnValue(true);
+  useAuth.mockReturnValue({ session: { id: "alice", role: "admin" } });
+  const queueTracks = jest.fn();
+  usePlayer.mockReturnValue({ likedSongIds: new Set(), isPlaying: false, queueTracks });
+  getPlaylists.mockResolvedValue([{ id: "alice-private", name: "Alice private", songCount: 1 }]);
+  request.mockResolvedValue({ playlists: [] });
+  let finish;
+  getPlaylist.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const view = render(<MemoryRouter><Playlists /></MemoryRouter>);
+  await screen.findByText("Alice private");
+  fireEvent.click(screen.getByRole("button", { name: "More options for Alice private" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add to queue" }));
+  const signal = getPlaylist.mock.calls[0][1];
+  getPlaylists.mockResolvedValue([]);
+  useAuth.mockReturnValue({ session: { id: "bob", role: "user" } });
+  view.rerender(<MemoryRouter><Playlists /></MemoryRouter>);
+  expect(signal.aborted).toBe(true);
+  await act(async () => finish({ entry: [{ id: "private-track" }] }));
+  expect(queueTracks).not.toHaveBeenCalled();
 });

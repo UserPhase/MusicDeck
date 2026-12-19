@@ -26,9 +26,14 @@ Explicit search links override the remembered query.
 
 Home's **Jump Back In** prioritizes unfinished albums and playlists, then recent
 playlists and albums associated with recent listened tracks. It deduplicates
-collections and retains individual tracks as a fallback; additional recent
-playlists remain accessible. Artwork, track progress and explicit Resume/Play
-actions help listeners return to their music without autoplay. Cached recent
+collections and retains individual tracks as a fallback. Up to eight collection
+shortcuts use compact artwork-and-name tiles with an independent Play/Resume/Pause
+control; opening a tile navigates to the collection without starting playback.
+A subtle progress line represents unfinished playback, with exact track/time
+details and normal replay accessible from the collection's options. The header's
+See all / Show less control reveals additional recent collections only on request,
+including cached playlist history offline, rather than a persistent dropdown.
+Cached recent
 history renders while checkpoint and playlist metadata revalidate independently;
 collection tracks load only on explicit playback. Progress syncs to the account
 every five seconds during playback and on pause, navigation or leaving the app.
@@ -37,7 +42,7 @@ visible. Resume restores the bookmarked track and fractional timestamp in ordere
 playback, turning shuffle off; regular Play retains normal playback/shuffle
 behavior. Playlist duplicate occurrences remain distinct after reordering;
 removed bookmarked entries or changed revisions show an error rather than
-playing another copy or an incomplete collection. Rings indicate sequence
+playing another copy or an incomplete collection. Progress indicators show sequence
 position, not total listening-time coverage. Accurate resume requires a seekable
 stream and a local supported player; remote/Cast resume reports a limitation
 rather than starting another audible player. Offline Home retains Downloads and

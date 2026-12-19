@@ -258,7 +258,7 @@ impl RecommendationEngine {
         let manager = TasteProfileManager::new(pool.clone());
         let version = manager.state(user_id).await.revision;
 
-        if let Ok(guard) = self.state.read() {
+        if version >= 0 && let Ok(guard) = self.state.read() {
             if let Some(existing) = guard.profiles.get(user_id) {
                 if existing.expires_at > Instant::now() && existing.version == version {
                     return existing.clone();
@@ -403,7 +403,8 @@ impl RecommendationEngine {
             hidden,
         };
 
-        if let Ok(mut guard) = self.state.write() {
+        // Do not publish a profile assembled while policy was being changed.
+        if version >= 0 && manager.state(user_id).await.revision == version && let Ok(mut guard) = self.state.write() {
             if guard.profiles.len() >= CACHE_LIMIT {
                 if let Some(first_key) = guard.profiles.keys().next().cloned() {
                     guard.profiles.remove(&first_key);
@@ -508,7 +509,7 @@ impl RecommendationEngine {
             let guard = self.state.read().ok();
             guard.and_then(|g| {
                 let p = g.pools.get(&pool_key)?;
-                (p.expires_at > Instant::now() && p.version == profile.version)
+                (profile.version >= 0 && p.expires_at > Instant::now() && p.version == profile.version)
                     .then(|| p.candidates.clone())
             })
         };

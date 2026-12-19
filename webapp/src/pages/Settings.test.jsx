@@ -127,6 +127,24 @@ test("groups loudness controls under normalization and disables them independent
 });
 
 
+test("can opt in to Home audio format badges on this device and keeps the preference after remount", async () => {
+  localStorage.removeItem("uiHomeFormatBadges");
+  getUserSettings.mockResolvedValue([]);
+  const view = renderSettings();
+  const badgeToggle = await screen.findByRole("checkbox", { name: "Home Audio Format Badges" });
+  expect(badgeToggle).not.toBeChecked();
+  fireEvent.click(badgeToggle);
+  expect(badgeToggle).toBeChecked();
+  expect(localStorage.getItem("uiHomeFormatBadges")).toBe("true");
+  view.unmount();
+  renderSettings();
+  const restoredToggle = await screen.findByRole("checkbox", { name: "Home Audio Format Badges" });
+  expect(restoredToggle).toBeChecked();
+  fireEvent.click(restoredToggle);
+  expect(restoredToggle).not.toBeChecked();
+  expect(localStorage.getItem("uiHomeFormatBadges")).toBe("false");
+});
+
 test("loads and updates user settings", async () => {
   getUserSettings.mockResolvedValue([
     { key: "playback.silenceTrim.enabled", value: "false" },

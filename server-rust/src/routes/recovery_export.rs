@@ -1167,12 +1167,13 @@ async fn get_self_export_summary_handler(
 
 async fn get_admin_export_summary_handler(
     State(state): State<AppState>,
-    _admin: RequireAdmin,
+    admin: RequireAdmin,
     Path(user_id): Path<String>,
 ) -> Result<Response, ServerError> {
     verify_export_target_user(&state, &user_id).await?;
     let service = build_export_service(&state);
     let summary = service.summary(&user_id).await;
+    state.revalidate_admin(&admin.session_id).await?;
     Ok((
         StatusCode::OK,
         [(header::CACHE_CONTROL, "private, no-store")],
@@ -1225,17 +1226,21 @@ async fn get_self_export_playlist_handler(
     Path(playlist_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, ServerError> {
-    render_playlist_export(&state, &auth.user.id, &playlist_id, &params).await
+    let response = render_playlist_export(&state, &auth.user.id, &playlist_id, &params).await?;
+    super::playlists::validate_playlist_session(&state, &auth).await?;
+    Ok(response)
 }
 
 async fn get_admin_export_playlist_handler(
     State(state): State<AppState>,
-    _admin: RequireAdmin,
+    admin: RequireAdmin,
     Path((user_id, playlist_id)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, ServerError> {
     verify_export_target_user(&state, &user_id).await?;
-    render_playlist_export(&state, &user_id, &playlist_id, &params).await
+    let response = render_playlist_export(&state, &user_id, &playlist_id, &params).await?;
+    state.revalidate_admin(&admin.session_id).await?;
+    Ok(response)
 }
 
 async fn get_self_export_history_handler(

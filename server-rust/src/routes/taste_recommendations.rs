@@ -212,21 +212,28 @@ async fn get_taste_profile_state_handler(
         )));
     };
 
-    let manager = TasteProfileManager::new(pool.clone());
-    let taste_state = manager.state(&auth.user.id).await;
+    let unavailable = |_| ServerError::ServiceUnavailable(String::from("Taste preferences are temporarily unavailable"));
+    let mut tx = pool.inner().begin().await.map_err(unavailable)?;
+    let taste_state = TasteProfileManager::state_on_conn(&mut tx, &auth.user.id).await.map_err(unavailable)?;
 
     let playlist_rows = sqlx::query(
         r"
-        SELECT id FROM playlists
-        WHERE exclude_from_taste = 1
-          AND deleted_at IS NULL
-          AND (owner_user_id = ? OR visibility IN ('public', 'shared'))
+        SELECT p.id FROM playlists p
+        WHERE p.exclude_from_taste = 1
+          AND p.deleted_at IS NULL
+          AND (p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
+            OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
+              SELECT 1 FROM playlist_permissions perm WHERE perm.playlist_id = p.id
+                AND perm.user_id = ? AND perm.role IN ('VIEWER', 'COLLABORATOR')
+            )))
+        ORDER BY p.id
         ",
     )
     .bind(&auth.user.id)
-    .fetch_all(pool.inner())
+    .bind(&auth.user.id)
+    .fetch_all(&mut *tx)
     .await
-    .unwrap_or_default();
+    .map_err(unavailable)?;
 
     let excluded_playlist_ids: Vec<String> = playlist_rows
         .into_iter()
@@ -234,17 +241,20 @@ async fn get_taste_profile_state_handler(
         .collect();
 
     let track_rows = sqlx::query(
-        "SELECT track_id AS id FROM taste_track_exclusions WHERE user_id = ?",
+        "SELECT track_id AS id, recording_key FROM taste_track_exclusions WHERE user_id = ? ORDER BY track_id",
     )
     .bind(&auth.user.id)
-    .fetch_all(pool.inner())
+    .fetch_all(&mut *tx)
     .await
-    .unwrap_or_default();
+    .map_err(unavailable)?;
 
+    let excluded_recording_keys: Vec<String> = track_rows.iter().filter_map(|r| r.try_get("recording_key").ok()).collect();
     let excluded_track_ids: Vec<String> = track_rows
         .into_iter()
         .filter_map(|r| r.try_get("id").ok())
         .collect();
+
+    tx.commit().await.map_err(unavailable)?;
 
     Ok((
         StatusCode::OK,
@@ -256,6 +266,7 @@ async fn get_taste_profile_state_handler(
             "providerHistoryDisabled": taste_state.provider_history_disabled,
             "excludedPlaylistIds": excluded_playlist_ids,
             "excludedTrackIds": excluded_track_ids,
+            "excludedRecordingKeys": excluded_recording_keys,
         })),
     )
         .into_response())
@@ -449,6 +460,16 @@ async fn get_recommendations_handler(
             "Database is unavailable",
         )));
     };
+    let taste = TasteProfileManager::new(pool.clone());
+    let revision = taste.try_state(&auth.user.id).await
+        .map_err(|_| ServerError::ServiceUnavailable("Taste policy is unavailable".into()))?.revision;
+    let verify_revision = || async {
+        if taste.try_state(&auth.user.id).await
+            .map_err(|_| ServerError::ServiceUnavailable("Taste policy is unavailable".into()))?.revision != revision {
+            return Err(ServerError::ServiceUnavailable("Taste preferences changed during recommendations; retry.".into()));
+        }
+        Ok(())
+    };
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let limit = params
         .get("limit")
@@ -468,13 +489,14 @@ async fn get_recommendations_handler(
                 &catalog,
                 state.catalog_snapshots(),
                 &RecommendationContext {
-                    user_id: auth.user.id,
+                    user_id: auth.user.id.clone(),
                     kind,
                     limit,
                     seed: None,
                 },
             )
             .await;
+        verify_revision().await?;
         return Ok((
             StatusCode::OK,
             Json(json!({
@@ -508,6 +530,7 @@ async fn get_recommendations_handler(
         .sections_with_snapshots(&catalog, state.catalog_snapshots(), &auth.user.id, kinds, limit)
         .await;
 
+    verify_revision().await?;
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -678,6 +701,18 @@ async fn get_playlist_recommendations_handler(
     let can_modify = playlist
         .permissions
         .is_some_and(|permissions| permissions.can_edit_tracks);
+    let check_access = || async {
+        super::playlists::validate_playlist_session(&state, &auth).await?;
+        let perms = service.permissions_for(&playlist_id, &auth.user).await
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        if !perms.can_read {
+            return Err(ServerError::NotFound("Playlist not found".into()));
+        }
+        if perms.can_edit_tracks != can_modify {
+            return Err(ServerError::Conflict("Playlist permissions changed. Reload before continuing.".into()));
+        }
+        Ok(())
+    };
     let response = |items, message: Option<&str>| {
         (
             no_store_headers(),
@@ -709,9 +744,11 @@ async fn get_playlist_recommendations_handler(
         .clamp(1, 30);
     let catalog = CatalogService::from_pool(pool.clone(), state.providers().clone());
     let inventory = state.catalog_snapshots().tracks(&catalog).await;
+    check_access().await?;
     if !external {
         let items =
             recommend_for_playlist(pool, &auth.user.id, &seeds, &inventory.items, limit).await;
+        check_access().await?;
         return Ok(response(
             items,
             inventory
@@ -739,6 +776,7 @@ async fn get_playlist_recommendations_handler(
             .map(|name| find_external_artist_by_name(&state, name)),
     )
     .await;
+    check_access().await?;
     if !external_allowed() {
         return Ok(response(
             Vec::new(),
@@ -766,6 +804,7 @@ async fn get_playlist_recommendations_handler(
             .map(|(_, id)| deezer.related_artists(id)),
     )
     .await;
+    check_access().await?;
     if !external_allowed() {
         return Ok(response(
             Vec::new(),
@@ -787,6 +826,7 @@ async fn get_playlist_recommendations_handler(
             .map(|(id, name, _)| deezer.top_tracks(id, name)),
     )
     .await;
+    check_access().await?;
     if !external_allowed() {
         return Ok(response(
             Vec::new(),
@@ -824,6 +864,7 @@ async fn get_playlist_recommendations_handler(
         limit,
     )
     .await;
+    check_access().await?;
     Ok(response(
         items,
         no_artist_matches.then_some("External catalogs returned no matching artists."),
@@ -853,6 +894,8 @@ async fn post_autoplay_handler(
             "Database is unavailable".into(),
         ));
     };
+    let taste = TasteProfileManager::new(pool.clone());
+    let revision = taste.try_state(&auth.user.id).await.map_err(|_| ServerError::ServiceUnavailable("Taste policy is unavailable".into()))?.revision;
     let (tracks, degraded) = if body.exclude_from_taste {
         (Vec::new(), false)
     } else {
@@ -875,6 +918,9 @@ async fn post_autoplay_handler(
         (result.unwrap_or_default(), degraded)
     };
 
+    if !body.exclude_from_taste && taste.try_state(&auth.user.id).await.map_err(|_| ServerError::ServiceUnavailable("Taste policy is unavailable".into()))?.revision != revision {
+        return Err(ServerError::ServiceUnavailable("Taste preferences changed during autoplay; retry.".into()));
+    }
     Ok((
         no_store_headers(),
         Json(json!({ "tracks": tracks, "items": tracks, "degraded": degraded })),

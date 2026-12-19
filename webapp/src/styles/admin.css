@@ -205,3 +205,31 @@
 @media (prefers-reduced-motion: reduce) {
   .scan-schedule__summary.is-active .scan-schedule__dot, .scan-now__spinner { animation-duration: 0s; animation-iteration-count: 1; }
 }
+
+.admin-playlist-filters, .admin-playlist-actions {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-3);
+}
+.admin-playlist-filters { margin-bottom: var(--space-4); }
+.admin-playlist-filters label, .admin-playlist-edit label {
+  display: grid; gap: var(--space-1); min-width: 0;
+}
+.admin-playlist-filters input, .admin-playlist-filters select, .admin-playlist-edit input, .admin-playlist-edit textarea {
+  min-height: 44px; padding: 8px 12px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text); border-radius: var(--radius-md);
+  max-width: 100%; font: inherit;
+}
+.admin-playlist-filters button, .admin-playlist-actions button, .admin-playlist-edit button {
+  min-height: 44px; padding: 8px 14px; border: 1px solid var(--border);
+  border-radius: var(--radius-md); background: var(--card); color: var(--text); cursor: pointer;
+}
+.admin-playlist-filters button:disabled, .admin-playlist-actions button:disabled, .admin-playlist-edit button:disabled {
+  opacity: .5; cursor: default;
+}
+.admin-playlist-results { list-style: none; padding: 0; margin: 0 0 var(--space-4); display: grid; gap: var(--space-2); }
+.admin-playlist-result {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md);
+}
+.admin-playlist-result > div:first-child { flex: 1 1 15rem; overflow-wrap: anywhere; min-width: 0; }
+.admin-playlist-result p { margin: 4px 0; color: var(--text-secondary); }
+.admin-playlist-edit { display: grid; flex: 1 1 18rem; gap: var(--space-2); min-width: 0; }

@@ -49,3 +49,14 @@ test("stores and reads playlists, playlist details, and liked tracks isolated pe
   expect(readCachedPlaylist("alice", "p1")).toBeNull();
   expect(readCachedLikedTracks("alice")).toEqual([]);
 });
+
+test("pre-isolation playlist metadata is not exposed to a former listening admin", () => {
+  localStorage.setItem("musicdeck:offline-playlists:v1:admin", JSON.stringify({ playlists: [{ id: "p", name: "Old private" }] }));
+  localStorage.setItem("musicdeck:offline-playlist-tracks:v1:admin", JSON.stringify({ order: ["p"], byId: { p: { id: "p", name: "Old private" } } }));
+  writeCachedLikedTracks("admin", [{ id: "t", title: "Keep liked music" }]);
+  expect(readCachedPlaylists("admin")).toEqual([]);
+  expect(readCachedPlaylist("admin", "p")).toBeNull();
+  expect(readCachedLikedTracks("admin")).toEqual([expect.objectContaining({ id: "t" })]);
+  writeCachedPlaylists("admin", [{ id: "own", name: "Own playlist" }]);
+  expect(readCachedPlaylists("admin")).toEqual([expect.objectContaining({ id: "own" })]);
+});

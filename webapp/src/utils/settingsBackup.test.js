@@ -44,6 +44,16 @@ test("album-aware playback is portable and strictly boolean", () => {
   expect(() => validateSettingsBackup(backup({ playerAlbumAware: "enabled" }))).toThrow(/invalid preference/i);
 });
 
+test("Home format badge visibility can be backed up and restored", () => {
+  localStorage.setItem("uiHomeFormatBadges", "true");
+  const exported = createSettingsBackup();
+  expect(validateSettingsBackup(exported)).toEqual({ uiHomeFormatBadges: "true" });
+  localStorage.clear();
+  applySettingsBackup(exported);
+  expect(localStorage.getItem("uiHomeFormatBadges")).toBe("true");
+  expect(() => validateSettingsBackup(backup({ uiHomeFormatBadges: "enabled" }))).toThrow(/invalid preference/i);
+});
+
 test("rejects invalid values before writing any preference", () => {
   localStorage.setItem("playerVolume", "0.5");
 

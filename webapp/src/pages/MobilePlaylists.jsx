@@ -133,6 +133,12 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
   const confirmTitleId = useId();
   const trashButtonRef = useRef(null);
   const order = usePlaylistRanks(sort, offlineMode);
+  const lifecycle = useRef(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifecycle.current = controller;
+    return () => controller.abort();
+  }, []);
 
   useBackOverlay(Boolean(pendingDelete), () => {
     if (busy) return false;
@@ -185,15 +191,18 @@ export default function MobilePlaylists({ playlists, loading, error, smart, play
     (!song.origin && context?.type === "collection" && context.id === likedSongs.id)));
 
   async function queuePlaylist(item) {
+    const controller = lifecycle.current;
+    if (!controller || controller.signal.aborted) return;
     setBusy(true);
     try {
-      const tracks = item.kind === "liked" ? await getStarred() : (await getPlaylist(item.id))?.entry || [];
+      const tracks = item.kind === "liked" ? await getStarred(controller.signal) : (await getPlaylist(item.id, controller.signal))?.entry || [];
+      if (controller.signal.aborted) return;
       if (tracks.length) player.queueTracks(tracks);
       setNotice({ text: tracks.length ? `Added ${item.name} to the queue.` : "This playlist is empty." });
     } catch (reason) {
-      setNotice({ error: true, text: reason.message || "Could not add the playlist to the queue." });
+      if (!controller.signal.aborted) setNotice({ error: true, text: reason.message || "Could not add the playlist to the queue." });
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
 

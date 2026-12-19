@@ -30,7 +30,15 @@ function verifyInBrowser(css) {
       '<h3>New album</h3><a href="#artist" class="release-artist">' + longTitle + '</a>' +
       '<div class="release-actions"><button>Preview tracks</button><button>Save to wishlist</button></div></div></article>');
 
-    return section("home-section", albums, "Recently Added Albums") +
+    const shortcuts = '<div class="jump-back-in-grid">' + times(8, i =>
+      '<article class="jump-back-in-item' + (i === 0 ? ' is-current' : '') + '">' +
+      '<div class="jump-back-in-card"><a class="jump-back-in-link" href="#collection">' +
+      '<span class="jump-back-in-art"></span><span class="jump-back-in-name">' + longTitle + '</span></a>' +
+      '<div class="jump-back-in-actions"><button class="jump-back-in-play" aria-label="Play">Play</button>' +
+      (i < 2 ? '<button class="jump-back-in-options" aria-label="More options">...</button>' : '') + '</div></div></article>') + '</div>';
+
+    return section("home-section home-continue", '<div class="home-section-header"><h2>Jump Back In</h2><button class="see-all jump-back-in-see-all">See all</button></div>' + shortcuts) +
+      section("home-section", '<div class="home-section-header"><h2>Recently Added Albums</h2><a class="see-all" href="#albums">See all</a></div>' + albums) +
       section("home-section", albumsLoading) +
       section("home-section", artists, "Discover Artists") +
       section("home-section new-releases--shelf", releases, "New Releases from Artists You Follow") +
@@ -57,6 +65,28 @@ function verifyInBrowser(css) {
           const rect = (el) => el.getBoundingClientRect();
           check(doc.documentElement.clientWidth === width, "Unexpected viewport width");
           check(pane.scrollWidth === pane.clientWidth, "Main pane has horizontal overflow");
+          const quickGrid = doc.querySelector(".jump-back-in-grid");
+          const quickTiles = [...quickGrid.children];
+          const quickWidth = rect(quickGrid.closest(".home-continue")).width;
+          const quickColumns = quickWidth >= 880 ? 4 : quickWidth <= 310 ? 1 : 2;
+          check(quickTiles.filter(tile => Math.abs(rect(tile).top - rect(quickTiles[0]).top) < 1).length === quickColumns,
+            "Jump Back In should use " + quickColumns + " columns at " + quickWidth + "px");
+          const borderless = tile => {
+            const style = frame.contentWindow.getComputedStyle(tile.querySelector(".jump-back-in-card"));
+            return ["Top", "Right", "Bottom", "Left"].every(side => style["border" + side + "Width"] === "0px");
+          };
+          check(quickTiles.every(tile => borderless(tile) && rect(tile).right <= rect(quickGrid).right + 1),
+            "Jump Back In tiles should fit the grid without borders, including the current tile");
+          const quickCard = frame.contentWindow.getComputedStyle(quickTiles[0].querySelector(".jump-back-in-card"));
+          check(quickCard.borderRadius === "6px" && quickCard.backgroundColor === "rgba(255, 255, 255, 0.07)",
+            "Jump Back In should use a subtle translucent surface");
+          const [quickSeeAll, albumSeeAll] = [...doc.querySelectorAll(".home-section-header .see-all")].map(link => frame.contentWindow.getComputedStyle(link));
+          check(["color", "fontSize", "fontWeight", "lineHeight", "textDecorationLine"].every(prop => quickSeeAll[prop] === albumSeeAll[prop]),
+            "Link and button versions of See all should look consistent");
+          const quickLink = quickTiles[0].querySelector("a");
+          quickLink.focus();
+          check(doc.activeElement === quickLink && borderless(quickTiles[0]),
+            "Jump Back In keyboard focus should not add a card border");
           for (const row of shelves) {
             const cards = [...row.children];
             const [first] = cards;
@@ -98,6 +128,31 @@ function verifyInBrowser(css) {
           check((rect(panels[1]).top > rect(panels[0]).top) === (rect(panels[0].parentElement).width <= 640),
             "Track panels should respond to the available pane width");
           check(pane.scrollLeft === 0 && doc.documentElement.scrollWidth === width, "Scrolling a shelf moved the page horizontally");
+          if (mobile) {
+            const content = doc.querySelector(".main-content");
+            content.className = "main-content";
+            content.innerHTML = '<div class="search-page"><div class="page-hero-gradient">' +
+              '<header class="light-hero search-page-hero"><div class="light-hero-copy"><h1>Search results</h1></div>' +
+              '<div class="light-hero-actions"><form class="search-page-form"><div class="search-input-field">' +
+              '<input type="search" aria-label="Search your music" value="one harry"><button type="button" class="search-clear">x</button></div>' +
+              '<button type="submit">Search</button></form><div class="search-categories">' +
+              ['All', 'Songs', 'Albums', 'Artists', 'Playlists'].map(label => '<button>' + label + '</button>').join('') +
+              '</div></div></header></div></div>';
+            const hero = content.querySelector(".search-page-hero");
+            const heroStyle = frame.contentWindow.getComputedStyle(hero);
+            check(heroStyle.overflowX === "visible" && heroStyle.overflowY === "visible",
+              "Mobile Search hero must not clip focus rings");
+            for (const control of content.querySelectorAll(".search-page-form input, .search-page-form button, .search-categories button")) {
+              control.focus();
+              const style = frame.contentWindow.getComputedStyle(control);
+              const outset = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+              const bounds = rect(control);
+              check(doc.activeElement === control && style.outlineStyle !== "none" && outset > 0,
+                "Mobile Search controls should retain a visible focus ring");
+              check(bounds.left - outset >= rect(pane).left && bounds.right + outset <= rect(pane).right,
+                "Mobile Search focus ring escaped the page gutter");
+            }
+          }
           resolve(width + "px" + (panel ? " " + panel : ""));
         } catch (error) {
           reject(new Error(width + "px " + (panel || "") + " " + error.message));
@@ -140,7 +195,7 @@ const browser = process.env.CHROME_PATH || [
 assert(browser, "Set CHROME_PATH to a Chromium browser executable");
 const styles = [
   "tokens", "layout", "catalog", "artist-avatar", "explore", "detail-pages", "player", "tracks",
-  "topbar", "layout-presets", "hero", "glassmorphic", "tactile", "theme", "mobile", "new-releases",
+  "topbar", "layout-presets", "hero", "glassmorphic", "tactile", "theme", "mobile", "new-releases", "media-sessions",
 ];
 const buildDir = path.join(__dirname, "../build");
 const cssPaths = process.argv.includes("--build")

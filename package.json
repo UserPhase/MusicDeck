@@ -4,11 +4,12 @@
   "private": true,
   "description": "Root convenience scripts for running the MusicDeck webapp and server together during local development.",
   "scripts": {
-    "start": "cargo build --manifest-path server-rust/Cargo.toml --bin musicdeck-server && concurrently -n server,webapp -c blue,green \"cargo run --manifest-path server-rust/Cargo.toml --bin musicdeck-server\" \"npm start --prefix webapp\"",
+    "start": "cargo build --manifest-path server-rust/Cargo.toml --bin musicdeck-server && concurrently --kill-others -n server,webapp -c blue,green \"cargo run --manifest-path server-rust/Cargo.toml --bin musicdeck-server\" \"node scripts/wait-for-dev-backend.cjs && npm start --prefix webapp\"",
     "dev": "npm run start",
     "install:all": "npm install --prefix webapp",
     "build": "cargo build --release --manifest-path server-rust/Cargo.toml --bins && npm run build --prefix webapp",
     "test": "cargo test --manifest-path server-rust/Cargo.toml && npm test --prefix webapp",
+    "test:dev-startup": "node --test scripts/wait-for-dev-backend.test.cjs",
     "db:init": "cargo run --release --manifest-path server-rust/Cargo.toml --bin init_db --",
     "library:shrink": "cargo run --release --manifest-path server-rust/Cargo.toml --bin shrink_library --",
     "pretest:acceptance": "cargo build --locked --manifest-path server-rust/Cargo.toml --bin musicdeck-server --bin init_db",

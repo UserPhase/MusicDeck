@@ -1,5 +1,5 @@
 import { act, waitFor } from "@testing-library/react";
-import { tasteProfileStore as store } from "./TasteProfileStore";
+import { tasteProfileStore as store, TASTE_CHANGED } from "./TasteProfileStore";
 import { setDesktopForeground } from "./visualActivity";
 const state = (extra = {}) => ({ privateListening: false, revision: 0, resetBefore: null, providerHistoryDisabled: false, excludedPlaylistIds: [], excludedTrackIds: [], ...extra });
 const reply = (body: unknown) => Promise.resolve({ ok: true, json: async () => body } as Response);
@@ -52,4 +52,34 @@ test("backs off when the desktop loses focus and refreshes on focus or a write",
     setDesktopForeground(null);
     jest.useRealTimers();
   }
+});
+
+
+test("same-revision grant changes announce new exclusions and aliases without excluding a remix", async () => {
+  store.activate("alice"); await waitFor(() => expect(store.getSnapshot().loaded).toBe(true));
+  const changed = jest.fn(); window.addEventListener(TASTE_CHANGED, changed);
+  try {
+    (fetch as jest.Mock).mockImplementation(() => reply(state({
+      excludedPlaylistIds: ["shared"], excludedRecordingKeys: [JSON.stringify(["artist", "song", ""])]
+    })));
+    await store.refresh();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(store.excludes({ id: "other-release", title: "Song", artist: "Artist" })).toBe(true);
+    expect(store.excludes({ id: "remix", title: "Song (Remix)", artist: "Artist" })).toBe(false);
+    expect(store.excludes({ id: "version-credit", title: "Song (feat. Remix Artist)", artist: "Artist" })).toBe(false);
+    expect(store.excludes({ id: "unrelated", tastePlaylistId: "shared" })).toBe(true);
+  } finally { window.removeEventListener(TASTE_CHANGED, changed); }
+});
+
+test("offline privacy notification immediately marks the current listening session", async () => {
+  store.activate("alice"); await waitFor(() => expect(store.getSnapshot().loaded).toBe(true));
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+  const changed = jest.fn(); window.addEventListener(TASTE_CHANGED, changed);
+  try {
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: "musicdeck:taste:alice", newValue: JSON.stringify({ privateListening: true, desired: true })
+    }));
+    expect(store.getSnapshot().privateListening).toBe(true);
+    expect(changed).toHaveBeenCalledTimes(1);
+  } finally { window.removeEventListener(TASTE_CHANGED, changed); }
 });

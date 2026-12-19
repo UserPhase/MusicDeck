@@ -247,7 +247,19 @@ async fn find_seeds_handler(
 
     let evaluator = SmartPlaylistEvaluator::new(db.clone());
     match evaluator.find_seeds(query, seed_id).await {
-        Ok(tracks) => with_no_store(Json(json!({ "tracks": tracks })).into_response()),
+        Ok(tracks) => {
+            // An empty result during the initial refresh or provider degradation
+            // is not evidence that the song is missing from the library.
+            let status = sqlx::query_scalar::<_, i64>("SELECT degraded FROM smart_playlist_catalog_state WHERE singleton = 1")
+                .fetch_optional(db.inner()).await;
+            let warning = match status {
+                Ok(None) => Some("Your library index is still loading. Try searching again shortly."),
+                Ok(Some(1)) => Some("Some library sources are unavailable. Results include their last indexed metadata."),
+                Ok(Some(_)) => None,
+                Err(error) => return map_smart_error(error.into()),
+            };
+            with_no_store(Json(json!({ "tracks": tracks, "warning": warning })).into_response())
+        }
         Err(err) => map_smart_error(err),
     }
 }

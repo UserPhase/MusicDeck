@@ -67,6 +67,11 @@ export function createListeningTracker({ report, onCounted, onTasteExcluded, now
         pending.delete(id);
         persistPending();
       }
+      // Carry server retraction forward to a more recent unsent snapshot.
+      if (result?.tasteExcluded && pending.has(id)) {
+        pending.set(id, { ...pending.get(id), excludeFromTaste: true });
+        persistPending();
+      }
       if (result?.counted && !active?.announced && active?.payload.playbackSessionId === id) {
         active.announced = true;
         onCounted?.(active.song, payload.startedAt);

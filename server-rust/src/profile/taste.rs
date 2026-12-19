@@ -261,26 +261,50 @@ impl TasteProfileManager {
 
     /// Reads the current [`TasteState`] for `user_id`.
     pub async fn state(&self, user_id: &str) -> TasteState {
+        self.try_state(user_id).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Cannot verify taste policy");
+            TasteState { private_listening: true, provider_history_disabled: true, revision: -1, reset_before: None }
+        })
+    }
+
+    pub(crate) async fn try_state(&self, user_id: &str) -> Result<TasteState, sqlx::Error> {
+        Self::state_on_conn(&mut *self.db.inner().acquire().await?, user_id).await
+    }
+
+    pub(crate) async fn state_on_conn(conn: &mut sqlx::SqliteConnection, user_id: &str) -> Result<TasteState, sqlx::Error> {
         let row = sqlx::query("SELECT * FROM taste_settings WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_optional(self.db.inner())
-            .await
-            .ok()
-            .flatten();
+            .bind(user_id).fetch_optional(conn).await?;
+        let Some(row) = row else { return Ok(TasteState::default()); };
+        Ok(TasteState {
+            private_listening: row.try_get::<i64, _>("private_listening")? != 0,
+            revision: row.try_get("revision")?,
+            reset_before: row.try_get("reset_before")?,
+            provider_history_disabled: row.try_get::<i64, _>("provider_history_disabled")? != 0,
+        })
+    }
 
-        let Some(row) = row else {
-            return TasteState::default();
-        };
+    async fn policy_write(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, TasteProfileError> {
+        crate::db::begin_sqlite_write(self.db.inner(), "UPDATE taste_settings SET revision = revision WHERE 0")
+            .await.map_err(Self::db_error)
+    }
 
-        TasteState {
-            private_listening: row.try_get::<i64, _>("private_listening").unwrap_or(0) != 0,
-            revision: row.try_get("revision").unwrap_or(0),
-            reset_before: row.try_get("reset_before").ok(),
-            provider_history_disabled: row
-                .try_get::<i64, _>("provider_history_disabled")
-                .unwrap_or(0)
-                != 0,
-        }
+    fn db_error(error: impl std::fmt::Display) -> TasteProfileError {
+        tracing::warn!(%error, "Taste policy storage unavailable");
+        TasteProfileError::new("Taste settings are temporarily unavailable.", 503)
+    }
+
+    pub(crate) async fn record_policy_change(
+        conn: &mut sqlx::SqliteConnection, user_id: &str, excluded: bool, changed: bool,
+    ) -> Result<(), sqlx::Error> {
+        if !excluded && !changed { return Ok(()); }
+        sqlx::query("INSERT OR IGNORE INTO taste_settings (user_id) VALUES (?)")
+            .bind(user_id).execute(&mut *conn).await?;
+        sqlx::query("UPDATE taste_settings SET revision = revision + 1,
+            provider_history_disabled = MAX(provider_history_disabled, ?)
+            WHERE user_id = ? AND (? OR (? AND provider_history_disabled = 0))")
+            .bind(excluded).bind(user_id).bind(changed).bind(excluded)
+            .execute(conn).await?;
+        Ok(())
     }
 
     /// Returns `true` if external provider play counts/history can be used for `user_id`.
@@ -307,33 +331,21 @@ impl TasteProfileManager {
         enabled: bool,
         expected_revision: i64,
     ) -> Result<TasteState, TasteProfileError> {
-        let current = self.state(user_id).await;
+        let mut tx = self.policy_write().await?;
+        let current = Self::state_on_conn(&mut tx, user_id).await.map_err(Self::db_error)?;
         if current.revision != expected_revision {
-            return Err(TasteProfileError::new(
-                "Taste settings changed elsewhere. Refresh and try again.",
-                409,
-            ));
+            return Err(TasteProfileError::new("Taste settings changed elsewhere. Refresh and try again.", 409));
         }
         if current.private_listening == enabled {
+            tx.commit().await.map_err(Self::db_error)?;
             return Ok(current);
         }
-
-        let now = Utc::now();
-        let now_iso = now.to_rfc3339();
-        let day_ago_iso = (now - chrono::Duration::hours(24)).to_rfc3339();
-
-        let mut tx = self
-            .db
-            .inner()
-            .begin()
-            .await
-            .map_err(|_| TasteProfileError::new("Database error", 400))?;
-
+        let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query("INSERT OR IGNORE INTO taste_settings (user_id) VALUES (?)")
             .bind(user_id)
             .execute(&mut *tx)
             .await
-            .ok();
+            .map_err(Self::db_error)?;
 
         if enabled {
             sqlx::query(
@@ -344,7 +356,7 @@ impl TasteProfileManager {
             .bind(&now_iso)
             .execute(&mut *tx)
             .await
-            .ok();
+            .map_err(Self::db_error)?;
 
             sqlx::query(
                 "UPDATE taste_settings SET provider_history_disabled = 1 WHERE user_id = ? AND provider_history_disabled = 0",
@@ -352,7 +364,7 @@ impl TasteProfileManager {
             .bind(user_id)
             .execute(&mut *tx)
             .await
-            .ok();
+            .map_err(Self::db_error)?;
 
             sqlx::query(
                 r"
@@ -361,14 +373,13 @@ impl TasteProfileManager {
                 WHERE user_id = ?
                   AND playback_session_id IS NOT NULL
                   AND finished = 0
-                  AND updated_at >= ?
+                  AND julianday(updated_at) >= julianday('now', '-1 day')
                 ",
             )
             .bind(user_id)
-            .bind(&day_ago_iso)
             .execute(&mut *tx)
             .await
-            .ok();
+            .map_err(Self::db_error)?;
 
             sqlx::query(
                 r"
@@ -385,7 +396,7 @@ impl TasteProfileManager {
             .bind(user_id)
             .execute(&mut *tx)
             .await
-            .ok();
+            .map_err(Self::db_error)?;
         } else {
             sqlx::query(
                 "UPDATE taste_private_periods SET ended_at = ? WHERE user_id = ? AND ended_at IS NULL",
@@ -394,7 +405,7 @@ impl TasteProfileManager {
             .bind(user_id)
             .execute(&mut *tx)
             .await
-            .ok();
+            .map_err(Self::db_error)?;
         }
 
         sqlx::query(
@@ -404,13 +415,11 @@ impl TasteProfileManager {
         .bind(user_id)
         .execute(&mut *tx)
         .await
-        .ok();
+        .map_err(Self::db_error)?;
 
-        tx.commit()
-            .await
-            .map_err(|_| TasteProfileError::new("Database error", 400))?;
-
-        Ok(self.state(user_id).await)
+        let result = Self::state_on_conn(&mut tx, user_id).await.map_err(Self::db_error)?;
+        tx.commit().await.map_err(Self::db_error)?;
+        Ok(result)
     }
 
     /// Evaluates whether an incoming playback event should be excluded from taste profiling.
@@ -467,85 +476,54 @@ impl TasteProfileManager {
         title: Option<&str>,
         artist: Option<&str>,
     ) -> TasteExclusionDecision {
-        let state = self.state(user_id).await;
-        let now_iso = Utc::now().to_rfc3339();
-        let at = reported_at.unwrap_or(&now_iso);
-
-        let recording_key = match (title, artist) {
-            (Some(t), Some(a)) if !t.trim().is_empty() && !a.trim().is_empty() => {
-                Some(taste_recording_key(t, a))
-            }
+        let key = match (title, artist) {
+            (Some(t), Some(a)) if !t.trim().is_empty() && !a.trim().is_empty() => Some(taste_recording_key(t, a)),
             _ => None,
         };
+        let result = async {
+            let mut tx = self.db.inner().begin().await?;
+            Self::assess_on_conn(&mut tx, user_id, track_id, started_at, reported_at,
+                private_listening_flag || exclude_from_taste_flag, playlist_id, key.as_deref()).await
+        }.await;
+        result.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Cannot verify listening eligibility");
+            TasteExclusionDecision { excluded: true, recording_key: key, playlist_id: playlist_id.map(str::to_owned) }
+        })
+    }
 
-        let in_private_period = sqlx::query(
-            r"
-            SELECT 1 FROM taste_private_periods
-            WHERE user_id = ?
-              AND started_at <= ?
-              AND COALESCE(ended_at, '9999') >= ?
-            LIMIT 1
-            ",
-        )
-        .bind(user_id)
-        .bind(at)
-        .bind(started_at)
-        .fetch_optional(self.db.inner())
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-
-        let playlist_excluded = if let Some(pid) = playlist_id {
-            sqlx::query(
-                "SELECT exclude_from_taste FROM playlists WHERE id = ? AND deleted_at IS NULL",
-            )
-            .bind(pid)
-            .fetch_optional(self.db.inner())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|r| r.try_get::<i64, _>("exclude_from_taste").ok())
-            .unwrap_or(0)
-                != 0
-        } else {
-            false
-        };
-
-        let track_excluded = sqlx::query(
-            r"
-            SELECT 1 FROM taste_track_exclusions
-            WHERE user_id = ? AND (track_id = ? OR recording_key = ?)
-            LIMIT 1
-            ",
-        )
-        .bind(user_id)
-        .bind(track_id)
-        .bind(recording_key.as_deref())
-        .fetch_optional(self.db.inner())
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-
-        let before_reset = state
-            .reset_before
-            .as_deref()
-            .is_some_and(|reset| started_at <= reset);
-
-        let excluded = state.private_listening
-            || private_listening_flag
-            || exclude_from_taste_flag
-            || in_private_period
-            || playlist_excluded
-            || track_excluded
-            || before_reset;
-
-        TasteExclusionDecision {
-            excluded,
-            recording_key,
+    /// Check eligibility on the same connection/transaction that writes the listen.
+    pub(crate) async fn assess_on_conn(
+        conn: &mut sqlx::SqliteConnection, user_id: &str, track_id: &str,
+        started_at: &str, reported_at: Option<&str>, client_excluded: bool,
+        playlist_id: Option<&str>, recording_key: Option<&str>,
+    ) -> Result<TasteExclusionDecision, sqlx::Error> {
+        let state = Self::state_on_conn(conn, user_id).await?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let at = reported_at.unwrap_or(&now);
+        let excluded: bool = sqlx::query_scalar(
+            r"SELECT
+                EXISTS(SELECT 1 FROM taste_private_periods WHERE user_id = ?1
+                    AND julianday(started_at) <= julianday(?4)
+                    AND (ended_at IS NULL OR julianday(ended_at) >= julianday(?3)))
+                OR EXISTS(SELECT 1 FROM taste_track_exclusions WHERE user_id = ?1
+                    AND (track_id = ?2 OR recording_key = ?6))
+                OR EXISTS(SELECT 1 FROM taste_track_exclusion_periods WHERE user_id = ?1
+                    AND (track_id = ?2 OR recording_key = ?6)
+                    AND julianday(started_at) <= julianday(?4)
+                    AND (ended_at IS NULL OR julianday(ended_at) >= julianday(?3)))
+                OR EXISTS(SELECT 1 FROM playlists WHERE id = ?5 AND exclude_from_taste = 1)
+                OR EXISTS(SELECT 1 FROM taste_playlist_exclusion_periods WHERE playlist_id = ?5
+                    AND julianday(started_at) <= julianday(?4)
+                    AND (ended_at IS NULL OR julianday(ended_at) >= julianday(?3)))
+                OR COALESCE(julianday(?3) <= julianday(?7), 0)
+                OR julianday(?3) IS NULL OR julianday(?4) IS NULL"
+        ).bind(user_id).bind(track_id).bind(started_at).bind(at).bind(playlist_id)
+            .bind(recording_key).bind(&state.reset_before).fetch_one(conn).await?;
+        Ok(TasteExclusionDecision {
+            excluded: excluded || state.private_listening || client_excluded,
+            recording_key: recording_key.map(str::to_owned),
             playlist_id: playlist_id.map(str::to_owned),
-        }
+        })
     }
 
     /// Sets `exclude_from_taste` on a playlist managed by `user`.
@@ -555,91 +533,89 @@ impl TasteProfileManager {
         playlist_id: &str,
         excluded: bool,
     ) -> Result<(String, bool), TasteProfileError> {
+        let mut tx = self.policy_write().await?;
         let collab = PlaylistCollaborationService::new(self.db.clone());
-        let access = collab
-            .access(playlist_id, user, false)
-            .await
-            .map_err(|_| TasteProfileError::new("Playlist not found or not editable.", 404))?;
+        let access = collab.access_on_conn(&mut tx, playlist_id, user, false).await
+            .map_err(Self::db_error)?;
         if !access.can_manage {
-            return Err(TasteProfileError::new(
-                "Playlist not found or not editable.",
-                404,
-            ));
+            return Err(TasteProfileError::new("Playlist not found or not editable.", 404));
         }
-
-        let mut tx = self
-            .db
-            .inner()
-            .begin()
-            .await
-            .map_err(|_| TasteProfileError::new("Database error", 400))?;
-
-        sqlx::query("UPDATE playlists SET exclude_from_taste = ? WHERE id = ?")
-            .bind(i64::from(excluded))
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await
-            .ok();
-
-        if excluded {
-            sqlx::query("INSERT OR IGNORE INTO taste_settings (user_id) VALUES (?)")
-                .bind(&user.id)
-                .execute(&mut *tx)
-                .await
-                .ok();
-            sqlx::query(
-                "UPDATE taste_settings SET provider_history_disabled = 1 WHERE user_id = ? AND provider_history_disabled = 0",
-            )
-            .bind(&user.id)
-            .execute(&mut *tx)
-            .await
-            .ok();
-            sqlx::query(
-                r"
-                UPDATE listening_events
-                SET taste_excluded = 1
-                WHERE user_id = ? AND context_playlist_id = ? AND finished = 0
-                ",
-            )
-            .bind(&user.id)
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await
-            .ok();
-            sqlx::query(
-                r"
-                UPDATE recently_played
-                SET taste_excluded = 1
-                WHERE user_id = ?
-                  AND playback_session_id IN (
-                      SELECT playback_session_id FROM listening_events
-                      WHERE user_id = ? AND context_playlist_id = ? AND taste_excluded = 1
-                  )
-                ",
-            )
-            .bind(&user.id)
-            .bind(&user.id)
-            .bind(playlist_id)
-            .execute(&mut *tx)
-            .await
-            .ok();
+        let updated = sqlx::query("UPDATE playlists SET exclude_from_taste = ? WHERE id = ? AND exclude_from_taste <> ?")
+            .bind(excluded).bind(playlist_id).bind(excluded).execute(&mut *tx).await.map_err(Self::db_error)?;
+        if updated.rows_affected() != 0 {
+            let affected: Vec<String> = sqlx::query_scalar(
+                r"SELECT u.id FROM users u JOIN playlists p ON p.id = ?1
+                  WHERE p.owner_user_id = u.id OR p.sharing_mode = 'PUBLIC_SERVER'
+                  OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
+                      SELECT 1 FROM playlist_permissions a WHERE a.playlist_id = p.id AND a.user_id = u.id
+                      AND a.role IN ('VIEWER', 'COLLABORATOR')))
+                  OR EXISTS (SELECT 1 FROM listening_events e WHERE e.user_id = u.id
+                      AND e.context_playlist_id = p.id AND e.finished = 0)"
+            ).bind(playlist_id).fetch_all(&mut *tx).await.map_err(Self::db_error)?;
+            if excluded {
+                sqlx::query("UPDATE listening_events SET taste_excluded = 1 WHERE context_playlist_id = ? AND finished = 0 AND taste_excluded = 0")
+                    .bind(playlist_id).execute(&mut *tx).await.map_err(Self::db_error)?;
+                sqlx::query("UPDATE recently_played AS r SET taste_excluded = 1 WHERE EXISTS (
+                    SELECT 1 FROM listening_events e WHERE e.user_id = r.user_id AND e.playback_session_id = r.playback_session_id
+                    AND e.context_playlist_id = ? AND e.taste_excluded = 1)")
+                    .bind(playlist_id).execute(&mut *tx).await.map_err(Self::db_error)?;
+            }
+            for id in affected {
+                let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM listening_events WHERE user_id = ? AND context_playlist_id = ? AND finished = 0)")
+                    .bind(&id).bind(playlist_id).fetch_one(&mut *tx).await.map_err(Self::db_error)?;
+                Self::record_policy_change(&mut tx, &id, excluded && (id == user.id || active), true).await.map_err(Self::db_error)?;
+            }
         }
-
-        tx.commit()
-            .await
-            .map_err(|_| TasteProfileError::new("Database error", 400))?;
-
-        self.bump(&user.id).await;
+        tx.commit().await.map_err(Self::db_error)?;
         Ok((playlist_id.to_owned(), excluded))
     }
 
-    async fn rebuild_activity(&self, user_id: &str) {
-        let _ = sqlx::query("DELETE FROM smart_playlist_activity WHERE user_id = ?")
-            .bind(user_id)
-            .execute(self.db.inner())
-            .await;
+    pub(crate) async fn backfill_recording_keys(conn: &mut sqlx::SqliteConnection, user_id: &str) -> Result<(), sqlx::Error> {
+        let mut sources = vec![
+            ("listening_events", "COALESCE(e.track_json, p.track_json)"),
+            ("recently_played", "p.track_json"),
+        ];
+        // Migration 58 also calls this helper, before the independent retention
+        // table exists. At runtime, include eligible mirrors trimmed from raw history.
+        let has_retention: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='taste_recently_played_retention')")
+            .fetch_one(&mut *conn).await?;
+        if has_retention {
+            sources.push(("taste_recently_played_retention", "p.track_json"));
+        }
+        for (table, metadata) in sources {
+            let query = format!("SELECT e.rowid AS row_key, {metadata} AS payload FROM {table} e
+                LEFT JOIN smart_playlist_track_payloads p ON p.track_id = e.track_id
+                WHERE e.user_id = ? AND e.taste_recording_key IS NULL AND e.rowid > ?
+                ORDER BY e.rowid LIMIT 500");
+            let update = format!("UPDATE {table} SET taste_recording_key = ? WHERE rowid = ?");
+            let mut cursor = 0_i64;
+            loop {
+                let rows = sqlx::query(&query).bind(user_id).bind(cursor).fetch_all(&mut *conn).await?;
+                if rows.is_empty() { break; }
+                for row in rows {
+                    cursor = row.try_get("row_key")?;
+                    let raw: Option<String> = row.try_get("payload")?;
+                    let Some(value) = raw.and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()) else { continue; };
+                    let title = value.get("title").and_then(serde_json::Value::as_str);
+                    let artist = value.get("artist").or_else(|| value.get("artistName")).and_then(serde_json::Value::as_str);
+                    if let (Some(t), Some(a)) = (title, artist) {
+                        if !t.trim().is_empty() && !a.trim().is_empty() {
+                            sqlx::query(&update).bind(taste_recording_key(t, a)).bind(cursor).execute(&mut *conn).await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
-        let _ = sqlx::query(
+    pub(crate) async fn rebuild_activity(conn: &mut sqlx::SqliteConnection, user_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM smart_playlist_activity WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+
+        sqlx::query(
             r"
             INSERT INTO smart_playlist_activity (user_id, track_id, plays, skips, last_played)
             SELECT
@@ -647,17 +623,17 @@ impl TasteProfileManager {
                 track_id,
                 COUNT(CASE WHEN event_type IN ('play', 'complete') THEN 1 END),
                 SUM(CASE WHEN event_type = 'skip' OR (event_type = 'progress' AND finished = 1 AND listened_seconds > 0) THEN 1 ELSE 0 END),
-                MAX(CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER))
+                MAX(CASE WHEN event_type IN ('play', 'complete', 'skip') OR listened_seconds > 0 THEN CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) END)
             FROM taste_listening_events
             WHERE user_id = ?
             GROUP BY user_id, track_id
             ",
         )
         .bind(user_id)
-        .execute(self.db.inner())
-        .await;
+        .execute(&mut *conn)
+        .await?;
 
-        let _ = sqlx::query(
+        sqlx::query(
             r"
             INSERT INTO smart_playlist_activity (user_id, track_id, recent_plays, recent_last_played)
             SELECT
@@ -674,8 +650,9 @@ impl TasteProfileManager {
             ",
         )
         .bind(user_id)
-        .execute(self.db.inner())
-        .await;
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
     }
 
     /// Resolves missing `title`/`artist`/`album` fields for a [`TasteTarget`] from cached catalog payloads.
@@ -760,68 +737,32 @@ impl TasteProfileManager {
             ));
         }
 
+        let mut tx = self.policy_write().await?;
+        Self::backfill_recording_keys(&mut tx, user_id).await.map_err(Self::db_error)?;
+        let key = title.zip(artist).map(|(t, a)| taste_recording_key(t, a));
         if excluded {
-            let (title, artist) = (title.unwrap_or_default(), artist.unwrap_or_default());
-            let rec_key = taste_recording_key(title, artist);
-            let now_iso = Utc::now().to_rfc3339();
-
-            let _ = sqlx::query("INSERT OR IGNORE INTO taste_settings (user_id) VALUES (?)")
-                .bind(user_id)
-                .execute(self.db.inner())
-                .await;
-            let _ = sqlx::query(
-                "UPDATE taste_settings SET provider_history_disabled = 1 WHERE user_id = ? AND provider_history_disabled = 0",
-            )
-            .bind(user_id)
-            .execute(self.db.inner())
-            .await;
-
-            sqlx::query(
-                r"
-                INSERT INTO taste_track_exclusions (
-                    user_id, track_id, recording_key, title, artist, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, track_id) DO UPDATE SET
-                    recording_key = excluded.recording_key,
-                    title = excluded.title,
-                    artist = excluded.artist
-                ",
-            )
-            .bind(user_id)
-            .bind(&resolved.id)
-            .bind(rec_key)
-            .bind(title)
-            .bind(artist)
-            .bind(now_iso)
-            .execute(self.db.inner())
-            .await
-            .map_err(|_| TasteProfileError::new("Database error", 400))?;
+            let key = key.as_deref().unwrap_or_default();
+            sqlx::query("INSERT INTO taste_track_exclusions (user_id, track_id, recording_key, title, artist, created_at)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, track_id) DO UPDATE SET
+                recording_key = excluded.recording_key, title = excluded.title, artist = excluded.artist")
+                .bind(user_id).bind(&resolved.id).bind(key).bind(title).bind(artist)
+                .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .execute(&mut *tx).await.map_err(Self::db_error)?;
+            sqlx::query("UPDATE listening_events SET taste_excluded = 1 WHERE user_id = ? AND finished = 0
+                AND (track_id = ? OR taste_recording_key = ?) AND taste_excluded = 0")
+                .bind(user_id).bind(&resolved.id).bind(key).execute(&mut *tx).await.map_err(Self::db_error)?;
+            sqlx::query("UPDATE recently_played AS r SET taste_excluded = 1 WHERE user_id = ? AND EXISTS (
+                SELECT 1 FROM listening_events e WHERE e.user_id = r.user_id AND e.playback_session_id = r.playback_session_id AND e.taste_excluded = 1)")
+                .bind(user_id).execute(&mut *tx).await.map_err(Self::db_error)?;
         } else {
-            let existing_key: String = sqlx::query(
-                "SELECT recording_key FROM taste_track_exclusions WHERE user_id = ? AND track_id = ?",
-            )
-            .bind(user_id)
-            .bind(&resolved.id)
-            .fetch_optional(self.db.inner())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|r| r.try_get("recording_key").ok())
-            .unwrap_or_default();
-
-            let _ = sqlx::query(
-                "DELETE FROM taste_track_exclusions WHERE user_id = ? AND (track_id = ? OR recording_key = ?)",
-            )
-            .bind(user_id)
-            .bind(&resolved.id)
-            .bind(existing_key)
-            .execute(self.db.inner())
-            .await;
+            let existing: Option<String> = sqlx::query_scalar("SELECT recording_key FROM taste_track_exclusions WHERE user_id = ? AND track_id = ?")
+                .bind(user_id).bind(&resolved.id).fetch_optional(&mut *tx).await.map_err(Self::db_error)?;
+            sqlx::query("DELETE FROM taste_track_exclusions WHERE user_id = ? AND (track_id = ? OR recording_key = ?)")
+                .bind(user_id).bind(&resolved.id).bind(existing.or(key)).execute(&mut *tx).await.map_err(Self::db_error)?;
         }
-
-        self.rebuild_activity(user_id).await;
-        self.bump(user_id).await;
+        Self::rebuild_activity(&mut tx, user_id).await.map_err(Self::db_error)?;
+        Self::record_policy_change(&mut tx, user_id, excluded, true).await.map_err(Self::db_error)?;
+        tx.commit().await.map_err(Self::db_error)?;
         Ok(())
     }
 
@@ -831,39 +772,20 @@ impl TasteProfileManager {
         user_id: &str,
         expected_revision: i64,
     ) -> Result<TasteState, TasteProfileError> {
-        let current = self.state(user_id).await;
+        let mut tx = self.policy_write().await?;
+        let current = Self::state_on_conn(&mut tx, user_id).await.map_err(Self::db_error)?;
         if current.revision != expected_revision {
-            return Err(TasteProfileError::new(
-                "Taste settings changed elsewhere. Refresh and try again.",
-                409,
-            ));
+            return Err(TasteProfileError::new("Taste settings changed elsewhere. Refresh and try again.", 409));
         }
-
-        let now_iso = Utc::now().to_rfc3339();
-        let _ = sqlx::query("INSERT OR IGNORE INTO taste_settings (user_id) VALUES (?)")
-            .bind(user_id)
-            .execute(self.db.inner())
-            .await;
-        let _ = sqlx::query(
-            r"
-            UPDATE taste_settings
-            SET provider_history_disabled = 1,
-                reset_before = ?,
-                revision = revision + 1
-            WHERE user_id = ?
-            ",
-        )
-        .bind(now_iso)
-        .bind(user_id)
-        .execute(self.db.inner())
-        .await;
-
-        let _ = sqlx::query("DELETE FROM smart_playlist_activity WHERE user_id = ?")
-            .bind(user_id)
-            .execute(self.db.inner())
-            .await;
-
-        Ok(self.state(user_id).await)
+        sqlx::query("INSERT OR IGNORE INTO taste_settings (user_id) VALUES (?)")
+            .bind(user_id).execute(&mut *tx).await.map_err(Self::db_error)?;
+        sqlx::query("UPDATE taste_settings SET provider_history_disabled = 1, reset_before = ?, revision = revision + 1 WHERE user_id = ?")
+            .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .bind(user_id).execute(&mut *tx).await.map_err(Self::db_error)?;
+        Self::rebuild_activity(&mut tx, user_id).await.map_err(Self::db_error)?;
+        let result = Self::state_on_conn(&mut tx, user_id).await.map_err(Self::db_error)?;
+        tx.commit().await.map_err(Self::db_error)?;
+        Ok(result)
     }
 
     async fn negative_rows(&self, user_id: &str) -> Vec<NegativeFeedbackRow> {

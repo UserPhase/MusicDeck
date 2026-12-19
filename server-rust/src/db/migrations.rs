@@ -38,7 +38,7 @@ use crate::db::migrations_sql::{RAW_MIGRATIONS, SMART_PLAYLIST_ACTIVITY_SCHEMA_B
 use crate::db::{DbError, DbPool, protect_database_files};
 
 /// Total number of sequential migrations defined in the MusicDeck schema registry.
-pub const LATEST_SCHEMA_VERSION: u32 = 56;
+pub const LATEST_SCHEMA_VERSION: u32 = 59;
 
 /// Bcrypt work factor (`12`) matching `PASSWORD_COST` in `server/src/auth/passwords.ts`.
 pub const BCRYPT_PASSWORD_COST: u32 = 12;
@@ -227,6 +227,14 @@ async fn apply_migration(pool: &DbPool, migration: Migration) -> Result<bool, Db
         match migration.kind {
             MigrationKind::Sql(script) => {
                 sqlx::raw_sql(script).execute(&mut *tx).await?;
+                if migration.id == 58 {
+                    let users: Vec<String> = sqlx::query_scalar("SELECT DISTINCT user_id FROM taste_track_exclusions")
+                        .fetch_all(&mut *tx).await?;
+                    for user in users {
+                        crate::profile::TasteProfileManager::backfill_recording_keys(&mut tx, &user).await?;
+                        crate::profile::TasteProfileManager::rebuild_activity(&mut tx, &user).await?;
+                    }
+                }
             }
             MigrationKind::UpgradeSmartPlaylistProjectionV39 => {
                 apply_migration_39(&mut tx).await?;

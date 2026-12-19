@@ -62,6 +62,183 @@ impl FileDbFixture {
 // ============================================================================
 
 #[tokio::test]
+async fn phase2_upgrade_preserves_history_and_backfills_known_recording_exclusions() {
+    let pool = DbPool::connect_memory().await.unwrap();
+    run_migrations(&pool, Some(57)).await.unwrap();
+    sqlx::raw_sql(
+        r#"INSERT INTO roles(name,description) VALUES('user','Listener');
+         INSERT INTO users(id,username,password_hash,display_name,role,created_at,updated_at)
+           VALUES('u','u','unused','User','user','2026-01-01','2026-01-01');
+         INSERT INTO taste_settings(user_id, provider_history_disabled) VALUES('u',1);
+         INSERT INTO taste_private_periods(id,user_id,started_at,ended_at)
+           VALUES('period','u','2026-12-01T10:00:00+01:00','2026-12-01T11:00:00+01:00');
+         INSERT INTO recently_played(id,user_id,track_id,played_at)
+           VALUES('private','u','track-a','2026-12-01T09:30:00Z'),('public','u','track-b','2026-12-01T12:30:00Z');
+         INSERT INTO listening_events(id,user_id,track_id,event_type,created_at,counted,listened_seconds,track_json)
+           VALUES('alias','u','different-id','complete','2026-12-01T12:00:00Z',1,65,'{"title":"Song","artist":"Artist","album":"Album"}');"#,
+    ).execute(pool.inner()).await.unwrap();
+    sqlx::query("INSERT INTO taste_track_exclusions(user_id,track_id,recording_key,title,artist,created_at) VALUES('u','original',?,'Song','Artist','2026-12-02T00:00:00Z')")
+        .bind(musicdeck_server::profile::taste_recording_key("Song", "Artist"))
+        .execute(pool.inner()).await.unwrap();
+    let upgrade = run_migrations(&pool, Some(58)).await.unwrap();
+    assert_eq!(upgrade.newly_applied, vec![58]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recently_played").fetch_one(pool.inner()).await.unwrap(), 2);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM taste_recently_played").fetch_one(pool.inner()).await.unwrap(), 1);
+    assert_eq!(sqlx::query_scalar::<_, f64>("SELECT listened_seconds FROM listening_events WHERE id='alias'").fetch_one(pool.inner()).await.unwrap(), 65.0);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM taste_listening_events").fetch_one(pool.inner()).await.unwrap(), 0);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM taste_track_exclusion_periods WHERE user_id='u'").fetch_one(pool.inner()).await.unwrap(), 1);
+}
+
+// Use isolated databases and the real recorders, not the live server's history.
+async fn retention_fixture(pool: &DbPool, version: u32) {
+    run_migrations(pool, Some(version)).await.unwrap();
+    sqlx::raw_sql("INSERT INTO roles(name,description) VALUES('user','Listener');
+        INSERT INTO users(id,username,password_hash,display_name,role,created_at,updated_at) VALUES
+        ('u','u','unused','User','user','2026-01-01','2026-01-01'),
+        ('v','v','unused','Other','user','2026-01-01','2026-01-01');")
+        .execute(pool.inner()).await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_legacy_taste_migration_preserves_raw_history() {
+    let pool = DbPool::connect_memory().await.unwrap();
+    retention_fixture(&pool, 58).await;
+    sqlx::raw_sql("INSERT INTO taste_settings(user_id,reset_before) VALUES('u','2026-12-01T00:00:00Z');
+        INSERT INTO recently_played(id,user_id,track_id,played_at,taste_excluded) VALUES
+        ('old','u','old','2026-11-30T00:00:00Z',0),
+        ('private','u','private','2026-12-02T00:00:00Z',1),
+        ('public','u','public','2026-12-03T00:00:00Z',0),
+        ('other','v','other','2026-12-04T00:00:00Z',0);
+        INSERT INTO listening_events(id,user_id,track_id,event_type,created_at,counted,listened_seconds)
+        VALUES('modern','u','public','complete','2026-12-04T00:00:00Z',1,65);")
+        .execute(pool.inner()).await.unwrap();
+    let raw = "SELECT id FROM recently_played ORDER BY id";
+    let before: Vec<String> = sqlx::query_scalar(raw).fetch_all(pool.inner()).await.unwrap();
+    let report = run_migrations(&pool, None).await.unwrap();
+    assert_eq!(report.newly_applied, vec![59]);
+    assert_eq!(sqlx::query_scalar::<_, String>(raw).fetch_all(pool.inner()).await.unwrap(), before);
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT id FROM taste_recently_played ORDER BY id").fetch_all(pool.inner()).await.unwrap(), vec![String::from("other"),String::from("public")]);
+    assert_eq!(sqlx::query_as::<_, (i64,i64)>("SELECT plays,recent_plays FROM smart_playlist_activity WHERE user_id='u' AND track_id='public'").fetch_one(pool.inner()).await.unwrap(), (1,1));
+    assert_eq!(sqlx::query_scalar::<_, f64>("SELECT listened_seconds FROM listening_events WHERE id='modern'").fetch_one(pool.inner()).await.unwrap(), 65.0);
+    assert!(run_migrations(&pool, None).await.unwrap().newly_applied.is_empty());
+}
+
+#[tokio::test]
+async fn private_legacy_burst_preserves_taste_and_retractions_after_raw_eviction() {
+    use chrono::{Duration, SecondsFormat, Utc};
+    use musicdeck_server::profile::{TasteProfileManager, TasteTarget, taste_recording_key};
+    use musicdeck_server::services::recently_played::{add_recently_played, list_recently_played_entries};
+    use musicdeck_server::services::listening_activity::{PlaybackEventInput, PlaybackTrackSnapshot, record_playback};
+    let pool = DbPool::connect_memory().await.unwrap();
+    retention_fixture(&pool, LATEST_SCHEMA_VERSION).await;
+    let taste = TasteProfileManager::new(pool.clone());
+    let now = Utc::now();
+    let time = |offset| (now - Duration::seconds(offset)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let key = taste_recording_key("Public", "Artist");
+    // Fill taste retention with two session mirrors and 98 other public rows.
+    for i in 0..100 {
+        let session = match i { 0 => Some("legacy-active"), 1 => Some("legacy-late"), _ => None };
+        let track = match i { 0 => "active", 1 => "late", _ => "public" };
+        let recording = if i >= 2 { Some(key.as_str()) } else { None };
+        add_recently_played(&pool, "u", track, Some(&time(1000+i)), false, session, recording).await.unwrap();
+    }
+    add_recently_played(&pool, "v", "other", Some(&time(1000)), false, Some("legacy-active"), None).await.unwrap();
+    // First modern report exists before privacy is enabled, with real minutes.
+    let mut event = PlaybackEventInput {
+        playback_session_id: "legacy-active".into(), owner_user_id: Some("u".into()), track_id: "active".into(),
+        started_at: time(1000), listened_seconds: 65.0, duration_seconds: Some(200.0), finished: false,
+        client_name: None, private_listening: Some(false), exclude_from_taste: None, playlist_id: None, reported_at: None,
+        track: PlaybackTrackSnapshot { title: "Active".into(), artist: "Artist".into(), album: "Album".into(),
+            artist_id: None, album_id: None, cover_art: None, cover_url: None },
+    };
+    assert!(!record_playback(&pool,"u",&event).await.unwrap().taste_excluded);
+    let count = |table: &str| format!("SELECT COUNT(*) FROM {table} WHERE user_id='u'");
+    add_recently_played(&pool,"u","private",Some(&time(200)),true,None,None).await.unwrap();
+    let revision = taste.state("u").await.revision;
+    for i in 0..105 {
+        add_recently_played(&pool,"u","private",Some(&time(199-i)),true,None,None).await.unwrap();
+    }
+    assert_eq!(taste.state("u").await.revision,revision);
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("recently_played")).fetch_one(pool.inner()).await.unwrap(),100);
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),100);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM recently_played WHERE user_id='u' AND taste_excluded=0").fetch_one(pool.inner()).await.unwrap(),0);
+    let eligible = list_recently_played_entries(&pool,"u",true,0).await.unwrap();
+    assert!(eligible.iter().any(|e| e.track_id=="public"));
+    assert!(eligible.iter().all(|e| e.track_id!="private"));
+    let ordinary = list_recently_played_entries(&pool,"u",false,0).await.unwrap();
+    assert!(ordinary.iter().any(|e| e.track_id=="private"));
+    assert!(ordinary.iter().all(|e| e.track_id!="public"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT recent_plays FROM smart_playlist_activity WHERE user_id='u' AND track_id='public'").fetch_one(pool.inner()).await.unwrap(),98);
+    // A first delayed private modern report retracts even a trimmed legacy mirror,
+    // changes the revision, and does not erase the actual listened seconds.
+    event.playback_session_id="legacy-late".into(); event.track_id="late".into();
+    event.started_at=time(1001); event.private_listening=Some(true); event.track.title="Late".into();
+    let outcome=record_playback(&pool,"u",&event).await.unwrap();
+    assert!(outcome.taste_excluded); assert_eq!(outcome.listened_seconds,65.0);
+    assert!(taste.state("u").await.revision>revision);
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),99);
+    let current=taste.state("u").await;
+    taste.set_private("u",true,current.revision).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),98);
+    assert_eq!(sqlx::query_scalar::<_,f64>("SELECT SUM(listened_seconds) FROM listening_events WHERE user_id='u'").fetch_one(pool.inner()).await.unwrap(),130.0);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM taste_recently_played WHERE user_id='v'").fetch_one(pool.inner()).await.unwrap(),1);
+    let current=taste.state("u").await;
+    taste.set_private("u",false,current.revision).await.unwrap();
+    let target=TasteTarget { id:"alias".into(),item_type:Some("track".into()),title:Some("Public".into()),artist:Some("Artist".into()),album:None,artist_id:None,album_id:None };
+    taste.set_track("u",target.clone(),true).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),0);
+    taste.set_track("u",target,false).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),98);
+    // Only newer eligible reports consume the independent quota. A delayed older
+    // report cannot displace more recent rows or bypass a reset.
+    for i in 0..3 {
+        add_recently_played(&pool,"u","new",Some(&time(50-i)),false,None,None).await.unwrap();
+    }
+    add_recently_played(&pool,"u","too-old",Some(&time(5000)),false,None,None).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),100);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM taste_recently_played WHERE track_id='too-old'").fetch_one(pool.inner()).await.unwrap(),0);
+    let current=taste.state("u").await;
+    taste.reset("u",current.revision).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played_retention")).fetch_one(pool.inner()).await.unwrap(),0);
+    add_recently_played(&pool,"u","delayed",Some(&time(20)),false,None,None).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("taste_recently_played")).fetch_one(pool.inner()).await.unwrap(),0);
+    assert_eq!(sqlx::query_scalar::<_,i64>(&count("recently_played")).fetch_one(pool.inner()).await.unwrap(),100);
+    sqlx::query("DELETE FROM users WHERE id='v'").execute(pool.inner()).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM taste_recently_played_retention WHERE user_id='v'").fetch_one(pool.inner()).await.unwrap(),0);
+}
+
+#[tokio::test]
+async fn recent_playlist_history_index_upgrades_without_changing_eligible_history() {
+    let pool = DbPool::connect_memory().await.unwrap();
+    run_migrations(&pool, Some(56)).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO roles(name,description) VALUES('user','Listener');
+         INSERT INTO users(id,username,password_hash,display_name,role,created_at,updated_at)
+           VALUES('u','u','unused','User','user','2026-01-01','2026-01-01');
+         INSERT INTO listening_events(id,user_id,track_id,event_type,created_at,counted,taste_excluded,context_playlist_id) VALUES
+           ('1','u','a','complete','2026-12-01',1,0,'p1'),
+           ('2','u','b','complete','2026-12-02',1,0,'p2'),
+           ('3','u','c','complete','2026-12-03',1,1,'p3'),
+           ('4','u','d','complete','2026-12-04',1,0,NULL),
+           ('5','u','e','progress','2026-12-05',0,0,'p4');",
+    )
+        .execute(pool.inner()).await.unwrap();
+    let query = "SELECT context_playlist_id FROM taste_listening_events
+        WHERE user_id = 'u' AND created_at >= '2026-11-01' AND counted = 1 AND context_playlist_id IS NOT NULL
+        GROUP BY context_playlist_id ORDER BY MAX(julianday(created_at)) DESC, context_playlist_id LIMIT 50";
+    let before: Vec<String> = sqlx::query_scalar(query).fetch_all(pool.inner()).await.unwrap();
+    assert_eq!(before, vec![String::from("p2"), String::from("p1")]);
+    let report = run_migrations(&pool, Some(57)).await.unwrap();
+    assert_eq!(report.newly_applied, vec![57]);
+    let after: Vec<String> = sqlx::query_scalar(query).fetch_all(pool.inner()).await.unwrap();
+    assert_eq!(before, after);
+    let index_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='listening_activity_playlist_history_idx')")
+        .fetch_one(pool.inner()).await.unwrap();
+    assert!(index_exists);
+    assert!(run_migrations(&pool, Some(57)).await.unwrap().newly_applied.is_empty());
+}
+
+#[tokio::test]
 async fn concurrent_migrators_apply_each_pending_schema_version_once() {
     let fixture = FileDbFixture::new();
     let pool = DbPool::connect(&fixture.db_path).await.unwrap();

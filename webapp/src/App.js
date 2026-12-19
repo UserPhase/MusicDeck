@@ -99,6 +99,7 @@ const Settings = lazy(() => import("./pages/Settings"));
 const TasteProfileView = lazy(() => import("./views/settings/TasteProfileView"));
 const AdminDashboard = lazy(() => import("./pages/admin/AdminDashboard"));
 const AdminUsers = lazy(() => import("./pages/admin/AdminUsers"));
+const AdminPlaylists = lazy(() => import("./pages/admin/AdminPlaylists"));
 const AdminUserDetail = lazy(() => import("./pages/admin/AdminUserDetail"));
 const AdminLibrary = lazy(() => import("./pages/admin/AdminLibrary"));
 const AdminLibraryHealth = lazy(() => import("./pages/admin/AdminLibraryHealth"));
@@ -269,6 +270,7 @@ function AuthenticatedApp({ offlineOnly = false } = {}) {
             <Route index element={<AdminDashboard />} />
             <Route path="activity" element={<ActivityCenter />} />
             <Route path="users" element={<AdminUsers />} />
+            <Route path="playlists" element={<AdminPlaylists />} />
             <Route path="users/:userId" element={<AdminUserDetail />} />
             <Route path="library" element={<AdminLibrary />} />
             <Route path="library/tracks" element={<AdminLibraryTracks />} />

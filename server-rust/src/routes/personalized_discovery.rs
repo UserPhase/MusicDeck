@@ -244,21 +244,23 @@ pub(super) async fn get_personalized_discovery(
     let pool = state
         .db()
         .ok_or_else(|| ServerError::ServiceUnavailable("Database is unavailable".into()))?;
-    let taste_revision = TasteProfileManager::new(pool.clone())
-        .state(&auth.user.id)
-        .await
-        .revision;
-    let key = PersonalizedCacheKey {
-        user_id: auth.user.id.clone(),
-        taste_revision,
-    };
+    let taste = TasteProfileManager::new(pool.clone());
+    // An in-flight result may have been computed before a privacy retraction.
+    // Retry once under the new revision instead of returning stale personalized seeds.
+    for _ in 0..2 {
+        let taste_revision = taste.try_state(&auth.user.id).await
+            .map_err(|_| ServerError::ServiceUnavailable("Taste policy is unavailable".into()))?.revision;
+        let key = PersonalizedCacheKey { user_id: auth.user.id.clone(), taste_revision };
+        let response = state.personalized_discovery_cache()
+            .get_or_compute(key, || compute_personalized_discovery(&state, &auth.user, pool)).await?;
+        assert_allowed()?;
+        if taste.try_state(&auth.user.id).await
+            .map_err(|_| ServerError::ServiceUnavailable("Taste policy is unavailable".into()))?.revision == taste_revision {
+            return Ok((*response).clone().into_response());
+        }
+    }
+    Err(ServerError::ServiceUnavailable("Taste preferences changed during discovery; retry.".into()))
 
-    let response = state
-        .personalized_discovery_cache()
-        .get_or_compute(key, || compute_personalized_discovery(&state, &auth.user, pool))
-        .await?;
-    assert_allowed()?;
-    Ok((*response).clone().into_response())
 }
 
 async fn compute_personalized_discovery(

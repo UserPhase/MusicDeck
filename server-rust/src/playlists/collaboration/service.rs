@@ -473,9 +473,10 @@ impl PlaylistCollaborationService {
         user: &SessionUser,
         include_trash: bool,
     ) -> Result<PlaylistPermissions, CollaborationError> {
-        let mut conn = self.db.inner().acquire().await?;
-        self.access_on_conn(&mut conn, playlist_id, user, include_trash)
-            .await
+        let mut tx = self.db.inner().begin().await?;
+        let perms = self.access_on_conn(&mut tx, playlist_id, user, include_trash).await?;
+        tx.commit().await?;
+        Ok(perms)
     }
 
     /// Computes [`PlaylistPermissions`] on an existing SQLite connection or transaction.
@@ -517,7 +518,7 @@ impl PlaylistCollaborationService {
         let sharing_mode = PlaylistVisibility::parse_str(&sharing_str);
         let deleted_at: Option<String> = row.try_get("deleted_at")?;
 
-        let is_manager = user.is_admin() || owner_user_id.as_deref() == Some(user.id.as_str());
+        let is_manager = owner_user_id.as_deref() == Some(user.id.as_str());
         if deleted_at.is_some() {
             return Ok(if include_trash && is_manager {
                 PlaylistPermissions {
@@ -1190,8 +1191,7 @@ impl PlaylistCollaborationService {
                 WHERE u.id = playlist_party_requests.requested_by_user_id
                   AND u.disabled = 0
                   AND (
-                    u.role = 'admin'
-                    OR u.id = ?
+                    u.id = ?
                     OR EXISTS (
                       SELECT 1 FROM playlist_permissions perm
                       WHERE perm.playlist_id = ? AND perm.user_id = u.id AND perm.role = 'COLLABORATOR'
@@ -1547,7 +1547,7 @@ impl PlaylistCollaborationService {
               AND u.disabled = 0
               AND p.deleted_at IS NULL
               AND p.sharing_mode = 'COLLABORATIVE'
-              AND (u.role = 'admin' OR p.owner_user_id = u.id);
+              AND p.owner_user_id = u.id;
             ",
         )
         .bind(playlist_id)

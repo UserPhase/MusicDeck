@@ -1,5 +1,7 @@
 import { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useState, useRef } from "react";
 import { startVisualPolling } from "../services/visualActivity";
+import { isFetchTransportError } from "../services/networkResume";
+import { readHomeMetadataCache, writeHomeMetadataCache } from "../services/storage/homeMetadataCache";
 import { playlistTrackSearchText } from "../utils/playlistSearch";
 import { playlistPlaybackContext, playlistSearchTokens, playlistTrackSortLabels as trackSortLabels, playlistViewTracks } from "../utils/playlistPlayback";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -43,6 +45,7 @@ import { useIsOfflineMode } from "../components/OfflineStatusBanner";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
 import { rememberedDownloadOwnerSync } from "../services/storage/offlineIdentity";
 import {
+  forgetCachedPlaylist,
   readCachedPlaylist,
   readCachedPlaylists,
   writeCachedPlaylist,
@@ -92,13 +95,24 @@ function PlaylistDescription({ description, mobile }) {
 }
 
 function Playlist() {
-
-  const { id } = useParams();
-  const mobile = useMobileLayout();
   const auth = useAuth();
   const cacheOwner = auth?.session?.id || auth?.offlineOwner || rememberedDownloadOwnerSync();
+  return <ListenerPlaylist key={cacheOwner || "anonymous"} cacheOwner={cacheOwner} />;
+}
+
+function ListenerPlaylist({ cacheOwner }) {
+  const { id } = useParams();
+  const mobile = useMobileLayout();
   const offlineMode = useIsOfflineMode();
 
+
+  const evictDeniedMetadata = useCallback(() => {
+    forgetCachedPlaylist(cacheOwner, id);
+    const cached = readHomeMetadataCache(cacheOwner);
+    if (cached?.recentPlaylists) {
+      writeHomeMetadataCache(cacheOwner, { recentPlaylists: cached.recentPlaylists.filter(item => String(item.id) !== String(id)) });
+    }
+  }, [cacheOwner, id]);
 
   const [playlist, setPlaylist] =
     useState(null);
@@ -154,7 +168,8 @@ function Playlist() {
     [deferredQuery, trackSort, sortDescending]);
   const searchTokens = useMemo(() => playlistSearchTokens({ query: deferredQuery, locale: playlistLocale }), [deferredQuery]);
   const entries = playlist?.entry ?? EMPTY_TRACKS;
-  const partial = playlist?.window?.nextOffset != null;
+  const nextTrackOffset = playlist?.window?.nextOffset;
+  const partial = nextTrackOffset != null;
   const autoDraining = Boolean(partial && (playlist?.songCount ?? 0) <= EAGER_PLAYLIST_MAX_TRACKS);
   const unavailableCount = Math.max(0, (playlist?.itemIds?.length ?? entries.length) - entries.length);
   const searching = searchTokens.length > 0;
@@ -236,8 +251,10 @@ function Playlist() {
           });
         }
       } catch (failure) {
-        if (active && !polling.signal.aborted && ([403, 404].includes(failure.status) || /permission|access denied/i.test(failure.message))) {
+        if (active && !polling.signal.aborted && ([401, 403, 404].includes(failure.status) || /permission|access denied/i.test(failure.message))) {
           detailRequest.current?.controller.abort();
+          moreRequest.current?.abort();
+          evictDeniedMetadata();
           setLoading(false);
           setError("Playlist access changed. Ask the owner to share it again.");
           setPlaylist(null);
@@ -246,7 +263,7 @@ function Playlist() {
     };
     const stopPolling = startVisualPolling(check, 5000, { immediate: false, refreshOnWindowFocus: true });
     return () => { active = false; controller?.abort(); stopPolling(); };
-  }, [id]);
+  }, [id, evictDeniedMetadata]);
 
   const [
   showMenu,
@@ -376,6 +393,7 @@ function Playlist() {
     } catch (failure) {
       if (controller.signal.aborted) return;
       if ([401, 403, 404].includes(failure.status)) {
+        evictDeniedMetadata();
         setPlaylist(null);
         setError("Playlist access changed. Ask the owner to share it again.");
       } else {
@@ -387,14 +405,16 @@ function Playlist() {
         setLoadingMore(false);
       }
     }
-  }, [id]);
+  }, [id, evictDeniedMetadata]);
 
   const handleTrackRangeChange = useCallback((start, end) => {
-    if (!partial || autoDraining || loadingMore || windowError) return;
-    if (start > 0 && end >= songs.length - 24) {
+    if (nextTrackOffset == null || autoDraining || loadingMore || windowError) return;
+    // Load near the viewport end, also when a short/filtered window fits
+    // entirely on screen (or contains no playable matches).
+    if (end === songs.length || (start > 0 && end >= songs.length - 24)) {
       void loadMoreTracks();
     }
-  }, [autoDraining, loadMoreTracks, loadingMore, partial, songs.length, windowError]);
+  }, [autoDraining, loadMoreTracks, loadingMore, nextTrackOffset, songs.length, windowError]);
 
   useEffect(() => {
     function selectAllSongs(event) {
@@ -442,10 +462,10 @@ function Playlist() {
 
     function buildOfflinePlaylistFallback() {
       const snapshot = offlineDownloadEngine.getSnapshot();
-      const verifiedTracks = (snapshot.tracks || []).filter((manifest) => manifest.status === "verified");
+      const verifiedTracks = (snapshot.tracks || []).filter((manifest) => manifest.owner === cacheOwner && manifest.status === "verified");
       const byId = new Map(verifiedTracks.map((manifest) => [String(manifest.track_id), manifest]));
       const collection = (snapshot.collections || []).find(
-        (item) => item.kind === "playlist" && String(item.id) === String(id),
+        (item) => item.owner === cacheOwner && item.kind === "playlist" && String(item.id) === String(id),
       );
       const cached = readCachedPlaylist(cacheOwner, id);
       if (cached) {
@@ -455,7 +475,7 @@ function Playlist() {
           seenIds.add(trackId);
           const direct = byId.get(trackId);
           const equivalent =
-            !direct && typeof offlineDownloadEngine.findVerifiedDownload === "function"
+            !direct && offlineDownloadEngine.getOwner() === cacheOwner && typeof offlineDownloadEngine.findVerifiedDownload === "function"
               ? offlineDownloadEngine.findVerifiedDownload(track)
               : null;
           const verified = direct || equivalent;
@@ -604,6 +624,7 @@ function Playlist() {
           } catch (failure) {
             if (controller.signal.aborted) return null;
             if ([401, 403, 404].includes(failure.status)) {
+              evictDeniedMetadata();
               setPlaylist(null);
               setError("Playlist access changed. Ask the owner to share it again.");
             } else {
@@ -617,11 +638,22 @@ function Playlist() {
       } catch (err) {
         if (controller.signal.aborted) return;
 
-        const offlinePlaylist = buildOfflinePlaylistFallback();
-        if (offlinePlaylist) {
-          if (!controller.signal.aborted) setPlaylist(offlinePlaylist);
+        // A 401/403/404 is an authoritative denial, not a network outage.
+        // Never resurrect the revoked playlist from the offline metadata cache.
+        if ([401, 403, 404].includes(err.status)) {
+          evictDeniedMetadata();
+          setPlaylist(null);
+          setError("Playlist access changed. Ask the owner to share it again.");
           return;
         }
+        if (offlineMode || navigator.onLine === false || err.offline || err.code === "OFFLINE" || isFetchTransportError(err)) {
+          const offlinePlaylist = buildOfflinePlaylistFallback();
+          if (offlinePlaylist) {
+            if (!controller.signal.aborted) setPlaylist(offlinePlaylist);
+            return;
+          }
+        }
+        setPlaylist(null);
 
         console.error(
           "Could not load playlist:",
@@ -656,7 +688,7 @@ function Playlist() {
       setLoadingMore(false);
       pageGeneration.current = generation + 1;
     };
-  }, [cacheOwner, id, offlineMode, reloadToken]);
+  }, [cacheOwner, id, offlineMode, reloadToken, evictDeniedMetadata]);
 
 
   /*
@@ -1343,13 +1375,6 @@ async function handleRemoveSong(
 
       {!canEditTracks && songs.length > 0 && <p className="playlist-edit-message">Viewer access · You can listen and add tracks to your own queue.</p>}
       {canEditTracks && !canEditEntries && !partial && songs.length > 0 && <p className="playlist-edit-message">Reload to enable batch removal and reordering.</p>}
-      {partial && autoDraining && !windowError && <p className="playlist-edit-message" role="status">Loading more playlist tracks…</p>}
-      {partial && !autoDraining && !windowError && <div className="playlist-edit-message" role="status">
-        <span>Showing {entries.length} of {playlist.songCount} tracks.</span>
-        <button type="button" disabled={loadingMore} onClick={() => { void loadMoreTracks(); }}>
-          {loadingMore ? "Loading…" : "Load more tracks"}
-        </button>
-      </div>}
       {windowError && <div className="playlist-edit-message is-error" role="alert">
         <span>{windowError}</span>
         <button type="button" onClick={() => setReloadToken(value => value + 1)}>Reload playlist</button>
@@ -1368,13 +1393,14 @@ async function handleRemoveSong(
       {mobile && trackTools}
       {mobile && trackMatches}
       <div className="track-list track-list--mobile playlist-track-list" role="grid" aria-label="Playlist tracks" aria-multiselectable="true"
-        aria-rowcount={mobile ? songs.length || undefined : songs.length + 1}>
+        aria-rowcount={mobile ? songs.length || undefined : songs.length + 1}
+        aria-busy={loadingMore || (autoDraining && !windowError) || undefined}>
 
         {!mobile && <TrackListHeader sort={{ field: trackSort, descending: sortDescending, onChange: sortBy }} />}
 
-        {songs.length === 0 ? (
+        {songs.length === 0 && !partial ? (
 
-          !partial && <div className="library-empty">
+          <div className="library-empty">
             {trackQuery ? "No tracks match this search." : unavailableCount > 0
               ? "No tracks are currently playable." : "This playlist doesn't have any songs yet."}
           </div>
@@ -1456,6 +1482,7 @@ async function handleRemoveSong(
 
       </div>
 
+      {(loadingMore || autoDraining) && !windowError && <p className="playlist-edit-message" role="status">Loading...</p>}
       {!partial && <PlaylistRecommendations key={id} playlistId={id} songs={entries} editRevision={playlist.editRevision} disabled={editingBusy || batchBusy}
         onPlaylistChange={(updated) => {
           setPlaylist((current) => current?.id === updated.id ? updated : current);

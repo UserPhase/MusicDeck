@@ -682,6 +682,8 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     userId: null, plays: [], entryId: null,
   });
   const [recentlyPlayed, setRecentlyPlayed] = useState<Song[]>([]);
+  const recentDataOwnerRef = useRef<string | null>(null);
+  const tasteRecentRef = useRef<Song[]>([]);
   const [recentHistoryOwner, setRecentHistoryOwner] = useState<string | null>(null);
   const [likedSongIds, setLikedSongIds] = useState<Set<string>>(() => new Set());
   const [likedTracks, setLikedTracks] = useState<Song[]>([]);
@@ -717,10 +719,11 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
 
   function smartShuffleOptions(): SmartShuffleOptions {
     const now = Date.now();
-    const local = shuffleHistoryRef.current.userId === sessionId ? shuffleHistoryRef.current.plays : [];
+    const taste = tasteProfileStore.getSnapshot();
+    const local = shuffleHistoryRef.current.userId === sessionId ? shuffleHistoryRef.current.plays.filter(play => (!taste.resetBefore || play.playedAt > Date.parse(taste.resetBefore)) && !tasteProfileStore.excludes(play)) : [];
     const localIds = new Set(local.filter((play) => play.playedAt <= now && now - play.playedAt < SMART_SHUFFLE_WINDOW_MS).map((play) => String(play.id)));
-    const remote = (shuffleDataOwnerRef.current.recent === sessionId ? recentlyPlayed : [])
-      .filter((song) => !localIds.has(String(song.id))).map((song): ShufflePlay => ({
+    const remote = (shuffleDataOwnerRef.current.recent === sessionId ? tasteRecentRef.current : [])
+      .filter((song) => !localIds.has(String(song.id)) && (!taste.resetBefore || Date.parse(song.playedAt) > Date.parse(taste.resetBefore)) && !tasteProfileStore.excludes(song)).map((song): ShufflePlay => ({
         id: song.id, artist: song.artist, artistId: song.artistId, playedAt: Date.parse(song.playedAt),
       }));
     return {
@@ -768,7 +771,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     const now = Date.now();
     history.entryId = entry.entryId;
     const taste = tasteProfileStore.getSnapshot();
-    if ((taste.owner === history.userId && taste.privateListening) || tasteProfileStore.excludes(entry.track)) { tasteExcludedEntriesRef.current.add(entry.entryId); return; }
+    if ((taste.owner !== history.userId || taste.privateListening) || tasteProfileStore.excludes(entry.track)) { tasteExcludedEntriesRef.current.add(entry.entryId); return; }
     const recent = history.plays.filter((play) => play.playedAt <= now && now - play.playedAt < SMART_SHUFFLE_WINDOW_MS);
     // Keep the last five actual play events plus the last timestamp per track.
     const seen = new Set([String(entry.track.id)]);
@@ -781,7 +784,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     }
     history.plays = retained.reverse();
     history.plays.push({
-      id: entry.track.id, artist: typeof entry.track.artist === "string" ? entry.track.artist : undefined,
+      id: entry.track.id, title: entry.track.title, artist: typeof entry.track.artist === "string" ? entry.track.artist : undefined,
       artistId: typeof entry.track.artistId === "string" || typeof entry.track.artistId === "number" ? entry.track.artistId : undefined,
       playedAt: now,
     });
@@ -1108,8 +1111,11 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         }
       }
       const history = shuffleHistoryRef.current;
-      history.plays = history.plays.filter(play => (!state.resetBefore || play.playedAt > Date.parse(state.resetBefore)) && !(state.excludedTrackIds ?? []).includes(String(play.id)));
+      history.plays = history.plays.filter(play => (!state.resetBefore || play.playedAt > Date.parse(state.resetBefore)) && !tasteProfileStore.excludes(play));
       if (history.userId === sessionId && sessionId) writeStored(`musicdeck:shuffle-history:v1:${encodeURIComponent(sessionId)}`, JSON.stringify(history.plays), "shuffle listening history");
+      shuffleDataOwnerRef.current.recent = null;
+      tasteRecentRef.current = [];
+      writeCachedRecentlyPlayed(sessionId, [], state.revision);
       feedbackVersionRef.current++;
       window.dispatchEvent(new Event(LISTENING_ACTIVITY_CHANGED_EVENT));
     };
@@ -1147,7 +1153,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         if (isActive) { const entry = currentEntryOf(stateRef.current); if (entry) tasteExcludedEntriesRef.current.add(entry.entryId); }
         if (history.userId === sessionId) writeStored(`musicdeck:shuffle-history:v1:${encodeURIComponent(sessionId)}`, JSON.stringify(history.plays), "shuffle listening history");
       },
-      getTasteContext: (song: Song) => ({ privateListening: tasteProfileStore.getSnapshot().owner === sessionId && tasteProfileStore.getSnapshot().privateListening,
+      getTasteContext: (song: Song) => ({ privateListening: (tasteProfileStore.getSnapshot().owner !== sessionId || tasteProfileStore.getSnapshot().privateListening),
         excludeFromTaste: tasteProfileStore.excludes(song), playlistId: typeof song.tastePlaylistId === "string" ? song.tastePlaylistId : null }),
     }) as ListeningTracker;
     listeningSessionRef.current = tracker;
@@ -1365,7 +1371,9 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     const version = endlessVersionRef.current;
     const previous = refillAttemptRef.current;
     if (previous?.generation === state.generation && previous.entryId === entry.entryId && previous.version === version) return previous;
-    const isCurrent = () => mountedRef.current && endlessRef.current && endlessVersionRef.current === version &&
+    const eligible = () => tasteProfileStore.getSnapshot().owner === sessionId && !tasteProfileStore.getSnapshot().privateListening &&
+      !tasteExcludedEntriesRef.current.has(entry.entryId) && !tasteProfileStore.excludes(entry.track);
+    const isCurrent = () => eligible() && mountedRef.current && endlessRef.current && endlessVersionRef.current === version &&
       stateRef.current.generation === state.generation && currentEntryOf(stateRef.current)?.entryId === entry.entryId;
     const refillCapacity = (current: QueueState<Song>, scheduled: readonly Song[] = []) => {
       const queued = new Set(current.entries.map(({ track }) => String(track.id)));
@@ -1396,6 +1404,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       claimedAtEnd: false, pending: Promise.resolve<Song[]>([]) };
     refillAttemptRef.current = attempt;
     attempt.pending = (async () => {
+      if (!isCurrent()) return [];
       let recommendations: Song[] = [];
       if (canRecommend()) {
         const limit = refillCapacity(state).needed + 5;
@@ -1419,7 +1428,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       return isCurrent() ? select(library, true, recommendations) : [];
     })().catch(() => []);
     return attempt;
-  }, [features.autoplayRecommendations]);
+  }, [features.autoplayRecommendations, sessionId]);
 
   const continueAfterQueueEnd = useCallback(async (signal?: AbortSignal, manual = false) => {
     const state = stateRef.current;
@@ -1463,7 +1472,9 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       else stopAtQueueEnd();
     };
     const playlistLoopActive = () => Boolean(playlistId && playlistId === loopPlaylistRef.current);
-    if ((!endlessRef.current && !playlistLoopActive()) || !entry || (state.repeatAll && !playlistId)) {
+    const allowExtension = () => Boolean(entry && tasteProfileStore.getSnapshot().owner === sessionId && !tasteProfileStore.getSnapshot().privateListening &&
+      !tasteExcludedEntriesRef.current.has(entry.entryId) && !tasteProfileStore.excludes(entry.track));
+    if ((!endlessRef.current && !playlistLoopActive()) || !entry || (state.repeatAll && !playlistId) || (!playlistId && !allowExtension())) {
       finishNormally();
       return;
     }
@@ -1503,7 +1514,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       if (stateRef.current.repeatAll && !playlistId) { advance(finishNormally); return; }
       if (!playlistLoopActive() && (!endlessRef.current || version !== endlessVersionRef.current)) { advance(finishNormally); return; }
       if (upcomingEntryOf(stateRef.current)) { advance(() => storeRef.current.playNext()); return; }
-      if (!tracks.length) { advance(finishNormally); return; }
+      if (!tracks.length || (!playlistId && !allowExtension())) { advance(finishNormally); return; }
       advance(() => {
         if (playlistId) storeRef.current.setQueue(tracks, 0, { shuffleOrder });
         else {
@@ -1516,7 +1527,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     } finally {
       if (queueEndPendingRef.current === continuation) queueEndPendingRef.current = null;
     }
-  }, [prepareEndlessRefill, preparePlaylistPass, stopAtQueueEnd]);
+  }, [prepareEndlessRefill, preparePlaylistPass, stopAtQueueEnd, sessionId]);
 
   useEffect(() => {
     if (!engine) return undefined;
@@ -2462,6 +2473,9 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     setLikedSongIds(new Set());
     setLikedTracks([]);
     setRecentlyPlayed([]);
+    recentDataOwnerRef.current = null;
+    tasteRecentRef.current = [];
+    shuffleDataOwnerRef.current.recent = null;
     setRecentHistoryOwner(null);
     setPlaybackContext(null);
     setPlaybackUnavailable(false);
@@ -2484,6 +2498,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
         }
         const cachedRecent = readCachedRecentlyPlayed(localQueueOwner);
         if (cachedRecent.length) {
+          recentDataOwnerRef.current = localQueueOwner;
           setRecentlyPlayed(normalizeRecentlyPlayed(cachedRecent as Song[]));
           setRecentHistoryOwner(localQueueOwner);
         }
@@ -2520,18 +2535,36 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
 
     const cachedRecent = features.listeningEvents ? readCachedRecentlyPlayed(sessionId) : [];
     if (cachedRecent.length) {
-      shuffleDataOwnerRef.current.recent = sessionId;
+      recentDataOwnerRef.current = sessionId;
       setRecentlyPlayed(normalizeRecentlyPlayed(cachedRecent as Song[]));
       setRecentHistoryOwner(sessionId);
+    }
+    const cachedTasteRecent = features.listeningEvents
+      ? readCachedRecentlyPlayed(sessionId, tasteProfileStore.getSnapshot().revision) : [];
+    if (cachedTasteRecent.length) {
+      shuffleDataOwnerRef.current.recent = sessionId;
+      tasteRecentRef.current = normalizeRecentlyPlayed(cachedTasteRecent as Song[]);
     }
 
     async function loadRecentlyPlayed() {
       const requestId = ++recentRequest;
-      try {
-        const recent = await getRecentlyPlayed({ tasteOnly: true });
-        if (!cancelled && requestId === recentRequest) {
+      const revision = tasteProfileStore.getSnapshot().revision;
+      // Ordinary history includes private listens. Taste is a separate, revision-bound
+      // feed, fetched in parallel so the ordinary history shelf never waits on it.
+      const ordinaryRequest = getRecentlyPlayed();
+      const tasteRequest = getRecentlyPlayed({ tasteOnly: true }).then(recent => {
+        if (!cancelled && requestId === recentRequest && revision === tasteProfileStore.getSnapshot().revision) {
           const normalized = normalizeRecentlyPlayed(recent);
           shuffleDataOwnerRef.current.recent = sessionId;
+          tasteRecentRef.current = normalized;
+          writeCachedRecentlyPlayed(sessionId, normalized, revision);
+        }
+      }).catch(() => undefined);
+      try {
+        const recent = await ordinaryRequest;
+        if (!cancelled && requestId === recentRequest) {
+          const normalized = normalizeRecentlyPlayed(recent);
+          recentDataOwnerRef.current = sessionId;
           setRecentlyPlayed(normalized);
           writeCachedRecentlyPlayed(sessionId, normalized);
         }
@@ -2539,6 +2572,7 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
       finally {
         if (!cancelled && requestId === recentRequest) setRecentHistoryOwner(sessionId);
       }
+      await tasteRequest;
     }
 
     void loadLikedSongs();
@@ -3694,10 +3728,10 @@ export function PlayerProvider({ children }: { children?: ReactNode }) {
     isSeekable: remotePlayer || accountQueue ? undefined : engine?.isSeekable?.(),
     queue: liveTracks ?? accountTracks ?? (remotePlayer ? [] : queue),
     queueIndex: liveQueueState?.index ?? (accountQueue ? accountIndex : remotePlayer ? -1 : currentIndex),
-    recentlyPlayed: isAuthenticated && shuffleDataOwnerRef.current.recent !== sessionId ? [] : recentlyPlayed,
+    recentlyPlayed: recentDataOwnerRef.current !== (isAuthenticated ? sessionId : localQueueOwner) ? [] : recentlyPlayed,
     recentHistoryLoading: Boolean(isAuthenticated && features.listeningEvents && sessionId !== recentHistoryOwner),
     // QueueSidebar calls this play history; it is the same recently-played list.
-    playHistory: recentlyPlayed,
+    playHistory: recentDataOwnerRef.current !== (isAuthenticated ? sessionId : localQueueOwner) ? [] : recentlyPlayed,
     likedSongIds,
     likedTrackIndex,
     isTrackLiked,

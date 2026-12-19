@@ -213,11 +213,16 @@ impl DataExportService {
                 FROM playlists p
                 LEFT JOIN playlist_items i ON i.playlist_id = p.id
                 WHERE p.deleted_at IS NULL
-                  AND (p.owner_user_id = ? OR p.owner_user_id IS NULL)
+                  AND (p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
+                    OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
+                      SELECT 1 FROM playlist_permissions perm WHERE perm.playlist_id = p.id
+                        AND perm.user_id = ? AND perm.role IN ('VIEWER', 'COLLABORATOR')
+                    )))
                 GROUP BY p.id
                 ORDER BY p.name, p.id
                 ",
             )
+            .bind(user_id)
             .bind(user_id)
             .fetch_all(pool.inner())
             .await
@@ -346,16 +351,22 @@ impl DataExportService {
             .as_ref()
             .ok_or_else(|| ExportNotFoundError(String::from("Playlist not found.")))?;
 
+        let mut tx = pool.inner().begin().await.map_err(|_| ExportNotFoundError("Playlist not found.".into()))?;
         let pl_row = sqlx::query(
             r"
-            SELECT id, name, description FROM playlists
-            WHERE id = ? AND deleted_at IS NULL
-              AND (owner_user_id = ? OR owner_user_id IS NULL)
+            SELECT p.id, p.name, p.description FROM playlists p
+            WHERE p.id = ? AND p.deleted_at IS NULL
+              AND (p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
+                OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
+                  SELECT 1 FROM playlist_permissions perm WHERE perm.playlist_id = p.id
+                    AND perm.user_id = ? AND perm.role IN ('VIEWER', 'COLLABORATOR')
+                )))
             ",
         )
         .bind(playlist_id)
         .bind(user_id)
-        .fetch_optional(pool.inner())
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
         .await
         .ok()
         .flatten()
@@ -373,9 +384,10 @@ impl DataExportService {
             ",
         )
         .bind(playlist_id)
-        .fetch_all(pool.inner())
+        .fetch_all(&mut *tx)
         .await
-        .unwrap_or_default();
+        .map_err(|_| ExportNotFoundError("Playlist not found.".into()))?;
+        tx.commit().await.map_err(|_| ExportNotFoundError("Playlist not found.".into()))?;
 
         let mut out = String::new();
         match format {

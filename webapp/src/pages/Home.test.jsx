@@ -1,5 +1,5 @@
 import { adjacentLayoutElement, closestLayoutElement, directLayoutChildren, queryLayoutElement, queryLayoutElements } from "../test-utils/domLayout";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import Home from "./Home";
@@ -13,6 +13,10 @@ import { toUnifiedTrack } from "../types/track";
 import { addSongToPlaylist, editPlaylistTracks, getPlaylist, getPlaylists, getRecentlyPlayedPlaylists } from "../api/playlists";
 import { offlineDownloadEngine } from "../services/storage/OfflineDownloadEngine";
 import { writeHomeMetadataCache } from "../services/storage/homeMetadataCache";
+import { useShelfTasteRevision } from "../hooks/useShelfTasteRevision";
+import { setHomeFormatBadges } from "../hooks/useHomeFormatBadges";
+
+jest.mock("../hooks/useShelfTasteRevision", () => ({ useShelfTasteRevision: jest.fn(() => null) }));
 
 jest.mock("../api/musicdeck", () => ({
   getAlbum: jest.fn(),
@@ -51,6 +55,7 @@ const song = { id: "track-1", title: "Digital Love", artist: "Daft Punk", artist
 const artist = { id: "artist-1", name: "Daft Punk", coverArt: "artist-art", playCount: 0 };
 
 beforeEach(() => {
+  useShelfTasteRevision.mockReturnValue(null);
   artistOverviewQueryClient.clear();
   localStorage.clear();
   getMediaCheckpoints.mockResolvedValue({ items: [] });
@@ -132,12 +137,12 @@ test("shows played playlists in server order on mobile Jump Back In", async () =
 
   const shelf = await screen.findByRole("region", { name: "Jump Back In" });
   await within(shelf).findByRole("link", { name: "Night Drive" });
-  const links = within(shelf).getAllByRole("link").filter(link => !link.getAttribute("aria-label")?.startsWith("Open "));
+  const links = within(shelf).getAllByRole("link").filter(link => link.classList.contains("jump-back-in-link"));
   expect(links[0]).toHaveAccessibleName("Night Drive");
   expect(links[1]).toHaveAccessibleName("Slow Mornings");
   expect(links[2]).toHaveAccessibleName("Road Trip");
   expect(links.map((link) => link.getAttribute("href"))).toEqual(["/playlist/regular-1", "/smart-playlist/smart-1", "/playlist/regular-2"]);
-  expect(within(within(shelf).getByRole("link", { name: "Open Night Drive" })).getByAltText("Night Drive cover")).toHaveAttribute("src", "/api/artwork/cover-1");
+  expect(within(within(shelf).getByRole("link", { name: "Night Drive" })).getByAltText("Night Drive cover")).toHaveAttribute("src", "/api/artwork/cover-1");
   expect(adjacentLayoutElement(shelf, "next")).toHaveAttribute("aria-label", "Track discovery");
 });
 
@@ -198,7 +203,11 @@ test("shows three tracks with covers and compact metadata in each mobile song li
   expect(within(recentList).getAllByRole("row")).toHaveLength(6);
   expect(queryLayoutElement(recentList, ".track-number-text")).toBeInTheDocument();
   expect(queryLayoutElement(recentList, ".track-duration")).toHaveTextContent("4:01");
+  expect(queryLayoutElement(recentList, ".audio-quality-badge")).toBeNull();
+  act(() => setHomeFormatBadges(true));
   expect(queryLayoutElement(recentList, ".audio-quality-badge")).toHaveTextContent("FLAC");
+  act(() => setHomeFormatBadges(false));
+  expect(queryLayoutElement(recentList, ".audio-quality-badge")).toBeNull();
 });
 
 test("opens artists using the same linked portrait card as Explore", async () => {
@@ -329,16 +338,22 @@ test("prioritizes unfinished collections, resumes exactly, and allows an explici
   const resume = await within(section).findByRole("button", { name: "Resume Discovery" });
   expect(within(section).getByRole("img", { name: "42% complete" })).toBeInTheDocument();
   expect(queryLayoutElement(section, ".home-track-list")).toHaveClass("home-continue-grid");
-  expect(Array.from(queryLayoutElements(section, ".track-title")).map((title) => title.textContent)).toEqual(history.slice(0, 5).map((track) => track.title));
-  expect(queryLayoutElements(section, ".track-cover-art")).toHaveLength(5);
+  expect(Array.from(queryLayoutElements(section, ".track-title")).map((title) => title.textContent)).toEqual(history.slice(0, 6).map((track) => track.title));
+  expect(queryLayoutElements(section, ".track-cover-art")).toHaveLength(6);
+  expect(within(section).queryByText(/Track 1 of 1/)).not.toBeInTheDocument();
+  expect(within(section).queryByText("Play again")).not.toBeInTheDocument();
   expect(queryLayoutElements(section, ".track-number-text")).toHaveLength(0);
   expect(getMediaCheckpoints).toHaveBeenCalledTimes(1);
   expect(getAlbum).not.toHaveBeenCalled();
   expect(resumeMedia).not.toHaveBeenCalled();
   fireEvent.click(resume);
   await waitFor(() => expect(resumeMedia).toHaveBeenCalledWith([song], 0, expect.objectContaining({ type: "album", id: album.id }), 102.125));
-  await waitFor(() => expect(within(section).getByRole("button", { name: "Play Discovery" })).toBeEnabled());
-  fireEvent.click(within(section).getByRole("button", { name: "Play Discovery" }));
+  const options = within(section).getByRole("button", { name: "More options for Discovery" });
+  await waitFor(() => expect(options).toBeEnabled());
+  fireEvent.click(options);
+  const menu = screen.getByRole("menu", { name: "Options for Discovery" });
+  expect(menu).toHaveTextContent("Track 1 of 1");
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Play again" }));
   await waitFor(() => expect(playQueue).toHaveBeenCalledWith([song], 0, expect.objectContaining({ type: "album", id: album.id })));
 });
 
@@ -371,6 +386,25 @@ test("refuses to resume the wrong duplicate occurrence when the bookmarked item 
   expect(await within(shelf).findByRole("alert")).toHaveTextContent("bookmarked track is no longer in this collection");
   expect(resumeMedia).not.toHaveBeenCalled();
   expect(playQueue).not.toHaveBeenCalled();
+});
+
+test("mobile collection tile navigates separately from playback, and replay is available through the options sheet", async () => {
+  renderHome({ mobile: true, checkpoints: [{ type: "album", mediaId: album.id, title: album.name,
+    trackId: song.id, trackIndex: 0, trackCount: 1, positionSeconds: 30, progress: .2, capturedAt: 1 }] });
+  const shelf = screen.getByRole("region", { name: "Jump Back In" });
+  const link = await within(shelf).findByRole("link", { name: "Discovery" });
+  expect(link).toHaveAttribute("href", `/album/${album.id}`);
+  fireEvent.click(link);
+  expect(getAlbum).not.toHaveBeenCalled();
+  expect(resumeMedia).not.toHaveBeenCalled();
+  expect(playQueue).not.toHaveBeenCalled();
+  const options = within(shelf).getByRole("button", { name: "More options for Discovery" });
+  fireEvent.click(options);
+  const menu = screen.getByRole("menu", { name: "Options for Discovery" });
+  expect(menu).toHaveTextContent("Track 1 of 1");
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Play again" }));
+  await waitFor(() => expect(playQueue).toHaveBeenCalledWith([song], 0, expect.objectContaining({ type: "album", id: album.id })));
+  expect(resumeMedia).not.toHaveBeenCalled();
 });
 
 test("changing accounts aborts an in-flight Jump Back In action and never plays the old account's collection", async () => {
@@ -407,25 +441,37 @@ test("shows and resumes the currently paused album immediately without loading o
   usePlayer.mockReturnValue({ ...usePlayer(), playbackContext: { type: "album", id: album.id, name: album.name }, isPlaying: false });
   view.rerender(<MemoryRouter><Home /></MemoryRouter>);
   const shelf = screen.getByRole("region", { name: "Jump Back In" });
-  expect(within(shelf).getByText("Paused")).toBeInTheDocument();
+  expect(within(shelf).getByRole("link", { name: "Discovery" })).toHaveAttribute("title", "Discovery · Album · Paused");
+  expect(within(shelf).queryByText("Paused")).not.toBeInTheDocument();
   fireEvent.click(within(shelf).getByRole("button", { name: "Resume Discovery" }));
   expect(togglePlay).toHaveBeenCalledTimes(1);
   expect(getAlbum).not.toHaveBeenCalled();
   expect(playQueue).not.toHaveBeenCalled();
   expect(resumeMedia).not.toHaveBeenCalled();
+  usePlayer.mockReturnValue({ ...usePlayer(), isPlaying: true });
+  view.rerender(<MemoryRouter><Home /></MemoryRouter>);
+  fireEvent.click(within(shelf).getByRole("button", { name: "Pause Discovery" }));
+  expect(togglePlay).toHaveBeenCalledTimes(2);
+  expect(getAlbum).not.toHaveBeenCalled();
   await waitForHome();
 });
 
 test("cached recent playlists render immediately, with overflow accessible rather than discarded", async () => {
-  const playlists = Array.from({ length: 8 }, (_, index) => ({ id: `p-${index}`, name: `Played ${index}` }));
+  const playlists = Array.from({ length: 10 }, (_, index) => ({ id: `p-${index}`, name: `Played ${index}` }));
   writeHomeMetadataCache("sam", { recentPlaylists: playlists });
   renderHome({ recentlyPlayed: [], recentPlaylists: playlists });
   const shelf = screen.getByRole("region", { name: "Jump Back In" });
   expect(within(shelf).getByRole("link", { name: "Played 0", exact: true })).toBeInTheDocument();
-  expect(within(shelf).getAllByRole("button", { name: /^Play Played / })).toHaveLength(6);
-  const overflow = within(shelf).getByText("More recently played playlists");
+  expect(within(shelf).getAllByRole("button", { name: /^Play Played / })).toHaveLength(8);
+  expect(within(shelf).queryByText("More recently played playlists")).not.toBeInTheDocument();
+  expect(within(shelf).queryByRole("link", { name: "Played 9", exact: true })).not.toBeInTheDocument();
+  const overflow = within(shelf).getByRole("button", { name: "See all" });
+  expect(overflow).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(overflow);
-  expect(within(shelf).getByRole("link", { name: "Played 7", exact: true })).toBeInTheDocument();
+  expect(within(shelf).getByRole("link", { name: "Played 9", exact: true })).toBeInTheDocument();
+  expect(within(shelf).getAllByRole("button", { name: /^Play Played / })).toHaveLength(10);
+  fireEvent.click(within(shelf).getByRole("button", { name: "Show less" }));
+  expect(within(shelf).queryByRole("link", { name: "Played 9" })).not.toBeInTheDocument();
   expect(getPlaylist).not.toHaveBeenCalled();
   await waitForHome();
 });
@@ -504,6 +550,42 @@ test("splits combined discover and forgotten-favorites recommendation sections c
   expect(getRecommendations).toHaveBeenCalledWith(["discover", "forgotten-favorites"], 14);
 });
 
+test("Home replaces older taste-revision recommendations without requesting collections or refreshing local catalog", async () => {
+  useShelfTasteRevision.mockReturnValue(3);
+  const { rerender } = renderHome({ recommendations: [{ ...song, title: "Older taste recommendation" }] });
+  const shelf = screen.getByRole("region", { name: "Discover Tracks" });
+  expect(await within(shelf).findByText("Older taste recommendation")).toBeInTheDocument();
+  getRecommendations.mockResolvedValue({ sections: [{ id: "discover", items: [{ ...song, title: "New taste recommendation" }] }] });
+  useShelfTasteRevision.mockReturnValue(4);
+  rerender(<MemoryRouter><Home /></MemoryRouter>);
+  expect(await within(shelf).findByText("New taste recommendation")).toBeInTheDocument();
+  expect(within(shelf).queryByText("Older taste recommendation")).not.toBeInTheDocument();
+  expect(getRecommendations).toHaveBeenCalledTimes(2);
+  expect(getAlbums).toHaveBeenCalledTimes(1);
+  expect(getArtists).toHaveBeenCalledTimes(1);
+  expect(getAlbum).not.toHaveBeenCalled();
+  expect(getPlaylist).not.toHaveBeenCalled();
+  expect(playQueue).not.toHaveBeenCalled();
+});
+
+test("Jump Back In retains cached history while checkpoint and playlist requests fail and can retry", async () => {
+  const cached = { id: "cached-playlist", name: "Cached playlist" };
+  writeHomeMetadataCache("sam", { recentPlaylists: [cached] });
+  getMediaCheckpoints.mockRejectedValueOnce(new Error("Progress temporarily unavailable"));
+  getRecentlyPlayedPlaylists.mockRejectedValueOnce(new Error("503"));
+  renderHome({ recentlyPlayed: [], recentPlaylists: [cached] });
+  const shelf = screen.getByRole("region", { name: "Jump Back In" });
+  expect(within(shelf).getByRole("link", { name: "Cached playlist" })).toBeInTheDocument();
+  expect(await within(shelf).findByText("Progress temporarily unavailable")).toBeInTheDocument();
+  expect(await within(shelf).findByText("Could not load recently played playlists.")).toBeInTheDocument();
+  fireEvent.click(within(shelf).getByRole("button", { name: "Retry listening progress" }));
+  fireEvent.click(within(shelf).getByRole("button", { name: "Retry playlists" }));
+  await waitFor(() => expect(within(shelf).queryByRole("button", { name: "Retry playlists" })).not.toBeInTheDocument());
+  expect(within(shelf).getByRole("link", { name: "Cached playlist" })).toBeInTheDocument();
+  expect(getPlaylist).not.toHaveBeenCalled();
+  expect(getAlbum).not.toHaveBeenCalled();
+});
+
 test("seeds online Home shelves immediately from homeMetadataCache and revalidates in the background", async () => {
   const cachedSong = { ...song, id: "cached-disc", title: "Cached Discovery" };
   const freshSong = { ...song, id: "fresh-disc", title: "Fresh Discovery" };
@@ -560,6 +642,7 @@ test("renders offline Home with non-blocking indicator, top Downloaded shelf, ca
     recentAlbums: [downloadedAlbum, unDownloadedAlbum],
     recentTracks: [downloadedSong, unDownloadedSong],
     discoverArtists: [artist],
+    recentPlaylists: [{ id: "old-playlist", name: "Offline cached playlist", songCount: 2 }],
   });
 
   const savedManifest = {
@@ -624,6 +707,11 @@ test("renders offline Home with non-blocking indicator, top Downloaded shelf, ca
     expect(downloadedShelf.compareDocumentPosition(continueShelf) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(downloadedShelf).getByText("Offline Ready")).toBeInTheDocument();
     expect(within(downloadedShelf).getByText("Digital Love")).toBeInTheDocument();
+    expect(within(continueShelf).queryByRole("link", { name: /Offline cached playlist/ })).not.toBeInTheDocument();
+    fireEvent.click(within(continueShelf).getByRole("button", { name: "See all" }));
+    expect(within(continueShelf).getByRole("link", { name: /Offline cached playlist/ })).toHaveAttribute("href", "/playlist/old-playlist");
+    expect(getRecentlyPlayedPlaylists).not.toHaveBeenCalled();
+    expect(getPlaylist).not.toHaveBeenCalled();
 
     // Play all starts playing verified offline tracks without hitting network APIs.
     fireEvent.click(within(downloadedShelf).getByRole("button", { name: /Play all/i }));

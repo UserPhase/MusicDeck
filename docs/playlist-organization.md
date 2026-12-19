@@ -6,6 +6,17 @@ Playlist deletion moves the MusicDeck record to Trash. Entries, artwork and orga
 
 `server-rust/src/playlists/collaboration.rs` stores forward/inverse commands in SQLite. Reordering records exact occurrence IDs; removal retains only removed rows; batch addition records the new entry IDs. Undo therefore preserves duplicate occurrences and temporarily unavailable entries. Details edits and Trash/restore are reversible too. History retains up to 50 commands per user. The browser stack is session-scoped and clears on account changes or reload; Trash recovery survives app/server restarts.
 
+Listener folders, placements, pins and Trash remain scoped to the signed-in
+account, including when that account has an admin role. Other accounts' private
+playlists are not included in the listening administrator's tree. Administration
+→ Playlists is a separate, paged maintenance surface with owner attribution and
+explicit details/Trash/restore actions. It uses the existing playlist revision
+trigger and recovery window, checks the live admin session/role and both playlist
+revisions, and preserves owner, grants, entries, artwork and placements. The
+maintenance action does not enter the listener's undo history; a conflicting
+administrator change invalidates stale listener undo through the existing
+revision/fingerprint checks.
+
 Every command uses an expected revision and server-owned state fingerprints. SQLite triggers also advance revisions for legacy edit routes and background imports. Undo/redo rejects conflicting changes instead of replacing another tab's edits. Client requests include the expected account identity and abort on account changes. An uncertain network outcome clears affected client history and asks the listener to reload before retrying. Provider synchronization is coalesced, best effort, and does not hold the command response open; shutdown drains active synchronization before closing SQLite.
 
 `webapp/src/hooks/usePlaylistUndo.ts` exposes execute, undo, redo, availability, busy/error state, and history through a shared external store. Existing playlist APIs use the command transport after authentication, so edits from track menus, recommendations and playlist details share one stack. The global toast survives navigation and offers Undo/Redo. Keyboard shortcuts are Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z and Ctrl+Y; text fields and dialogs retain their own editing shortcuts.

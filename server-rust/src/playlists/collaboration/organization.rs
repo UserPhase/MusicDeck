@@ -1056,13 +1056,12 @@ impl PlaylistOrganizationService {
             FROM playlists p
             WHERE deleted_at IS NOT NULL
               AND deleted_at > ?
-              AND (owner_user_id = ? OR ? = 1)
+              AND owner_user_id = ?
             ORDER BY deleted_at DESC, id ASC;
             ",
         )
         .bind(&cutoff_iso)
         .bind(&user.id)
-        .bind(i64::from(user.is_admin()))
         .fetch_all(self.db.inner())
         .await?;
 
@@ -1158,13 +1157,12 @@ impl PlaylistOrganizationService {
             WHERE p.deleted_at IS NULL
               AND (
                 p.owner_user_id = ?
-                OR ? = 1
                 OR p.sharing_mode = 'PUBLIC_SERVER'
                 OR (
                   p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE')
                   AND EXISTS (
                     SELECT 1 FROM playlist_permissions perm
-                    WHERE perm.playlist_id = p.id AND perm.user_id = ?
+                    WHERE perm.playlist_id = p.id AND perm.user_id = ? AND perm.role IN ('VIEWER', 'COLLABORATOR')
                   )
                 )
               )
@@ -1174,7 +1172,6 @@ impl PlaylistOrganizationService {
         .bind(COLLAGE_TILE_COUNT as i64)
         .bind(&user.id)
         .bind(&user.id)
-        .bind(i64::from(user.is_admin()))
         .bind(&user.id)
         .fetch_all(&mut *conn)
         .await?;

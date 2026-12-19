@@ -7,11 +7,23 @@
 | COLLABORATIVE | Read, track edits, management | Read/play | Read/play, add/reorder/remove, party requests | No access |
 | PUBLIC_SERVER | Read, track edits, management | Read/play | Read access only | Read/play |
 
-Server administrators retain the existing maintenance override. Public server
-visibility requires authentication and never grants public write access. Legacy
-ownerless playlists migrate to PUBLIC_SERVER, with management reserved for admins.
-New playlists are PRIVATE. Losing or deleting an owner does not publish a private
-playlist automatically.
+An administrator listening through the ordinary library has the same access
+matrix as any other account. Admin role alone does not grant listener read, track
+edit, sharing, artwork, party host, or folder/Trash access to someone else's
+playlist. Public server visibility requires authentication and never grants
+public write access. Legacy ownerless playlists migrate to PUBLIC_SERVER and are
+read-only on listener surfaces. New playlists are PRIVATE. Losing or deleting an
+owner does not publish a private playlist automatically.
+
+Deliberate server maintenance is isolated in Administration → Playlists and
+`GET /api/v1/admin/playlists`. This bounded, paged list provides owner attribution,
+name/owner search, visibility and active/Trash filtering. The dedicated
+`POST /api/v1/admin/playlists/:playlistId/maintenance` action supports details
+edits, recoverable Trash and restore. Every write checks the current administrator
+session/role and both playlist revisions within its SQLite write transaction;
+reads revalidate the session/role before returning data. Maintenance does not
+impersonate an owner, change sharing/ownership, or enter listener caches or
+the listener undo journal.
 
 Migration 45 adds playlist sharing mode/revision, per-user permissions, item
 `added_by_user_id`, authenticated invitation records, and durable party sessions
@@ -25,9 +37,13 @@ fingerprint checks, so another user's edit cannot be overwritten by stale undo.
 service, all legacy mutation routes, command routes, folder tree, search,
 recommendations, artwork, resume bookmarks, taste context, and exports use current
 visibility and grants. Track edits require collaborator access; metadata, artwork,
-Trash, sharing and invitations require ownership or administrator access. Exports
-use the export subject's accessible playlists without implicitly exporting every
-private playlist to administrators. Export pages recheck access while streaming.
+Trash, sharing and invitations require ownership on ordinary listener routes.
+Dedicated admin maintenance is separately authorized as described above. Playlist
+export summaries and text exports use the export subject's actual owner, named
+grant and public-server access; the text export reads membership and entries in
+one SQLite snapshot. Explicit administrator playlist exports also revalidate the
+admin session, rather than implicitly exporting every private playlist to the
+listening admin.
 The primary collaborative mutation endpoint is
 `PUT /api/v1/playlists/:playlistId/tracks` with `ownerId`, current `revision`, and a
 strict `edit` payload for add, remove, or reorder. The existing delta command

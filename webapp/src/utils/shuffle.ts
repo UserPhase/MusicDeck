@@ -6,6 +6,7 @@ export interface ShuffleTrack {
   readonly artistId?: string | number | null;
 }
 export interface ShufflePlay extends ShuffleTrack {
+  readonly title?: string;
   readonly playedAt: number;
 }
 export interface SmartShuffleOptions {

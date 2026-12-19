@@ -36,6 +36,9 @@
   flex-direction: column;
   align-items: stretch;
   gap: 14px;
+  /* The search hero has no clipped artwork; let its controls' focus rings
+     extend into the surrounding page gutter on both sides. */
+  overflow: visible;
 }
 .search-page-form {
   display: grid;
@@ -252,7 +255,7 @@
 :root[data-layout-shell="mobile"] .home-section { margin-bottom: 28px; }
 :root[data-layout-shell="mobile"] .home-page > .home-track-panel { margin-bottom: 24px; }
 :root[data-layout-shell="mobile"] .home-section-header { align-items: center; margin-bottom: 10px; }
-:root[data-layout-shell="mobile"] .home-section-header .see-all {
+:root[data-layout-shell="mobile"] .home-page :is(.home-section-header, .release-feed-header) .see-all {
   min-height: 44px;
   display: flex;
   align-items: center;

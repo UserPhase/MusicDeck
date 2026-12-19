@@ -16,6 +16,7 @@ import ScrobbleSettingsPanel from "../components/settings/ScrobbleSettingsPanel"
 import DesktopBehaviorSettings from "../components/settings/DesktopBehaviorSettings";
 import { useAuth } from "../context/AuthContext";
 import { useSettingsAutosave } from "../hooks/useSettingsAutosave";
+import { setHomeFormatBadges, useHomeFormatBadges } from "../hooks/useHomeFormatBadges";
 import { isDesktopRuntime } from "../services/desktop/desktopRuntime";
 import { playbackFeatureEnabled } from "../services/playbackFeatures";
 import TasteProfileView from "../views/settings/TasteProfileView";
@@ -72,6 +73,8 @@ function Settings() {
   const [connectionsVisible, setConnectionsVisible] = useState(false);
   const [appearanceNotice, setAppearanceNotice] = useState("");
   const [appearanceSaving, setAppearanceSaving] = useState(false);
+  const homeFormatBadges = useHomeFormatBadges();
+  const [homeFormatBadgesError, setHomeFormatBadgesError] = useState(null);
   const {
     currentSong = null,
     crossfadeDuration: globalCrossfadeDuration = DEFAULT_CROSSFADE_SECONDS,
@@ -708,6 +711,25 @@ function Settings() {
                 Compact
               </button>
             </div>
+          </article>
+
+          <article className="settings-row">
+            <div className="settings-row-copy">
+              <h3>Home Audio Format Badges</h3>
+              <p>Show formats such as FLAC or Opus next to track names on Home on this device.</p>
+              {homeFormatBadgesError && <p className="settings-inline-error" role="alert">{homeFormatBadgesError}</p>}
+            </div>
+            <label className="settings-switch" aria-label="Home Audio Format Badges">
+              <input type="checkbox" checked={homeFormatBadges} onChange={(event) => {
+                try {
+                  setHomeFormatBadges(event.target.checked);
+                  setHomeFormatBadgesError(null);
+                } catch {
+                  setHomeFormatBadgesError("Could not save this device preference. Try again.");
+                }
+              }} />
+              <span aria-hidden="true" />
+            </label>
           </article>
 
           {(layoutPreset === "spotify" || layoutPreset === "apple") && (

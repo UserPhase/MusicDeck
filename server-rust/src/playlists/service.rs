@@ -334,15 +334,17 @@ impl PlaylistService {
         playlist_id: &str,
         user: &SessionUser,
     ) -> Result<PlaylistPermissions, PlaylistError> {
-        let Some(row) = self.fetch_playlist_row(playlist_id).await? else {
+        let mut tx = self.db.inner().begin().await?;
+        let Some(row) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
             return Ok(PlaylistPermissions {
                 can_read: false,
                 can_edit_tracks: false,
                 can_manage: false,
             });
         };
-
-        self.permissions_for_row(&row, user).await
+        let perms = Self::read_permissions(&mut *tx, &row, user).await?;
+        tx.commit().await?;
+        Ok(perms)
     }
 
     async fn permissions_for_row(
@@ -358,25 +360,23 @@ impl PlaylistService {
         row: &RawPlaylistRow,
         user: &SessionUser,
     ) -> Result<PlaylistPermissions, PlaylistError> {
-        if row.owner_user_id.is_none() || row.owner_user_id.as_deref() == Some(user.id.as_str()) || user.is_admin() {
-            return Ok(Self::permissions_for_role(row, user, None));
-        }
-
-        let explicit_role: Option<String> = sqlx::query(
-            "SELECT role FROM playlist_permissions WHERE playlist_id = ? AND user_id = ?;",
+        let active = sqlx::query(
+            "SELECT (SELECT role FROM playlist_permissions WHERE playlist_id = ? AND user_id = users.id) AS role FROM users WHERE id = ? AND disabled = 0;",
         )
         .bind(&row.id)
         .bind(&user.id)
         .fetch_optional(executor)
-        .await?
-        .and_then(|r| r.try_get("role").ok());
-
+        .await?;
+        let Some(active) = active else {
+            return Ok(PlaylistPermissions { can_read: false, can_edit_tracks: false, can_manage: false });
+        };
+        let explicit_role: Option<String> = active.try_get("role")?;
         Ok(Self::permissions_for_role(row, user, explicit_role.as_deref()))
     }
 
     fn permissions_for_role(row: &RawPlaylistRow, user: &SessionUser, role: Option<&str>) -> PlaylistPermissions {
-        let can_manage = row.owner_user_id.as_deref() == Some(user.id.as_str()) || user.is_admin();
-        if can_manage || row.owner_user_id.is_none() {
+        let can_manage = row.owner_user_id.as_deref() == Some(user.id.as_str());
+        if can_manage {
             return PlaylistPermissions { can_read: true, can_edit_tracks: true, can_manage };
         }
         let is_collaborator = role == Some("COLLABORATOR");
@@ -414,7 +414,7 @@ impl PlaylistService {
             LEFT JOIN playlist_permissions membership ON membership.playlist_id = p.id AND membership.user_id = ?
             LEFT JOIN playlist_artwork cover ON cover.playlist_id = p.id
             WHERE p.deleted_at IS NULL AND (
-                ? OR p.owner_user_id IS NULL OR p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
+                p.owner_user_id = ? OR p.sharing_mode = 'PUBLIC_SERVER'
                 OR (p.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND membership.role IN ('VIEWER', 'COLLABORATOR'))
             )
             ORDER BY p.created_at ASC;
@@ -422,7 +422,6 @@ impl PlaylistService {
         )
         .bind(COLLAGE_TILE_COUNT as i64)
         .bind(&user.id)
-        .bind(user.is_admin())
         .bind(&user.id)
         .fetch_all(self.db.inner())
         .await?;
@@ -455,8 +454,14 @@ impl PlaylistService {
             r"
             WITH recent AS (
                 SELECT context_playlist_id, MAX(julianday(created_at)) AS last_played
-                FROM taste_listening_events
-                WHERE user_id = ? AND created_at >= ? AND counted = 1 AND context_playlist_id IS NOT NULL
+                FROM listening_events
+                WHERE user_id = ?1 AND created_at >= ?2 AND counted = 1 AND context_playlist_id IS NOT NULL
+                  AND (EXISTS (SELECT 1 FROM playlists visible WHERE visible.id = context_playlist_id
+                      AND visible.deleted_at IS NULL AND (visible.owner_user_id = ?1 OR visible.sharing_mode = 'PUBLIC_SERVER'
+                          OR (visible.sharing_mode IN ('SHARED_READ', 'COLLABORATIVE') AND EXISTS (
+                              SELECT 1 FROM playlist_permissions a WHERE a.playlist_id = visible.id
+                                AND a.user_id = ?1 AND a.role IN ('VIEWER', 'COLLABORATOR')))))
+                      OR EXISTS (SELECT 1 FROM smart_playlists own WHERE own.id = context_playlist_id AND own.user_id = ?1))
                 GROUP BY context_playlist_id
                 ORDER BY last_played DESC, context_playlist_id
                 LIMIT 50
@@ -472,23 +477,21 @@ impl PlaylistService {
                 CASE WHEN p.id IS NOT NULL AND cover.updated_at IS NULL THEN (
                     SELECT json_group_array(leading.ref) FROM (
                         SELECT COALESCE(library_track_id, connection_id || ':' || provider_track_id) AS ref
-                        FROM playlist_items WHERE playlist_id = p.id ORDER BY position, id LIMIT ?
+                        FROM playlist_items WHERE playlist_id = p.id ORDER BY position, id LIMIT ?3
                     ) AS leading
                 ) END AS artwork_refs,
                 sp.name AS smart_name
             FROM recent r
             LEFT JOIN playlists p ON p.id = r.context_playlist_id AND p.deleted_at IS NULL
-            LEFT JOIN playlist_permissions membership ON membership.playlist_id = p.id AND membership.user_id = ?
+            LEFT JOIN playlist_permissions membership ON membership.playlist_id = p.id AND membership.user_id = ?1
             LEFT JOIN playlist_artwork cover ON cover.playlist_id = p.id
-            LEFT JOIN smart_playlists sp ON sp.id = r.context_playlist_id AND sp.user_id = ?
+            LEFT JOIN smart_playlists sp ON sp.id = r.context_playlist_id AND sp.user_id = ?1
             ORDER BY r.last_played DESC, r.context_playlist_id;
             ",
         )
         .bind(&user.id)
         .bind(crate::services::recently_played::listening_window_start_iso())
         .bind(COLLAGE_TILE_COUNT as i64)
-        .bind(&user.id)
-        .bind(&user.id)
         .fetch_all(self.db.inner())
         .await?;
 
@@ -504,8 +507,7 @@ impl PlaylistService {
                     .map(PlaylistVisibility::parse_str)
                     .unwrap_or(PlaylistVisibility::Private);
                 let role: Option<String> = raw.try_get("viewer_role")?;
-                let can_read = user.is_admin()
-                    || owner_user_id.as_deref().is_none_or(|o| o == user.id)
+                let can_read = owner_user_id.as_deref() == Some(user.id.as_str())
                     || sharing_mode == PlaylistVisibility::PublicServer
                     || (matches!(
                         sharing_mode,
@@ -629,6 +631,21 @@ impl PlaylistService {
         let tracks = self.hydrate_items(items, sources).await;
         let hydration = hydration_started.elapsed();
 
+        // Provider I/O may outlive a sharing change or account disable. Do not
+        // return tracks from a snapshot whose access has since been revoked.
+        let mut check = self.db.inner().begin().await?;
+        let Some(current) = Self::read_playlist_row(&mut *check, playlist_id).await? else {
+            return Ok(None);
+        };
+        let current_perms = Self::read_permissions(&mut *check, &current, user).await?;
+        if !current_perms.can_read {
+            return Ok(None);
+        }
+        if (row.edit_revision, row.sharing_revision) != (current.edit_revision, current.sharing_revision) {
+            return Err(PlaylistError::Conflict("The playlist changed while loading its tracks.".into()));
+        }
+        check.commit().await?;
+
         Ok(Some((
             Self::make_record(
                 row,
@@ -636,7 +653,7 @@ impl PlaylistService {
                 total,
                 Some(tracks),
                 Some(item_ids),
-                Some(perms),
+                Some(current_perms),
             ),
             PlaylistReadTiming {
                 database,
@@ -744,15 +761,23 @@ impl PlaylistService {
         };
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-        sqlx::query(
-            "UPDATE playlists SET name = ?, description = ?, updated_at = ? WHERE id = ?;",
+        let changed = sqlx::query(
+            "UPDATE playlists SET name = ?, description = ?, updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL AND owner_user_id = ?
+               AND edit_revision = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled = 0);",
         )
         .bind(next_name)
         .bind(next_desc)
         .bind(&now_iso)
         .bind(playlist_id)
+        .bind(&user.id)
+        .bind(existing.edit_revision)
+        .bind(&user.id)
         .execute(self.db.inner())
         .await?;
+        if changed.rows_affected() == 0 {
+            return Err(PlaylistError::Conflict("The playlist changed while editing its details.".into()));
+        }
 
         self.get_summary(playlist_id, user).await
     }
@@ -771,8 +796,11 @@ impl PlaylistService {
             return Err(PlaylistError::AccessDenied);
         }
 
-        let res = sqlx::query("DELETE FROM playlists WHERE id = ?;")
+        let res = sqlx::query("DELETE FROM playlists WHERE id = ? AND deleted_at IS NULL AND owner_user_id = ?
+            AND EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled = 0);")
             .bind(playlist_id)
+            .bind(&user.id)
+            .bind(&user.id)
             .execute(self.db.inner())
             .await?;
         Ok(res.rows_affected() > 0)
@@ -960,6 +988,13 @@ impl PlaylistService {
 
         let mut conn = self.db.inner().acquire().await?;
         let mut tx = conn.begin().await?;
+        let Some(current) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
+            return Err(PlaylistError::AccessDenied);
+        };
+        if !Self::read_permissions(&mut *tx, &current, user).await?.can_edit_tracks {
+            return Err(PlaylistError::AccessDenied);
+        }
+
         sqlx::query(
             r"
             INSERT INTO playlist_items
@@ -1008,6 +1043,13 @@ impl PlaylistService {
 
         let mut conn = self.db.inner().acquire().await?;
         let mut tx = conn.begin().await?;
+        let Some(current) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
+            return Err(PlaylistError::AccessDenied);
+        };
+        if !Self::read_permissions(&mut *tx, &current, user).await?.can_edit_tracks {
+            return Err(PlaylistError::AccessDenied);
+        }
+
 
         let target = sqlx::query(
             r"
@@ -1106,6 +1148,13 @@ impl PlaylistService {
 
         let mut conn = self.db.inner().acquire().await?;
         let mut tx = conn.begin().await?;
+        let Some(current) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
+            return Err(PlaylistError::AccessDenied);
+        };
+        if !Self::read_permissions(&mut *tx, &current, user).await?.can_edit_tracks {
+            return Err(PlaylistError::AccessDenied);
+        }
+
         for (idx, item_id) in ordered_item_ids.iter().enumerate() {
             sqlx::query(
                 "UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND id = ?;",
@@ -1149,6 +1198,13 @@ impl PlaylistService {
 
         let mut conn = self.db.inner().acquire().await?;
         let mut tx = conn.begin().await?;
+        let Some(current) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
+            return Err(PlaylistError::AccessDenied);
+        };
+        if !Self::read_permissions(&mut *tx, &current, user).await?.can_edit_tracks {
+            return Err(PlaylistError::AccessDenied);
+        }
+
 
         let current_rows = sqlx::query(
             "SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC;",
@@ -1259,6 +1315,13 @@ impl PlaylistService {
 
         let mut conn = self.db.inner().acquire().await?;
         let mut tx = conn.begin().await?;
+        let Some(current) = Self::read_playlist_row(&mut *tx, playlist_id).await? else {
+            return Err(PlaylistError::AccessDenied);
+        };
+        if !Self::read_permissions(&mut *tx, &current, user).await?.can_edit_tracks {
+            return Err(PlaylistError::AccessDenied);
+        }
+
 
         let current_rows = sqlx::query(
             "SELECT id, connection_id, provider_track_id FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC;",

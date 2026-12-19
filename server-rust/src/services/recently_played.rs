@@ -6,13 +6,16 @@
 //! - Stores up to [`RECENTLY_PLAYED_RETENTION`] (`100`) rows per user in `recently_played`,
 //!   returning the most recent [`RECENTLY_PLAYED_LIMIT`] (`50`) distinct tracks played
 //!   within the last [`LISTENING_WINDOW_DAYS`] (`45` days).
+//! - The `taste_recently_played` eligibility view has its own bounded 100-row
+//!   retention (migration 59); ordinary private reports cannot evict taste rows.
 //! - [`can_use_provider_history`] returns `true` only when at most 1 enabled user account
 //!   exists on the server so shared Navidrome/Jellyfin service accounts never leak one
 //!   person's external client plays into another user's recently played list.
 
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Acquire, Row};
+use sqlx::Row;
+use crate::profile::{TasteProfileManager, taste_recording_key as recording_key};
 
 use crate::db::{DbError, DbPool, create_id};
 
@@ -73,8 +76,18 @@ pub async fn add_recently_played(
         str::to_owned,
     );
 
-    let mut conn = pool.inner().acquire().await?;
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_sqlite_write(pool.inner(), "UPDATE recently_played SET id = id WHERE 0").await?;
+    let snapshot: Option<String> = sqlx::query_scalar("SELECT track_json FROM smart_playlist_track_payloads WHERE track_id = ?")
+        .bind(track_id).fetch_optional(&mut *tx).await?;
+    let key = taste_recording_key.map(str::to_owned).or_else(|| {
+        let value: serde_json::Value = serde_json::from_str(snapshot.as_deref()?).ok()?;
+        Some(recording_key(value.get("title")?.as_str()?, value.get("artistName")?.as_str()?))
+    });
+    let session_excluded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM listening_events WHERE user_id = ? AND playback_session_id = ? AND taste_excluded = 1)")
+        .bind(user_id).bind(playback_session_id).fetch_one(&mut *tx).await?;
+    let policy = TasteProfileManager::assess_on_conn(&mut tx, user_id, track_id,
+        &played_at, Some(&played_at), taste_excluded || session_excluded, None, key.as_deref()).await?;
+    let taste_excluded = policy.excluded;
 
     sqlx::query(
         r"
@@ -89,7 +102,7 @@ pub async fn add_recently_played(
     .bind(&played_at)
     .bind(i64::from(taste_excluded))
     .bind(playback_session_id)
-    .bind(taste_recording_key)
+    .bind(&key)
     .execute(&mut *tx)
     .await?;
 
@@ -112,6 +125,7 @@ pub async fn add_recently_played(
     .execute(&mut *tx)
     .await?;
 
+    TasteProfileManager::record_policy_change(&mut tx, user_id, taste_excluded, !taste_excluded).await?;
     tx.commit().await?;
     Ok(id)
 }

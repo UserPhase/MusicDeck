@@ -1,7 +1,8 @@
 import { startVisualPolling } from "./visualActivity";
+import { tasteRecordingKey } from "../utils/trackIdentity";
 
 export const TASTE_CHANGED = "musicdeck:taste-profile-changed";
-export interface TastePreferences { privateListening: boolean; revision: number; resetBefore: string | null; providerHistoryDisabled: boolean; excludedPlaylistIds?: string[]; excludedTrackIds?: string[] }
+export interface TastePreferences { privateListening: boolean; revision: number; resetBefore: string | null; providerHistoryDisabled: boolean; excludedPlaylistIds?: string[]; excludedTrackIds?: string[]; excludedRecordingKeys?: string[] }
 export interface TasteSnapshot extends TastePreferences { owner: string | null; loaded: boolean; pending: boolean; busy: boolean; error: string }
 class TasteProfileStore {
   private snapshot: TasteSnapshot = { owner: null, loaded: false, pending: false, busy: false, error: "", privateListening: false, revision: 0, resetBefore: null, providerHistoryDisabled: false };
@@ -19,6 +20,11 @@ class TasteProfileStore {
     if (!this.snapshot.owner) return;
     try { localStorage.setItem(`musicdeck:taste:${this.snapshot.owner}`, JSON.stringify({ ...this.snapshot, desired: this.desired })); } catch { /* Session flags are also carried in the durable listening outbox. */ }
   }
+  private hasChanged(state: TastePreferences) {
+    return !this.snapshot.loaded || state.revision !== this.snapshot.revision || state.privateListening !== this.snapshot.privateListening ||
+      state.resetBefore !== this.snapshot.resetBefore || ["excludedPlaylistIds", "excludedTrackIds", "excludedRecordingKeys"].some(key =>
+        JSON.stringify(state[key as keyof TastePreferences] ?? []) !== JSON.stringify(this.snapshot[key as keyof TastePreferences] ?? []));
+  }
   private changed() { if (typeof window !== "undefined") window.dispatchEvent(new Event(TASTE_CHANGED)); }
   activate(owner: string | null) {
     if (this.snapshot.owner === owner) return;
@@ -31,11 +37,12 @@ class TasteProfileStore {
     if (owner) try { cached = JSON.parse(localStorage.getItem(`musicdeck:taste:${owner}`) || "{}"); } catch { cached = {}; }
     if (typeof cached.desired === "boolean") this.desired = cached.desired;
     this.publish({ owner, loaded: Boolean(cached.loaded), pending: this.desired !== null, busy: false, error: "",
-      privateListening: owner ? this.desired === true || cached.privateListening !== false : false,
+      privateListening: owner ? this.desired !== null || cached.privateListening !== false : false,
       revision: Number.isSafeInteger(cached.revision) ? cached.revision! : 0, resetBefore: cached.resetBefore ?? null,
       providerHistoryDisabled: Boolean(cached.providerHistoryDisabled),
       excludedPlaylistIds: Array.isArray(cached.excludedPlaylistIds) ? cached.excludedPlaylistIds.filter(id => typeof id === "string") : [],
-      excludedTrackIds: Array.isArray(cached.excludedTrackIds) ? cached.excludedTrackIds.filter(id => typeof id === "string") : [] });
+      excludedTrackIds: Array.isArray(cached.excludedTrackIds) ? cached.excludedTrackIds.filter(id => typeof id === "string") : [],
+      excludedRecordingKeys: Array.isArray(cached.excludedRecordingKeys) ? cached.excludedRecordingKeys.filter(key => typeof key === "string") : [] });
     if (owner && typeof window !== "undefined") {
       window.addEventListener("online", this.refresh); window.addEventListener("storage", this.storageChanged);
       this.stopPolling = startVisualPolling(this.refresh, 30_000, {
@@ -45,7 +52,15 @@ class TasteProfileStore {
     }
   }
   private storageChanged = (event: StorageEvent) => { if (event.key === `musicdeck:taste:${this.snapshot.owner}`) {
-    try { const value = JSON.parse(event.newValue || "{}"); if (value.privateListening === true) this.publish({ privateListening: true }); if (typeof value.desired === "boolean") this.desired = value.desired; } catch { /* Ignore invalid preferences. */ }
+    try {
+      const value = JSON.parse(event.newValue || "{}");
+      // A sibling tab can make private listening effective even while offline.
+      if (typeof value.desired === "boolean") this.desired = value.desired;
+      if (value.privateListening === true || this.desired !== null) {
+        this.publish({ privateListening: true, pending: this.desired !== null }); this.changed();
+      }
+      // Never restore taste eligibility from an unverified storage notification.
+    } catch { /* Ignore invalid preferences. */ }
     void this.refresh();
   } };
   private async fetch<T>(path: string, body?: unknown): Promise<T> {
@@ -75,9 +90,9 @@ class TasteProfileStore {
       }
       if (epoch !== this.epoch) return;
       if (state.revision < this.snapshot.revision) return;
-      const changed = state.revision !== this.snapshot.revision || !this.snapshot.loaded;
-      this.publish({ ...state, privateListening: this.desired === true || state.privateListening, loaded: true, pending: this.desired !== null, error: "" }); this.persist(); if (changed) this.changed();
-    } catch (error) { if (epoch === this.epoch) this.publish({ error: error instanceof Error ? error.message : "Could not sync taste preferences. Private listening remains protected." }); }
+      const changed = this.hasChanged(state);
+      this.publish({ ...state, privateListening: this.desired !== null || state.privateListening, loaded: true, pending: this.desired !== null, error: "" }); this.persist(); if (changed) this.changed();
+    } catch (error) { if (epoch === this.epoch) { const wasPrivate = this.snapshot.privateListening; this.publish({ privateListening: true, error: error instanceof Error ? error.message : "Could not sync taste preferences. Private listening remains protected." }); if (!wasPrivate) this.changed(); } }
     finally {
       if (epoch === this.epoch) {
         this.refreshing = false;
@@ -101,12 +116,16 @@ class TasteProfileStore {
     const result = await this.fetch<T>(path, body === undefined ? undefined : { ...body, ownerId: owner });
     if (epoch === this.epoch && body !== undefined) {
       const state = await this.fetch<TastePreferences>("/state");
-      if (epoch === this.epoch && state.revision >= this.snapshot.revision) { this.publish({ ...state, loaded: true, privateListening: this.desired === true || state.privateListening }); this.persist(); this.changed(); }
+      if (epoch === this.epoch && state.revision >= this.snapshot.revision) { this.publish({ ...state, loaded: true, privateListening: this.desired !== null || state.privateListening }); this.persist(); this.changed(); }
     }
     return result;
   };
-  excludes(song: { id?: unknown; tastePlaylistId?: unknown; excludeFromTaste?: unknown } | null | undefined) {
-    return Boolean(song && ((this.snapshot.excludedTrackIds ?? []).includes(String(song.id)) || (this.snapshot.excludedPlaylistIds ?? []).includes(String(song.tastePlaylistId)) || (!this.snapshot.loaded && song.excludeFromTaste)));
+  excludes(song: { id?: unknown; title?: unknown; artist?: unknown; artistName?: unknown; tastePlaylistId?: unknown; excludeFromTaste?: unknown } | null | undefined) {
+    if (!song) return false;
+    const key = tasteRecordingKey(song.title, typeof song.artist === "string" ? song.artist : song.artistName);
+    const recordingExcluded = Boolean(key && this.snapshot.excludedRecordingKeys?.includes(key));
+    return recordingExcluded || (this.snapshot.excludedTrackIds ?? []).includes(String(song.id)) ||
+      (this.snapshot.excludedPlaylistIds ?? []).includes(String(song.tastePlaylistId)) || Boolean(!this.snapshot.loaded && song.excludeFromTaste);
   }
 }
 export const tasteProfileStore = new TasteProfileStore();

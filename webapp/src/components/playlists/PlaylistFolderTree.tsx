@@ -363,7 +363,7 @@ export default function PlaylistFolderTree({ playlists: fallback = [], onAddPlay
           {index < reorderableSiblings.length - 1 && <button type="button" role="menuitem" disabled={busy} onClick={() => moveBy(1)}>Move down</button>}
           <div className="folder-item-menu-divider" role="separator" />
           {folder ? <button type="button" role="menuitem" disabled={busy} onClick={() => { if (window.confirm(`Remove folder “${folder.name}”? Its playlists and subfolders will move up one level.`)) void mutate({ kind: "deleteFolder", id: folder.id }); }}>Remove folder</button>
-            : <button type="button" role="menuitem" disabled={busy || !((item as Playlist).ownerUserId === owner || auth?.session?.role === "admin")} onClick={() => { void trashAction(item.id, false); }}>Move to Trash</button>}
+            : <button type="button" role="menuitem" disabled={busy || !((item as Playlist).ownerUserId === owner)} onClick={() => { void trashAction(item.id, false); }}>Move to Trash</button>}
         </>}
       </FloatingPanel></>;
   };

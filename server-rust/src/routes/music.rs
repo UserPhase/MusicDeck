@@ -1689,6 +1689,14 @@ async fn fetch_artwork_handler(
             .with_artwork_cache(state.playlist_artwork_cache().clone());
         return match service.render_artwork(&playlist_id, &auth.user, size).await {
             Ok(Some(rendered)) => {
+                if let Err(error) = super::playlists::validate_playlist_session(&state, &auth).await {
+                    return error.into_response();
+                }
+                match service.permissions_for(&playlist_id, &auth.user).await {
+                    Ok(p) if p.can_read => {}
+                    Ok(_) => return send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND"),
+                    Err(error) => return super::playlists::map_playlist_error(error),
+                }
                 let mut res = (StatusCode::OK, rendered.body).into_response();
                 if let Ok(ct) = axum::http::HeaderValue::from_str(&rendered.content_type) {
                     res.headers_mut()
@@ -1696,7 +1704,7 @@ async fn fetch_artwork_handler(
                 }
                 res.headers_mut().insert(
                     axum::http::header::CACHE_CONTROL,
-                    axum::http::HeaderValue::from_static("private, max-age=300"),
+                    axum::http::HeaderValue::from_static("private, no-store"),
                 );
                 if let Ok(etag) = axum::http::HeaderValue::from_str(&rendered.etag) {
                     res.headers_mut().insert(axum::http::header::ETAG, etag);
@@ -2073,6 +2081,10 @@ async fn get_recently_played_handler(
     };
 
     let taste_only = params.get("tasteOnly").is_some_and(|v| v == "1");
+    let taste = crate::profile::TasteProfileManager::new(db.clone());
+    let revision = if taste_only {
+        match taste.try_state(&auth.user.id).await { Ok(s) => Some(s.revision), Err(_) => return ServerError::ServiceUnavailable("Taste policy is unavailable".into()).into_response() }
+    } else { None };
     let limit = params
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
@@ -2118,6 +2130,11 @@ async fn get_recently_played_handler(
             break;
         }
         offset += count;
+    }
+    if let Some(revision) = revision {
+        if taste.try_state(&auth.user.id).await.map(|s| s.revision).ok() != Some(revision) {
+            return ServerError::ServiceUnavailable("Taste preferences changed during history lookup; retry.".into()).into_response();
+        }
     }
     Json(json!({ "tracks": tracks })).into_response()
 }

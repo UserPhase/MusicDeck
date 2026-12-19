@@ -23,6 +23,7 @@ import {
 import { createQueueSnapshot, queueStorageKey } from "../utils/queuePersistence";
 import * as remoteSessionModule from "../hooks/useRemoteSession";
 import { setDesktopForeground } from "../services/visualActivity";
+import { tasteProfileStore } from "../services/TasteProfileStore";
 import { playlistOrder, playlistPlaybackContext } from "../utils/playlistPlayback";
 
 import {
@@ -1353,11 +1354,11 @@ test("records cumulative actual listening time rather than a seeked position", a
 
 test("a late recent-history response cannot overwrite a newer canonical refresh", async () => {
   renderPlayer();
-  await waitFor(() => expect(getRecentlyPlayed).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(getRecentlyPlayed.mock.calls.filter(([options]) => !options?.tasteOnly)).toHaveLength(1));
   let resolveOld;
   getRecentlyPlayed.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
   fireEvent(window, new Event("musicdeck:listening-activity-changed"));
-  await waitFor(() => expect(getRecentlyPlayed).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(getRecentlyPlayed.mock.calls.filter(([options]) => !options?.tasteOnly)).toHaveLength(2));
   getRecentlyPlayed.mockResolvedValueOnce([{ ...songs[1], playedAt: new Date().toISOString() }]);
   fireEvent(window, new Event("musicdeck:listening-activity-changed"));
   await waitFor(() => expect(screen.getByTestId("recently-played")).toHaveTextContent("song-2"));
@@ -1533,6 +1534,22 @@ test("Endless Playback appends seeded recommendations before a single track ends
   fireEvent.ended(activeAudio(container));
   await waitFor(() => expect(activeAudio(container)).toHaveAttribute("src", "/stream/song-3"));
   expect(screen.getByTestId("is-playing")).toHaveTextContent("true");
+});
+
+test("private playback preserves the explicit queue but does not request or append automatic tracks", async () => {
+  global.fetch = jest.fn(async () => ({
+    ok: true, json: async () => ({ privateListening: true, revision: 1, resetBefore: null,
+      providerHistoryDisabled: true, excludedPlaylistIds: [], excludedTrackIds: [] }),
+  }));
+  const { container } = renderPlayer({ endless: true });
+  await playerReady();
+  await waitFor(() => expect(tasteProfileStore.getSnapshot()).toMatchObject({ loaded: true, privateListening: true }));
+  fireEvent.click(screen.getByText("direct"));
+  await waitFor(() => expect(activeAudio(container)).toHaveAttribute("src", "/stream/song-1"));
+  fireEvent.ended(activeAudio(container));
+  await waitFor(() => expect(screen.getByTestId("is-playing")).toHaveTextContent("false"));
+  expect(getAutoplayTracks).not.toHaveBeenCalled();
+  expect(getRandomSongs).not.toHaveBeenCalled();
 });
 
 test("a short recommendation list queues immediately and library tracks fill the sidebar preview", async () => {
@@ -3849,12 +3866,27 @@ test("Android hardware volume events adjust remote device volume optimistically 
   }
 });
 
+test("ordinary recent history includes private plays while the shuffle feed remains separately eligible", async () => {
+  renderPlayer();
+  const privatePlay = { ...songs[0], title: "Private Listen", playedAt: new Date().toISOString() };
+  const eligible = { ...songs[1], title: "Eligible Listen", playedAt: new Date().toISOString() };
+  getRecentlyPlayed.mockImplementation(async options => options?.tasteOnly ? [eligible] : [privatePlay, eligible]);
+  await playerReady();
+  fireEvent(window, new Event("musicdeck:listening-activity-changed"));
+  await waitFor(() => expect(screen.getByTestId("recently-played")).toHaveTextContent("song-1,song-2"));
+  expect(localStorage.getItem("musicdeck:offline-recently-played:v1:user-1")).toContain("Private Listen");
+  await waitFor(() => expect(localStorage.getItem("musicdeck:offline-taste-recently-played:v1:user-1")).toContain("Eligible Listen"));
+  expect(localStorage.getItem("musicdeck:offline-taste-recently-played:v1:user-1")).not.toContain("Private Listen");
+});
+
 test("hydrates cached recently played immediately while server history loads and updates cache on response", async () => {
   localStorage.clear();
+  localStorage.setItem("musicdeck:taste:user-1", JSON.stringify({ loaded: true, privateListening: false, revision: 0, resetBefore: null, excludedPlaylistIds: [], excludedTrackIds: [], excludedRecordingKeys: [] }));
   localStorage.setItem(
     "musicdeck:offline-recently-played:v1:user-1",
     JSON.stringify({
       updatedAt: Date.now(),
+      tasteRevision: 0,
       tracks: [{ id: "cached-1", title: "Cached Recent", artist: "Artist", playedAt: "2026-12-10T00:00:00Z" }],
     }),
   );

@@ -5,7 +5,9 @@ import Explore from "../pages/Explore";
 import ExternalAlbumCard from "./ExternalAlbumCard";
 import TrackDownloadButton from "./TrackDownloadButton";
 import { createExternalActions } from "../services/externalActions";
-import { getExplore, getRecommendations, getPersonalizedDiscovery } from "../api/musicdeck";
+import { getAlbums, getArtists, getRecentlyAddedSongs, getExplore, getRecommendations, getPersonalizedDiscovery } from "../api/musicdeck";
+import { artistOverviewQueryClient, libraryCatalogQueryKey } from "../api/artistOverviewQuery";
+import * as playerContext from "../context/PlayerContext";
 import { externalDiscoveryService } from "../services/externalDiscovery";
 
 jest.mock("../context/PrivacyContext", () => ({
@@ -14,6 +16,7 @@ jest.mock("../context/PrivacyContext", () => ({
 jest.mock("../hooks/useAlbumArtwork", () => ({ useAlbumArtwork: () => ({ url: null, onError: () => {} }) }));
 jest.mock("../api/musicdeck", () => ({
   ...jest.requireActual("../api/musicdeck"), getExplore: jest.fn(), getRecommendations: jest.fn(), getPersonalizedDiscovery: jest.fn(),
+  getAlbums: jest.fn(), getArtists: jest.fn(async () => []), getRecentlyAddedSongs: jest.fn(async () => []),
 }));
 jest.mock("../services/externalDiscovery", () => ({
   externalDiscoveryService: { charts: jest.fn(), genres: jest.fn(), genre: jest.fn(), previews: jest.fn() },
@@ -28,6 +31,21 @@ test("Local-Only Explore replaces its remote shelves without starting discovery 
   expect(getRecommendations).not.toHaveBeenCalled();
   expect(getPersonalizedDiscovery).not.toHaveBeenCalled();
   for (const operation of Object.values(externalDiscoveryService)) expect(operation).not.toHaveBeenCalled();
+});
+
+test("local Explore reuses Home's identical warm album window without an external or album request", async () => {
+  const player = jest.spyOn(playerContext, "usePlayer").mockReturnValue({});
+  artistOverviewQueryClient.clear();
+  artistOverviewQueryClient.setQueryData([...libraryCatalogQueryKey(null), "home-albums"], [{ id: "local-album", name: "Warm local album", artist: "Local artist" }]);
+  render(<MemoryRouter><Explore soundcloud /></MemoryRouter>);
+  expect(await screen.findByText("Warm local album")).toBeInTheDocument();
+  await flushReactUpdates();
+  expect(getAlbums).not.toHaveBeenCalled();
+  expect(getArtists).toHaveBeenCalledTimes(1);
+  expect(getRecentlyAddedSongs).toHaveBeenCalledTimes(1);
+  expect(getPersonalizedDiscovery).not.toHaveBeenCalled();
+  player.mockRestore();
+  artistOverviewQueryClient.clear();
 });
 
 test("external album controls cannot play previews or import while disabled", async () => {

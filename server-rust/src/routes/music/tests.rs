@@ -129,8 +129,8 @@ async fn recently_played_playlists_are_distinct_ordered_and_visible_to_the_liste
     assert_eq!(status, StatusCode::OK);
     let items = data["playlists"].as_array().unwrap();
     let ids = items.iter().map(|item| item["id"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(ids, ["recent", "smart", "shared"]);
-    assert_eq!(items[1]["isSmart"], true);
+    assert_eq!(ids, ["private-listen", "recent", "smart", "shared"]);
+    assert_eq!(items[2]["isSmart"], true);
 }
 
 async fn report(state: &AppState, session: &str, event: &Value) -> (StatusCode, Value) {
@@ -3898,6 +3898,90 @@ async fn listening_event_respects_server_playlist_exclusion_without_a_client_fla
 }
 
 #[tokio::test]
+async fn phase2_private_retracted_and_delayed_listens_preserve_full_history() {
+    use crate::profile::TasteProfileManager;
+    let (db, state, session) = playback_state(true).await;
+    let manager = TasteProfileManager::new(db.clone());
+    let mut normal = playback_event(65.0, true);
+    normal["playbackSessionId"] = json!("normal-session");
+    assert_eq!(report(&state, &session, &normal).await.1["tasteExcluded"], false);
+    let mut active = playback_event(45.0, false);
+    active["playbackSessionId"] = json!("active-session");
+    assert_eq!(report(&state, &session, &active).await.1["tasteExcluded"], false);
+    let current = manager.state("listener").await;
+    let (one, two) = tokio::join!(
+        manager.set_private("listener", true, current.revision),
+        manager.set_private("listener", true, current.revision)
+    );
+    assert_eq!(usize::from(one.is_ok()) + usize::from(two.is_ok()), 1);
+    let private = manager.state("listener").await;
+    assert!(private.private_listening);
+    let private_revision = private.revision;
+    let mut delayed = playback_event(90.0, true);
+    delayed["playbackSessionId"] = json!("delayed-session");
+    delayed["reportedAt"] = json!(Utc::now().to_rfc3339());
+    let legacy = crate::services::recently_played::add_recently_played(&db, "listener", "legacy-private", None, false, None, None).await.unwrap();
+    let legacy_excluded: bool = sqlx::query_scalar("SELECT taste_excluded FROM recently_played WHERE id = ?")
+        .bind(legacy).fetch_one(db.inner()).await.unwrap();
+    assert!(legacy_excluded);
+    assert_eq!(manager.state("listener").await.revision, private_revision);
+    manager.set_private("listener", false, private_revision).await.unwrap();
+    active["listenedSeconds"] = json!(100.0);
+    active["finished"] = json!(true);
+    assert_eq!(report(&state, &session, &active).await.1["tasteExcluded"], true);
+    assert_eq!(report(&state, &session, &delayed).await.1["tasteExcluded"], true);
+    let (count, seconds): (i64, f64) = sqlx::query_as("SELECT SUM(counted), SUM(listened_seconds) FROM listening_events WHERE user_id='listener'")
+        .fetch_one(db.inner()).await.unwrap();
+    assert_eq!((count, seconds), (3, 255.0));
+    let (eligible, seconds): (i64, f64) = sqlx::query_as("SELECT SUM(counted), SUM(listened_seconds) FROM taste_listening_events WHERE user_id='listener'")
+        .fetch_one(db.inner()).await.unwrap();
+    assert_eq!((eligible, seconds), (1, 65.0));
+    let revision = manager.state("listener").await.revision;
+    assert_eq!(report(&state, &session, &delayed).await.1["tasteExcluded"], true);
+    assert_eq!(manager.state("listener").await.revision, revision);
+    manager.reset("listener", revision).await.unwrap();
+    let eligible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM taste_listening_events").fetch_one(db.inner()).await.unwrap();
+    assert_eq!(eligible, 0);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM listening_events").fetch_one(db.inner()).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn phase2_recording_and_playlist_periods_survive_restore_and_retries() {
+    use crate::profile::{TasteProfileManager, TasteTarget};
+    let (db, state, session) = playback_state(true).await;
+    let manager = TasteProfileManager::new(db.clone());
+    let mut active = playback_event(45.0, false);
+    active["trackId"] = json!("alias-track");
+    assert_eq!(report(&state, &session, &active).await.1["tasteExcluded"], false);
+    let target = TasteTarget { id: "original-track".into(), title: Some("Roygbiv".into()), artist: Some("Boards of Canada".into()), ..Default::default() };
+    manager.set_track("listener", target.clone(), true).await.unwrap();
+    manager.set_track("listener", target, false).await.unwrap();
+    active["track"]["title"] = json!("different retry title");
+    active["finished"] = json!(true);
+    assert_eq!(report(&state, &session, &active).await.1["tasteExcluded"], true);
+    let mut delayed = playback_event(80.0, true);
+    delayed["playbackSessionId"] = json!("offline-alias-session");
+    assert_eq!(report(&state, &session, &delayed).await.1["tasteExcluded"], true);
+    sqlx::query("INSERT INTO playlists (id, owner_user_id, name, created_at, updated_at) VALUES ('period-list','listener','Period','2026-01-01','2026-01-01')")
+        .execute(db.inner()).await.unwrap();
+    let mut from_playlist = playback_event(70.0, false);
+    from_playlist["playbackSessionId"] = json!("playlist-session");
+    from_playlist["track"]["title"] = json!("Another recording");
+    from_playlist["playlistId"] = json!("period-list");
+    assert_eq!(report(&state, &session, &from_playlist).await.1["tasteExcluded"], false);
+    let (status, _) = json_response(request(&state, &session, "POST", "/api/v1/taste-profile/playlist",
+        Some(&json!({"ownerId":"listener","playlistId":"period-list","excluded":true}))).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(request(&state, &session, "POST", "/api/v1/taste-profile/playlist",
+        Some(&json!({"ownerId":"listener","playlistId":"period-list","excluded":false}))).await.status(), StatusCode::OK);
+    from_playlist["playlistId"] = Value::Null;
+    from_playlist["finished"] = json!(true);
+    assert_eq!(report(&state, &session, &from_playlist).await.1["tasteExcluded"], true);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM listening_events WHERE counted=1").fetch_one(db.inner()).await.unwrap(), 3);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM taste_listening_events").fetch_one(db.inner()).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn listening_event_writer_returns_retryable_response_until_sqlite_unlocks() {
     let directory = tempfile::tempdir().unwrap();
     let db = DbPool::connect(&directory.path().join("listening.sqlite")).await.unwrap();
@@ -4454,4 +4538,114 @@ async fn unpaginated_artists_reuses_snapshot_and_bulk_stamps_albums_and_artists(
         json_response(request(&state, &session, "GET", "/api/artists", None).await).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(backend.artist_calls.load(Ordering::SeqCst), 2);
+}
+#[tokio::test]
+async fn phase1_listener_admin_playlist_boundaries_and_maintenance() {
+    let (db, state, owner_session) = playback_state(false).await;
+    sqlx::raw_sql(r"
+        INSERT OR IGNORE INTO roles(name, description) VALUES ('admin', 'Administrator');
+        INSERT INTO users (id, username, password_hash, display_name, role, created_at, updated_at)
+        VALUES ('other', 'other', 'unused', 'Other listener', 'user', '2026-01-01', '2026-01-01'),
+               ('listening-admin', 'listening-admin', 'unused', 'Listening admin', 'admin', '2026-01-01', '2026-01-01');
+        INSERT INTO playlists (id, owner_user_id, name, sharing_mode, created_at, updated_at)
+        VALUES ('private-one', 'listener', 'Same name', 'PRIVATE', '2026-01-01', '2026-01-01'),
+               ('private-two', 'other', 'Same name', 'PRIVATE', '2026-01-01', '2026-01-01'),
+               ('admin-own', 'listening-admin', 'Same name', 'PRIVATE', '2026-01-01', '2026-01-01'),
+               ('public', 'listener', 'Public', 'PUBLIC_SERVER', '2026-01-01', '2026-01-01'),
+               ('shared', 'listener', 'Shared', 'SHARED_READ', '2026-01-01', '2026-01-01'),
+               ('collab', 'listener', 'Collaborative', 'COLLABORATIVE', '2026-01-01', '2026-01-01'),
+               ('orphan-private', NULL, 'Orphan private', 'PRIVATE', '2026-01-01', '2026-01-01'),
+               ('orphan-public', NULL, 'Orphan public', 'PUBLIC_SERVER', '2026-01-01', '2026-01-01');
+        INSERT INTO playlist_permissions (playlist_id, user_id, role, granted_at)
+        VALUES ('shared', 'listening-admin', 'VIEWER', '2026-01-01'),
+               ('collab', 'listening-admin', 'COLLABORATOR', '2026-01-01'),
+               ('shared', 'other', 'VIEWER', '2026-01-01');
+    ").execute(db.inner()).await.unwrap();
+    let store = state.session_store().unwrap();
+    let other = store.create_session("other", true).await.unwrap().id;
+    let admin = store.create_session("listening-admin", true).await.unwrap().id;
+    for (session, expected, hidden) in [
+        (&owner_session, vec!["private-one", "public", "shared", "collab", "orphan-public"], vec!["private-two", "admin-own", "orphan-private"]),
+        (&other, vec!["private-two", "public", "shared", "orphan-public"], vec!["private-one", "admin-own", "orphan-private", "collab"]),
+        (&admin, vec!["admin-own", "public", "shared", "collab", "orphan-public"], vec!["private-one", "private-two", "orphan-private"]),
+    ] {
+        for route in ["/api/playlists", "/api/v1/playlist-organization"] {
+            let (status, data) = json_response(request(&state, session, "GET", route, None).await).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {data}");
+            let ids: Vec<_> = data["playlists"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+            for id in &expected { assert!(ids.contains(id), "{route}: missing {id}"); }
+            for id in &hidden { assert!(!ids.contains(id), "{route}: leaked {id}"); }
+            assert_eq!(ids.len(), expected.len());
+        }
+        for id in hidden {
+            assert_eq!(request(&state, session, "GET", &format!("/api/playlists/{id}"), None).await.status(), StatusCode::NOT_FOUND);
+            assert_eq!(request(&state, session, "GET", &format!("/api/playlists/{id}/artwork"), None).await.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    let (status, shared) = json_response(request(&state, &admin, "GET", "/api/playlists/shared", None).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shared["playlist"]["permissions"], json!({"canRead": true, "canEditTracks": false, "canManage": false}));
+    let (_, collab) = json_response(request(&state, &admin, "GET", "/api/playlists/collab", None).await).await;
+    assert_eq!(collab["playlist"]["permissions"], json!({"canRead": true, "canEditTracks": true, "canManage": false}));
+    assert_eq!(request(&state, &admin, "PATCH", "/api/playlists/private-one", Some(&json!({"name":"unauthorized"}))).await.status(), StatusCode::FORBIDDEN);
+    let list_route = "/api/v1/admin/playlists?actorId=listening-admin&search=Same%20name&limit=2";
+    assert_eq!(request(&state, &other, "GET", list_route, None).await.status(), StatusCode::FORBIDDEN);
+    let (status, first) = json_response(request(&state, &admin, "GET", list_route, None).await).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first["nextOffset"], 2);
+    let (_, second) = json_response(request(&state, &admin, "GET", &format!("{list_route}&offset=2"), None).await).await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert!(second["nextOffset"].is_null());
+    // Ordinary search and suggestions must not reintroduce the admin override.
+    let (status, search) = json_response(request(&state, &admin, "GET", "/api/search?q=Same%20name&types=playlist&mode=library&phase=local", None).await).await;
+    assert_eq!(status, StatusCode::OK, "{search}");
+    let search_text = search.to_string();
+    assert!(search_text.contains("admin-own"), "{search}");
+    assert!(!search_text.contains("private-one") && !search_text.contains("private-two"), "{search}");
+    assert_eq!(request(&state, &admin, "GET", "/api/v1/playlists/private-one/recommendations", None).await.status(), StatusCode::NOT_FOUND);
+
+    // Normal owner trash and undo retain their actor-owned revision journal.
+    let owner_revision: i64 = sqlx::query_scalar("SELECT edit_revision FROM playlists WHERE id='private-one'").fetch_one(db.inner()).await.unwrap();
+    let (status, command) = json_response(request(&state, &owner_session, "POST", "/api/v1/playlists/private-one/commands", Some(&json!({
+        "ownerId":"listener", "revision":owner_revision, "edit":{"kind":"trash"}
+    }))).await).await;
+    assert_eq!(status, StatusCode::OK, "{command}");
+    let command_id = command["command"]["id"].as_str().unwrap();
+    let undo_path = format!("/api/v1/playlist-commands/{command_id}/undo");
+    let undo = json!({"ownerId":"listener", "revision":command["revision"]});
+    assert_eq!(request(&state, &admin, "POST", &undo_path, Some(&undo)).await.status(), StatusCode::CONFLICT);
+    assert_eq!(request(&state, &owner_session, "POST", &undo_path, Some(&undo)).await.status(), StatusCode::OK);
+    let route = "/api/v1/admin/playlists/private-one/maintenance";
+    let versions = sqlx::query("SELECT edit_revision, sharing_revision FROM playlists WHERE id='private-one'").fetch_one(db.inner()).await.unwrap();
+    let edit: i64 = versions.get("edit_revision");
+    let sharing: i64 = versions.get("sharing_revision");
+    let trash = json!({"actorId":"listening-admin","editRevision":edit,"sharingRevision":sharing,"action":{"type":"trash"}});
+    assert_eq!(request(&state, &other, "POST", route, Some(&trash)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(request(&state, &admin, "POST", route, Some(&trash)).await.status(), StatusCode::OK);
+    assert_eq!(request(&state, &admin, "POST", route, Some(&trash)).await.status(), StatusCode::CONFLICT);
+    assert_eq!(request(&state, &owner_session, "GET", "/api/playlists/private-one", None).await.status(), StatusCode::NOT_FOUND);
+    let (_, admin_trash) = json_response(request(&state, &admin, "GET", "/api/v1/admin/playlists?actorId=listening-admin&trash=true", None).await).await;
+    assert_eq!(admin_trash["items"][0]["id"], "private-one");
+    let restore = json!({"actorId":"listening-admin","editRevision":edit+1,"sharingRevision":sharing,"action":{"type":"restore"}});
+    assert_eq!(request(&state, &admin, "POST", route, Some(&restore)).await.status(), StatusCode::OK);
+    assert_eq!(request(&state, &owner_session, "GET", "/api/playlists/private-one", None).await.status(), StatusCode::OK);
+    let owner: String = sqlx::query_scalar("SELECT owner_user_id FROM playlists WHERE id='private-one'").fetch_one(db.inner()).await.unwrap();
+    assert_eq!(owner, "listener");
+    let exports = crate::recovery::DataExportService::new(Some(db.clone()), "http://localhost");
+    let summary = serde_json::to_value(exports.summary("listening-admin").await).unwrap();
+    let ids: Vec<_> = summary["playlists"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"shared") && ids.contains(&"collab") && ids.contains(&"public"));
+    assert!(!ids.contains(&"private-one") && !ids.contains(&"orphan-private"));
+    use crate::recovery::PlaylistExportFormat::M3u8;
+    assert!(exports.export_playlist_text("listening-admin", "private-one", M3u8).await.is_err());
+    assert!(exports.export_playlist_text("listening-admin", "shared", M3u8).await.is_ok());
+    sqlx::query("DELETE FROM playlist_permissions WHERE playlist_id='shared' AND user_id='listening-admin'").execute(db.inner()).await.unwrap();
+    assert_eq!(request(&state, &admin, "GET", "/api/playlists/shared", None).await.status(), StatusCode::NOT_FOUND);
+    assert!(exports.export_playlist_text("listening-admin", "shared", M3u8).await.is_err());
+    sqlx::query("UPDATE users SET role='user' WHERE id='listening-admin'").execute(db.inner()).await.unwrap();
+    assert_eq!(request(&state, &admin, "GET", list_route, None).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(request(&state, &admin, "POST", route, Some(&restore)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(request(&state, &admin, "GET", "/api/playlists/admin-own", None).await.status(), StatusCode::OK);
 }

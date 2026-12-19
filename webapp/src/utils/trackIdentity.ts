@@ -103,6 +103,19 @@ export function extractTrackVersionSignature(title: unknown): string {
   return unique.join("+");
 }
 
+/**
+ * Server taste-exclusion identity. Unlike catalog equivalence, the server's
+ * taste key keeps the original normalized title and raw version token names.
+ */
+export function tasteRecordingKey(title: unknown, artist: unknown): string {
+  if (typeof title !== "string" || typeof artist !== "string") return "";
+  const normalizedTitle = normalizeMusicText(title), normalizedArtist = normalizeMusicText(artist);
+  if (!normalizedTitle || !normalizedArtist) return "";
+  const decomposed = title.normalize("NFKD").replace(/[̀-ͯ]/g, "");
+  const tokens = [...new Set((decomposed.match(DISTINCT_VERSION_RE) ?? []).map(normalizeMusicText).filter(Boolean))].sort();
+  return JSON.stringify([normalizedArtist, normalizedTitle, tokens.join("+")]);
+}
+
 function extractRawTitle(track: TrackLike | null | undefined): string {
   if (!track) return "";
   const raw = track.title ?? track.name;

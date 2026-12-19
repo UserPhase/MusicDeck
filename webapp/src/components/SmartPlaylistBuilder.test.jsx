@@ -83,6 +83,18 @@ test("Similar songs chooses a library song, with optional artist and genre refin
   expect(previewSmartPlaylist.mock.calls.at(-1)[2].order).toBe("similar");
 });
 
+test("seed search distinguishes an indexing library from no matches and can retry the same query", async () => {
+  findSmartPlaylistSeeds.mockResolvedValueOnce({ tracks: [], warning: "Your library index is still loading. Try searching again shortly." });
+  render(<SmartPlaylistBuilder />);
+  fireEvent.click(screen.getByRole("button", { name: /Similar songs/ }));
+  change("Find song mix", "Night"); await tick();
+  expect(screen.getByText(/Your library index is still loading/)).toBeVisible();
+  expect(screen.queryByText(/No songs found/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry search" })); await tick();
+  expect(screen.getByRole("button", { name: /Use song: Night Drive.*Neon/ })).toBeVisible();
+  expect(findSmartPlaylistSeeds.mock.calls.map(([query]) => query)).toEqual(["Night", "Night"]);
+});
+
 test("Rediscover uses previous plays, a listening period and personal likes", async () => {
   render(<SmartPlaylistBuilder />); fireEvent.click(screen.getByRole("button", { name: /Rediscover/ }));
   change("Haven't listened in", "90"); await tick();

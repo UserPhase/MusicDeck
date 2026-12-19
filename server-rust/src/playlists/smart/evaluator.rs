@@ -22,10 +22,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Acquire, Row};
+use sqlx::{Acquire, QueryBuilder, Row, Sqlite};
 use uuid::Uuid;
 
-use crate::catalog::CatalogListResult;
+use crate::catalog::{Available, CatalogListResult};
 use crate::db::DbPool;
 use crate::playlists::smart::ast::{
     FieldOperator, LeafRule, MixOptions, MixOrder, RuleNode, RuleValue, SmartPlaylistError,
@@ -406,27 +406,42 @@ impl SmartPlaylistEvaluator {
         &self,
         snapshot: &CatalogListResult<Track>,
     ) -> Result<(), SmartPlaylistError> {
+        self.replace_catalog_items(&snapshot.items, snapshot.degraded).await
+    }
+
+    /// Marks an unavailable refresh without discarding the last successful index.
+    pub(crate) async fn mark_catalog_degraded(&self) -> Result<(), SmartPlaylistError> {
+        sqlx::query("UPDATE smart_playlist_catalog_state SET degraded = 1 WHERE singleton = 1 AND degraded = 0")
+            .execute(self.db.inner()).await?;
+        Ok(())
+    }
+
+    /// Build the same atomic projection directly from a shared immutable window.
+    /// Bound SQLite round trips and bind counts without cloning the entire catalog.
+    pub(crate) async fn replace_catalog_items(
+        &self, items: &[Available<Track>], degraded: bool,
+    ) -> Result<(), SmartPlaylistError> {
         let revision = Uuid::new_v4().to_string();
         let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
         let mut conn = self.db.inner().acquire().await?;
         let mut tx = conn.begin().await?;
 
-        for available_track in &snapshot.items {
-            let track = &available_track.item;
-            let joined_genres = track
-                .genres
-                .as_ref()
-                .filter(|g| !g.is_empty())
-                .map(|g| g.join("\u{001f}"));
-            let payload_json = serde_json::to_string(available_track).unwrap_or_else(|_| String::from("{}"));
-
-            sqlx::query(
-                r"
-                INSERT INTO smart_playlist_tracks
-                  (id, title, artist, album, genre, year, bpm, revision, original_year)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
+        // 100 * 9 columns stays below even SQLite's historical 999-variable cap.
+        for batch in items.chunks(100) {
+            // Keep the last metadata occurrence if a supplied snapshot repeats an ID.
+            let mut seen = HashSet::new();
+            let batch: Vec<_> = batch.iter().rev().filter(|track| seen.insert(&track.item.id)).collect();
+            let mut tracks = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO smart_playlist_tracks (id, title, artist, album, genre, year, bpm, revision, original_year) ");
+            tracks.push_values(&batch, |mut row, available_track| {
+                let track = &available_track.item;
+                let joined_genres = track.genres.as_ref().filter(|g| !g.is_empty()).map(|g| g.join("\u{001f}"));
+                row.push_bind(&track.id).push_bind(&track.title).push_bind(&track.artist_name)
+                    .push_bind(&track.album_name).push_bind(joined_genres).push_bind(track.year)
+                    .push_bind(track.bpm).push_bind(&revision).push_bind(track.original_release_year);
+            });
+            tracks.push(r" ON CONFLICT(id) DO UPDATE SET
                   title = excluded.title,
                   artist = excluded.artist,
                   album = excluded.album,
@@ -434,52 +449,39 @@ impl SmartPlaylistEvaluator {
                   year = excluded.year,
                   bpm = excluded.bpm,
                   revision = excluded.revision,
-                  original_year = excluded.original_year;
-                ",
-            )
-            .bind(&track.id)
-            .bind(&track.title)
-            .bind(&track.artist_name)
-            .bind(&track.album_name)
-            .bind(&joined_genres)
-            .bind(track.year)
-            .bind(track.bpm)
-            .bind(&revision)
-            .bind(track.original_release_year)
-            .execute(&mut *tx)
-            .await?;
+                  original_year = excluded.original_year;");
+            tracks.build().execute(&mut *tx).await?;
 
-            sqlx::query(
-                r"
-                INSERT INTO smart_playlist_track_payloads (track_id, track_json)
-                VALUES (?, ?)
-                ON CONFLICT(track_id) DO UPDATE SET track_json = excluded.track_json;
-                ",
-            )
-            .bind(&track.id)
-            .bind(&payload_json)
-            .execute(&mut *tx)
-            .await?;
+            let mut payloads = QueryBuilder::<Sqlite>::new("INSERT INTO smart_playlist_track_payloads (track_id, track_json) ");
+            payloads.push_values(&batch, |mut row, available_track| {
+                row.push_bind(&available_track.item.id).push_bind(serde_json::to_string(available_track).unwrap_or_else(|_| String::from("{}")));
+            });
+            payloads.push(" ON CONFLICT(track_id) DO UPDATE SET track_json = excluded.track_json WHERE track_json != excluded.track_json");
+            payloads.build().execute(&mut *tx).await?;
 
-            sqlx::query("DELETE FROM smart_playlist_genres WHERE track_id = ?;")
-                .bind(&track.id)
-                .execute(&mut *tx)
-                .await?;
+            let mut clear = QueryBuilder::<Sqlite>::new("DELETE FROM smart_playlist_genres WHERE track_id IN (");
+            {
+                let mut ids = clear.separated(",");
+                for track in &batch { ids.push_bind(&track.item.id); }
+                ids.push_unseparated(")");
+            }
+            clear.build().execute(&mut *tx).await?;
 
-            if let Some(ref genres) = track.genres {
-                for genre in genres {
-                    sqlx::query(
-                        "INSERT OR IGNORE INTO smart_playlist_genres (track_id, genre) VALUES (?, ?);",
-                    )
-                    .bind(&track.id)
-                    .bind(genre)
-                    .execute(&mut *tx)
-                    .await?;
+            let mut pairs = Vec::<(&str, &str)>::new();
+            for available_track in &batch {
+                let track = &available_track.item;
+                for genre in track.genres.iter().flatten() {
+                    pairs.push((track.id.as_str(), genre.as_str()));
                 }
+            }
+            for chunk in pairs.chunks(400) {
+                let mut genres = QueryBuilder::<Sqlite>::new("INSERT OR IGNORE INTO smart_playlist_genres (track_id, genre) ");
+                genres.push_values(chunk, |mut row, &(id, genre)| { row.push_bind(id).push_bind(genre); });
+                genres.build().execute(&mut *tx).await?;
             }
         }
 
-        if !snapshot.degraded {
+        if !degraded {
             sqlx::query("DELETE FROM smart_playlist_tracks WHERE revision != ?;")
                 .bind(&revision)
                 .execute(&mut *tx)
@@ -497,7 +499,7 @@ impl SmartPlaylistEvaluator {
             ",
         )
         .bind(&now_iso)
-        .bind(i64::from(snapshot.degraded))
+        .bind(i64::from(degraded))
         .execute(&mut *tx)
         .await?;
 
@@ -564,7 +566,10 @@ impl SmartPlaylistEvaluator {
             ""
         };
 
-        let fetch_payloads_for_ids = |ids: Vec<String>| async move {
+        // A background catalog refresh can commit between SQL statements. Keep
+        // candidate IDs, payloads, counts and freshness in one read snapshot.
+        let mut read = self.db.inner().begin().await?;
+        async fn fetch_payloads_for_ids(read: &mut sqlx::SqliteConnection, ids: Vec<String>) -> Result<Vec<Value>, SmartPlaylistError> {
             if ids.is_empty() {
                 return Ok::<Vec<Value>, SmartPlaylistError>(Vec::new());
             }
@@ -579,7 +584,7 @@ impl SmartPlaylistEvaluator {
                 for id in chunk {
                     q = q.bind(id);
                 }
-                let rows = q.fetch_all(self.db.inner()).await?;
+                let rows = q.fetch_all(&mut *read).await?;
                 for r in rows {
                     let tid: String = r.try_get("track_id")?;
                     let raw: String = r.try_get("track_json")?;
@@ -589,7 +594,7 @@ impl SmartPlaylistEvaluator {
                 }
             }
             Ok(ids.into_iter().filter_map(|id| by_id.remove(&id)).collect())
-        };
+        }
 
         let (available, total, selection_token, page_ids) = if let Some(mix_opts) = mix {
             let sql = format!(
@@ -624,7 +629,7 @@ impl SmartPlaylistEvaluator {
                 };
             }
 
-            let raw_rows = query_builder.fetch_all(self.db.inner()).await?;
+            let raw_rows = query_builder.fetch_all(&mut *read).await?;
             let available = raw_rows.len();
 
             struct CandidateRow {
@@ -708,7 +713,7 @@ impl SmartPlaylistEvaluator {
                 };
             }
             let available: usize = count_q
-                .fetch_one(self.db.inner())
+                .fetch_one(&mut *read)
                 .await?
                 .try_get::<i64, _>("cnt")
                 .unwrap_or(0)
@@ -736,7 +741,7 @@ impl SmartPlaylistEvaluator {
                 .bind(i64::try_from(limit).unwrap_or(500))
                 .bind(i64::try_from(offset).unwrap_or(0));
 
-            let page_rows = page_q.fetch_all(self.db.inner()).await?;
+            let page_rows = page_q.fetch_all(&mut *read).await?;
             let ids: Vec<String> = page_rows
                 .into_iter()
                 .filter_map(|r| r.try_get::<String, _>("track_id").ok())
@@ -744,13 +749,14 @@ impl SmartPlaylistEvaluator {
             (available, available, None, ids)
         };
 
-        let sliced = fetch_payloads_for_ids(page_ids).await?;
+        let sliced = fetch_payloads_for_ids(&mut read, page_ids).await?;
 
         let state_row = sqlx::query(
             "SELECT refreshed_at, degraded FROM smart_playlist_catalog_state WHERE singleton = 1;",
         )
-        .fetch_optional(self.db.inner())
+        .fetch_optional(&mut *read)
         .await?;
+        read.commit().await?;
 
         let (refreshed_at, warning) = match state_row {
             None => (

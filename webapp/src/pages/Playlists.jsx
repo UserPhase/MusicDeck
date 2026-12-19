@@ -33,18 +33,18 @@ function comparePlaylists(left, right, sort) {
   return (sort === "newest" ? rightDate - leftDate : leftDate - rightDate) || byName;
 }
 
-function mergeOfflinePlaylists(cachedPlaylists, snapshot) {
+function mergeOfflinePlaylists(cachedPlaylists, snapshot, owner) {
   const byId = new Map();
   for (const playlist of cachedPlaylists || []) {
     if (playlist?.id != null) byId.set(String(playlist.id), playlist);
   }
   const verifiedTracks = new Map(
     (snapshot?.tracks || [])
-      .filter((manifest) => manifest.status === "verified")
+      .filter((manifest) => manifest.owner === owner && manifest.status === "verified")
       .map((manifest) => [String(manifest.track_id), manifest]),
   );
   for (const collection of snapshot?.collections || []) {
-    if (collection.kind !== "playlist" || collection.id == null) continue;
+    if (!owner || collection.owner !== owner || collection.kind !== "playlist" || collection.id == null) continue;
     const key = String(collection.id);
     if (byId.has(key)) continue;
     const trackIds = Array.isArray(collection.trackIds) ? collection.trackIds : [];
@@ -137,10 +137,16 @@ export default function Playlists() {
   const accountId = auth?.session?.id;
   const offlineOwner = auth?.offlineOwner || rememberedDownloadOwnerSync();
   const cacheOwner = accountId || offlineOwner;
+  // Remount the listener-only surface before rendering any previous account's
+  // list, mobile dialogs, or pending queue actions under the new identity.
+  return <ListenerPlaylists key={cacheOwner || "anonymous"} accountId={accountId} cacheOwner={cacheOwner} />;
+}
+
+function ListenerPlaylists({ accountId, cacheOwner }) {
   const offlineMode = useIsOfflineMode();
   const snapshot = useSyncExternalStore(offlineDownloadEngine.subscribe, offlineDownloadEngine.getSnapshot);
   const offlineFallbackPlaylists = useMemo(
-    () => mergeOfflinePlaylists(readCachedPlaylists(cacheOwner), snapshot),
+    () => mergeOfflinePlaylists(readCachedPlaylists(cacheOwner), snapshot, cacheOwner),
     [cacheOwner, snapshot],
   );
   const [playlists, setPlaylists] = useState(() => (offlineMode ? offlineFallbackPlaylists : []));
@@ -174,11 +180,12 @@ export default function Playlists() {
         }
       } catch (err) {
         if (mounted && request === sequence) {
-          const fallback = mergeOfflinePlaylists(readCachedPlaylists(cacheOwner), offlineDownloadEngine.getSnapshot());
-          if (fallback.length > 0 || navigator.onLine === false) {
+          const fallback = mergeOfflinePlaylists(readCachedPlaylists(cacheOwner), offlineDownloadEngine.getSnapshot(), cacheOwner);
+          if ((err.offline || err.code === "OFFLINE" || navigator.onLine === false) && (fallback.length > 0 || navigator.onLine === false)) {
             setPlaylists(fallback);
             setError(null);
           } else {
+            setPlaylists([]);
             setError(err.message || "Could not load playlists.");
           }
         }

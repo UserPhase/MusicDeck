@@ -2,16 +2,18 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use serde::Deserialize;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use super::{Available, CatalogListResult, CatalogService};
 use super::track_dedup::TrackDedup;
+use crate::db::DbPool;
+use crate::playlists::smart::{SmartPlaylistError, SmartPlaylistEvaluator};
 use crate::providers::{Album, Artist, ProviderError, Track};
 
 const WINDOW_TTL: Duration = Duration::from_secs(300);
@@ -196,6 +198,7 @@ impl<T: Send + Sync + 'static> SnapshotSlot<T> {
     async fn get_or_load<F, Fut>(
         slot: &Arc<Self>,
         fetch: F,
+        wait_for_fresh: bool,
     ) -> Result<Arc<CatalogSnapshot<T>>, ProviderError>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -206,7 +209,7 @@ impl<T: Send + Sync + 'static> SnapshotSlot<T> {
             if now < current.fresh_until {
                 return Ok(current);
             }
-            if !current.degraded && now < current.stale_until {
+            if !wait_for_fresh && !current.degraded && now < current.stale_until {
                 if !slot.in_failure_backoff(now)
                     && slot
                         .refreshing
@@ -218,6 +221,15 @@ impl<T: Send + Sync + 'static> SnapshotSlot<T> {
                     let prev_non_empty = !current.items.is_empty();
                     tokio::spawn(async move {
                         let _guard = RefreshGuard(&bg_slot.refreshing);
+                        // A background indexer may have obtained the fresh window
+                        // while this task was waiting to be scheduled.
+                        let _refresh_mutex = bg_slot.refresh_lock.lock().await;
+                        if bg_slot.generation.load(Ordering::Acquire) != expected_gen
+                            || bg_slot.cached().is_some_and(|snapshot| Instant::now() < snapshot.fresh_until)
+                            || bg_slot.in_failure_backoff(Instant::now())
+                        {
+                            return;
+                        }
                         match fetch().await {
                             Ok(fresh) => {
                                 if fresh.degraded && fresh.items.is_empty() && prev_non_empty {
@@ -247,7 +259,10 @@ impl<T: Send + Sync + 'static> SnapshotSlot<T> {
             // Past stale_until (or degraded cache): serve stale-if-error immediately if
             // another refresh is already in flight or we are in failure backoff, avoiding
             // stalling concurrent household listeners behind upstream fetches.
-            if slot.refreshing.load(Ordering::Acquire) || slot.in_failure_backoff(now) {
+            if wait_for_fresh && slot.in_failure_backoff(now) {
+                return Err(ProviderError::Upstream { provider: "Catalog", message: "Catalog refresh is backing off after a provider failure".into() });
+            }
+            if (!wait_for_fresh && slot.refreshing.load(Ordering::Acquire)) || slot.in_failure_backoff(now) {
                 return Ok(current.as_degraded(now));
             }
         }
@@ -260,6 +275,9 @@ impl<T: Send + Sync + 'static> SnapshotSlot<T> {
                 return Ok(Arc::clone(current));
             }
             if slot.in_failure_backoff(now) {
+                if wait_for_fresh {
+                    return Err(ProviderError::Upstream { provider: "Catalog", message: "Catalog refresh is backing off after a provider failure".into() });
+                }
                 return Ok(current.as_degraded(now));
             }
         }
@@ -285,7 +303,7 @@ impl<T: Send + Sync + 'static> SnapshotSlot<T> {
             }
             Err(err) => {
                 slot.set_failure_backoff(Some(Instant::now() + DEGRADED_WINDOW_TTL));
-                if let Some(stale) = existing {
+                if !wait_for_fresh && let Some(stale) = existing {
                     return Ok(stale.as_degraded(Instant::now()));
                 }
                 Err(err)
@@ -299,6 +317,8 @@ pub(crate) struct CatalogSnapshots {
     tracks: Arc<SnapshotSlot<Track>>,
     albums: Arc<SnapshotSlot<Album>>,
     artists: Arc<SnapshotSlot<Artist>>,
+    smart_projection: Mutex<Option<Weak<CatalogSnapshot<Track>>>>,
+    invalidated: Notify,
 }
 
 impl CatalogSnapshots {
@@ -308,30 +328,61 @@ impl CatalogSnapshots {
     }
 
     pub async fn tracks(&self, catalog: &CatalogService) -> Arc<CatalogSnapshot<Track>> {
+        self.load_tracks(catalog, false).await.unwrap_or_else(|_| Arc::new(CatalogSnapshot::new(
+            CatalogListResult { items: Vec::new(), degraded: true },
+            |track| &track.id,
+        )))
+    }
+
+    async fn load_tracks(&self, catalog: &CatalogService, wait_for_fresh: bool) -> Result<Arc<CatalogSnapshot<Track>>, ProviderError> {
         let catalog = catalog.clone();
-        match SnapshotSlot::get_or_load(&self.tracks, move || {
+        SnapshotSlot::get_or_load(&self.tracks, move || {
             let catalog = catalog.clone();
             async move {
                 let Some(result) = catalog.tracks_for_indexing().await else {
                     return Err(ProviderError::Upstream {
                         provider: "Catalog",
-                        message: "All media providers failed during track snapshot refresh".into(),
+                        message: "Could not index library tracks because every enabled media server failed to list them.".into(),
                     });
                 };
                 Ok(CatalogSnapshot::new(result, |track| &track.id))
             }
-        })
-        .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(_) => Arc::new(CatalogSnapshot::new(
-                CatalogListResult {
-                    items: Vec::new(),
-                    degraded: true,
-                },
-                |track| &track.id,
-            )),
+        }, wait_for_fresh).await
+    }
+
+    /// Refresh the persisted smart-playlist projection from the same track window
+    /// used by the library. Only the background worker and coordinated scans call
+    /// this; normal reads never write the smart-playlist projection.
+    pub(crate) async fn refresh_smart_projection(
+        &self, db: &DbPool, catalog: &CatalogService, force: bool,
+    ) -> Result<(usize, bool), SmartPlaylistError> {
+        let mut projected = self.smart_projection.lock().await;
+        if force {
+            self.tracks.invalidate().await;
         }
+        let generation = self.tracks.generation.load(Ordering::Acquire);
+        let evaluator = SmartPlaylistEvaluator::new(db.clone());
+        let snapshot = match self.load_tracks(catalog, true).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                evaluator.mark_catalog_degraded().await?;
+                return Err(SmartPlaylistError::ServiceUnavailable(error.to_string()));
+            }
+        };
+        if self.tracks.generation.load(Ordering::Acquire) != generation {
+            return Err(SmartPlaylistError::ServiceUnavailable("Library changed during catalog indexing; retrying shortly.".into()));
+        }
+        // A recent successful scan and the scheduler may see the same immutable
+        // window. Avoid doing the same SQLite writes twice.
+        if projected.as_ref().and_then(Weak::upgrade).is_none_or(|previous| !Arc::ptr_eq(&previous, &snapshot)) {
+            evaluator.replace_catalog_items(&snapshot.items, snapshot.degraded).await?;
+            *projected = Some(Arc::downgrade(&snapshot));
+        }
+        Ok((snapshot.items.len(), snapshot.degraded))
+    }
+
+    pub(crate) async fn wait_for_invalidation(&self) {
+        self.invalidated.notified().await;
     }
 
     pub async fn albums(
@@ -347,7 +398,7 @@ impl CatalogSnapshots {
                     |album| &album.id,
                 ))
             }
-        })
+        }, false)
         .await
     }
 
@@ -364,7 +415,7 @@ impl CatalogSnapshots {
                     |artist| &artist.id,
                 ))
             }
-        })
+        }, false)
         .await
     }
 
@@ -372,6 +423,7 @@ impl CatalogSnapshots {
         self.tracks.invalidate().await;
         self.albums.invalidate().await;
         self.artists.invalidate().await;
+        self.invalidated.notify_one();
     }
 
     #[cfg(test)]

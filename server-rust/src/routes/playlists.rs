@@ -158,7 +158,20 @@ pub fn playlist_routes() -> Router<AppState> {
             get(get_playlist_artwork_handler),
         )
         .merge(json_routes)
+        .merge(super::admin_playlists::routes())
         .merge(artwork_upload_route)
+}
+
+pub(super) async fn validate_playlist_session(state: &AppState, auth: &AuthenticatedUser) -> Result<(), crate::error::ServerError> {
+    use crate::error::ServerError;
+    let store = state.session_store().ok_or_else(|| ServerError::Unauthorized("Authentication required".into()))?;
+    let user = store.get_session_user_by_id(&auth.session_id).await
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    if user.is_some_and(|user| user.id == auth.user.id) {
+        Ok(())
+    } else {
+        Err(ServerError::Unauthorized("Authentication required".into()))
+    }
 }
 
 pub(super) fn build_playlist_service(state: &AppState) -> Result<PlaylistService, Response> {
@@ -347,6 +360,9 @@ async fn get_playlist_handler(
         .await
     {
         Ok(Some((playlist, timing))) => {
+            if let Err(error) = validate_playlist_session(&state, &auth).await {
+                return error.into_response();
+            }
             let started = Instant::now();
             let end = effective_window.offset as usize
                 + playlist.item_ids.as_ref().map_or(0, Vec::len);
@@ -684,6 +700,14 @@ async fn get_playlist_artwork_handler(
     let size = params.get("size").and_then(|s| s.parse::<u32>().ok());
     match service.render_artwork(&playlist_id, &auth.user, size).await {
         Ok(Some(rendered)) => {
+            if let Err(error) = validate_playlist_session(&state, &auth).await {
+                return error.into_response();
+            }
+            match service.permissions_for(&playlist_id, &auth.user).await {
+                Ok(p) if p.can_read => {}
+                Ok(_) => return send_error_response(StatusCode::NOT_FOUND, "Artwork not found", "NOT_FOUND"),
+                Err(err) => return map_playlist_error(err),
+            }
             let mut res = (StatusCode::OK, rendered.body).into_response();
             let headers = res.headers_mut();
             if let Ok(ct) = HeaderValue::from_str(&rendered.content_type) {
@@ -694,7 +718,7 @@ async fn get_playlist_artwork_handler(
             }
             headers.insert(
                 CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=300"),
+                HeaderValue::from_static("private, no-store"),
             );
             headers.insert(
                 X_CONTENT_TYPE_OPTIONS,

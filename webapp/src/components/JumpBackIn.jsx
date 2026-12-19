@@ -8,10 +8,13 @@ import { toTrackAlbumRouteId } from "../utils/idResolver";
 import { uniqueTracks } from "../utils/uniqueTracks";
 import { DiscoveryArtwork } from "./DiscoveryCards";
 import PlaylistCover from "./PlaylistCover";
-import { ProgressRing, resumeTime } from "./ContinueListeningRow";
+import { resumeTime } from "./ContinueListeningRow";
+import FloatingPanel from "./ui/FloatingPanel";
+import TrackMenuItem from "./ui/TrackMenuItem";
 import "../styles/media-sessions.css";
 
-const LIMIT = 6;
+const COLLECTION_LIMIT = 8;
+const TRACK_LIMIT = 6;
 const keyFor = (type, id) => `${type}:${id}`;
 
 // Collection details are fetched only after an explicit play/resume action.
@@ -78,16 +81,16 @@ function buildCards(checkpoints, recentPlaylists, recentlyPlayed, currentSong, c
   }
   const playlists = recentPlaylists.map(playlist => ({ ...playlist, type: "playlist", id: String(playlist.id) }));
   if (offlineMode) return {
-    cards: [], fallback: uniqueTracks([...(currentStandalone ? [currentSong] : []), ...(recentlyPlayed || [])], LIMIT),
+    cards: [], moreCards: [], fallback: uniqueTracks([...(currentStandalone ? [currentSong] : []), ...(recentlyPlayed || [])], TRACK_LIMIT),
     morePlaylists: playlists,
   };
   const playlistById = new Map(playlists.map(playlist => [playlist.id, playlist]));
   const cards = [];
   const seen = new Set();
-  const cardLimit = currentStandalone ? LIMIT - 1 : LIMIT;
+  const cardLimit = currentStandalone ? COLLECTION_LIMIT - 1 : COLLECTION_LIMIT;
   const add = card => {
     const key = keyFor(card.type, card.id);
-    if (!seen.has(key) && cards.length < cardLimit) {
+    if (!seen.has(key)) {
       cards.push({ ...card, key });
       seen.add(key);
     }
@@ -109,28 +112,83 @@ function buildCards(checkpoints, recentPlaylists, recentlyPlayed, currentSong, c
   // Playlist history is already ordered by the server; alternate the two
   // collections so one source of history cannot crowd out the other.
   const recentAlbums = [...albums.values()];
-  for (let index = 0; index < Math.max(recentAlbums.length, playlists.length) && cards.length < cardLimit; index++) {
+  for (let index = 0; index < Math.max(recentAlbums.length, playlists.length); index++) {
     if (playlists[index]) add(playlists[index]);
     if (recentAlbums[index]) add(recentAlbums[index]);
   }
-  const fallback = uniqueTracks([...(currentStandalone ? [currentSong] : []), ...tracks], LIMIT - cards.length);
-  return { cards, fallback, morePlaylists: playlists.filter(playlist => !seen.has(keyFor("playlist", playlist.id))) };
+  const visible = cards.slice(0, cardLimit);
+  const fallback = uniqueTracks([...(currentStandalone ? [currentSong] : []), ...tracks], Math.min(TRACK_LIMIT, COLLECTION_LIMIT - visible.length));
+  return { cards: visible, fallback, moreCards: cards.slice(cardLimit), morePlaylists: [] };
+}
+
+function CollectionTile({ card, isPlaying, busy, onPlay, onToggle, error }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const optionsRef = useRef(null);
+  const path = `/${card.isSmart ? "smart-playlist" : card.type}/${encodeURIComponent(card.id)}`;
+  const checkpoint = card.checkpoint;
+  const paused = card.active && !isPlaying;
+  const playing = card.active && isPlaying;
+  const action = playing ? "Pause" : paused || checkpoint ? "Resume" : "Play";
+  const hasReplay = Boolean(card.active || checkpoint);
+  const percent = checkpoint ? Math.min(100, Math.max(0, Math.round(checkpoint.progress * 100))) : 0;
+  const detail = [card.isSmart ? "Smart playlist" : card.type === "album" ? "Album" : "Playlist",
+    playing ? "Now playing" : paused ? "Paused" : null,
+    checkpoint ? `${percent}% complete · Track ${checkpoint.trackIndex + 1} of ${checkpoint.trackCount} · ${resumeTime(checkpoint.positionSeconds)}` : null].filter(Boolean).join(" · ");
+  return <article className={`jump-back-in-item${card.active ? " is-current" : ""}`}>
+    <div className="jump-back-in-card" onContextMenu={event => {
+      if (!hasReplay || busy !== null) return;
+      event.preventDefault();
+      setMenuOpen(true);
+    }}>
+      <Link className="jump-back-in-link" to={path} aria-label={card.name} title={`${card.name} · ${detail}`}>
+        <span className="jump-back-in-art" aria-hidden="true">
+          {card.type === "playlist" ? <PlaylistCover playlist={card} size={160} initialsFallback /> : <DiscoveryArtwork item={card} />}
+        </span>
+        <span className="jump-back-in-name">{card.name}</span>
+      </Link>
+      <div className="jump-back-in-actions">
+        <button type="button" className="jump-back-in-play" aria-label={`${action} ${card.name}`} title={`${action} ${card.name}`}
+          aria-busy={busy === card.key} disabled={busy !== null} onClick={() => card.active ? onToggle() : onPlay(card, Boolean(checkpoint))}>
+          {busy === card.key ? <span className="jump-back-in-spinner" aria-hidden="true" /> : playing ?
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 5h3v14H8zm5 0h3v14h-3z" /></svg> :
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M9 5.5v13l10-6.5z" /></svg>}
+        </button>
+        {hasReplay && <button type="button" className="jump-back-in-options" ref={optionsRef} aria-label={`More options for ${card.name}`}
+          aria-haspopup="menu" aria-expanded={menuOpen} disabled={busy !== null} onClick={() => setMenuOpen(open => !open)}>
+          <span aria-hidden="true">···</span>
+        </button>}
+      </div>
+      {checkpoint && <span className="jump-back-in-progress" role="img" aria-label={`${percent}% complete`}
+        title={detail}><span style={{ width: `${percent}%` }} /></span>}
+      {menuOpen && hasReplay && <FloatingPanel anchorRef={optionsRef} onClose={() => setMenuOpen(false)} aria-label={`Options for ${card.name}`}>
+        <div className="jump-back-in-menu-detail">{detail}</div>
+        <TrackMenuItem role="menuitem" label="Play again" icon="next" disabled={busy !== null} onClick={() => {
+          setMenuOpen(false);
+          optionsRef.current?.focus();
+          onPlay(card, false);
+        }} />
+      </FloatingPanel>}
+    </div>
+    {error && <p className="resume-error" role="alert">{error}</p>}
+  </article>;
 }
 
 export default function JumpBackIn({ player, offlineMode, recentPlaylists, playlistLoading, playlistError,
   retryPlaylists, renderTracks, renderLoading, renderPlaylistHistory }) {
   const { items, loading, error, retry } = useMediaSessions({ active: !offlineMode });
-  const { cards, fallback, morePlaylists } = useMemo(() => buildCards(items, recentPlaylists,
+  const { cards, fallback, moreCards, morePlaylists } = useMemo(() => buildCards(items, recentPlaylists,
     player.recentlyPlayed, player.currentSong, player.playbackContext, offlineMode),
   [items, recentPlaylists, player.recentlyPlayed, player.currentSong, player.playbackContext, offlineMode]);
   const [busy, setBusy] = useState(null);
   const [actionError, setActionError] = useState(null);
+  const [showAll, setShowAll] = useState(false);
   const pending = useRef(null);
   const playerRef = useRef(player);
   playerRef.current = player;
   useEffect(() => {
     setBusy(null);
     setActionError(null);
+    setShowAll(false);
     return () => { pending.current?.abort(); pending.current = null; };
   }, [offlineMode]);
 
@@ -168,36 +226,25 @@ export default function JumpBackIn({ player, offlineMode, recentPlaylists, playl
   }
 
   const loadingHistory = !offlineMode && (loading || playlistLoading || player.recentHistoryLoading);
+  const hasMore = moreCards.length > 0 || morePlaylists.length > 0;
+  const renderCards = collectionCards => <div className="jump-back-in-grid">
+    {collectionCards.map(card => <CollectionTile key={card.key} card={card} isPlaying={player.isPlaying}
+      busy={busy} onPlay={(item, resume) => void play(item, resume)} onToggle={() => playerRef.current.togglePlay()}
+      error={actionError?.key === card.key ? actionError.message : null} />)}
+  </div>;
   return <section className="home-section home-continue" aria-labelledby="continue-listening-title">
-    <div className="home-section-header"><h2 id="continue-listening-title">Jump Back In</h2></div>
-    {cards.length > 0 && <div className="jump-back-in-grid">
-      {cards.map(card => {
-        const path = `/${card.isSmart ? "smart-playlist" : card.type}/${encodeURIComponent(card.id)}`;
-        const checkpoint = card.checkpoint;
-        return <article className="jump-back-in-card" key={card.key}>
-          <Link className="jump-back-in-art" to={path} aria-label={`Open ${card.name}`}>
-            {card.type === "playlist" ? <PlaylistCover playlist={card} size={160} initialsFallback /> : <DiscoveryArtwork item={card} />}
-          </Link>
-          <div className="jump-back-in-info">
-            <Link className="resume-collection-title" to={path}>{card.name}</Link>
-            <span className="resume-collection-meta">{card.isSmart ? "Smart playlist" : card.type === "album" ? "Album" : "Playlist"}{card.artist ? ` · ${card.artist}` : ""}</span>
-            {card.active && <span className="resume-collection-meta">{player.isPlaying ? "Now playing" : "Paused"}</span>}
-            {checkpoint && <span className="jump-back-in-progress"><ProgressRing progress={checkpoint.progress} />
-              <span>Track {checkpoint.trackIndex + 1} of {checkpoint.trackCount} · {resumeTime(checkpoint.positionSeconds)}</span></span>}
-            {!offlineMode && <div className="jump-back-in-actions">
-              {card.active && <button type="button" className="resume-collection-action" aria-label={`${player.isPlaying ? "Pause" : "Resume"} ${card.name}`} disabled={busy !== null} onClick={() => playerRef.current.togglePlay()}>{player.isPlaying ? "Pause" : "Resume"}</button>}
-              {checkpoint && <button type="button" className="resume-collection-action" aria-label={`Resume ${card.name}`} disabled={busy !== null} onClick={() => void play(card, true)}>{busy === card.key ? "Preparing…" : "Resume"}</button>}
-              <button type="button" className="resume-collection-action" aria-label={`Play ${card.name}`} disabled={busy !== null} onClick={() => void play(card, false)}>{checkpoint || card.active ? "Play again" : busy === card.key ? "Preparing…" : "Play"}</button>
-            </div>}
-            {actionError?.key === card.key && <p className="resume-error" role="alert">{actionError.message}</p>}
-          </div>
-        </article>;
-      })}
-    </div>}
+    <div className="home-section-header"><h2 id="continue-listening-title">Jump Back In</h2>
+      {hasMore && <button className="see-all jump-back-in-see-all" type="button" aria-expanded={showAll}
+        aria-controls="jump-back-in-overflow" onClick={() => setShowAll(value => !value)}>{showAll ? "Show less" : "See all"}</button>}
+    </div>
+    {cards.length > 0 && renderCards(cards)}
     {fallback.length > 0 && renderTracks(fallback)}
     {!cards.length && !fallback.length && (loadingHistory ? renderLoading() : <p className="home-section-state">Start listening and your recent music will appear here.</p>)}
     {error && <p className="resume-error" role="status">{error} <button type="button" onClick={retry}>Retry listening progress</button></p>}
     {playlistError && <p className="resume-error" role="status">{playlistError} <button type="button" onClick={retryPlaylists}>Retry playlists</button></p>}
-    {morePlaylists.length > 0 && renderPlaylistHistory(morePlaylists)}
+    {hasMore && <div id="jump-back-in-overflow" hidden={!showAll}>
+      {showAll && moreCards.length > 0 && renderCards(moreCards)}
+      {showAll && morePlaylists.length > 0 && renderPlaylistHistory(morePlaylists)}
+    </div>}
   </section>;
 }

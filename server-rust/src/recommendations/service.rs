@@ -450,6 +450,7 @@ impl RecommendationService {
             .select(user_id, seed_id, limit, exclude_ids, &[], 0.0)
             .await
             .unwrap_or_default();
+        if taste.assess_exclusion(user_id, seed_id, &now, None, false, false, playlist_id, seed.title.as_deref(), seed.artist.as_deref()).await.excluded { return Vec::new(); }
         Self::autoplay_results(selected)
     }
 
@@ -1326,10 +1327,10 @@ impl RecommendationService {
             SELECT
                 (SELECT COUNT(*) FROM favorites WHERE user_id = ?) AS fav_cnt,
                 (SELECT COALESCE(MAX(created_at), '') FROM favorites WHERE user_id = ?) AS fav_max,
-                (SELECT COUNT(*) FROM listening_events WHERE user_id = ?) AS ev_cnt,
-                (SELECT COALESCE(MAX(created_at), '') FROM listening_events WHERE user_id = ?) AS ev_max,
-                (SELECT COUNT(*) FROM recently_played WHERE user_id = ?) AS rp_cnt,
-                (SELECT COALESCE(MAX(played_at), '') FROM recently_played WHERE user_id = ?) AS rp_max,
+                (SELECT COUNT(*) FROM taste_listening_events WHERE user_id = ?) AS ev_cnt,
+                (SELECT COALESCE(MAX(created_at), '') FROM taste_listening_events WHERE user_id = ?) AS ev_max,
+                (SELECT COUNT(*) FROM taste_recently_played WHERE user_id = ?) AS rp_cnt,
+                (SELECT COALESCE(MAX(played_at), '') FROM taste_recently_played WHERE user_id = ?) AS rp_max,
                 (SELECT COUNT(*) FROM recommendation_feedback WHERE user_id = ?) AS fb_cnt,
                 (SELECT COALESCE(MAX(updated_at), '') FROM recommendation_feedback WHERE user_id = ?) AS fb_max
             ",

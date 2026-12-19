@@ -525,6 +525,15 @@ separate playable payloads, normalized genres, and per-user activity summaries.
 Metadata refreshes at startup, every five minutes, and after coordinated library
 index scans. Failed/partial providers retain the last indexed metadata with an
 explicit warning; ordinary catalog reads do not rewrite this projection.
+In the Rust server, the background indexer and `LibraryScanRunner` share the
+same catalog snapshot and serialized projection refresh. The indexer retries a
+degraded refresh after ten seconds and wakes on catalog invalidations. Writes
+are atomic, use bounded batches, and keep the last index on a complete provider
+failure. Rule evaluation reads candidates, payloads, and freshness within one
+SQLite read transaction. Seed searches expose an indexing/degraded warning so
+the client can offer a retry rather than display a misleading empty-library
+message. The index keeps all distinct catalog track IDs; the public library grid
+may separately deduplicate equivalent recordings.
 
 `types/smart-playlist.ts` validates non-empty nested `AND`/`OR` groups, limits
 trees to 100 nodes and six nested levels, and enforces field/operator/value
